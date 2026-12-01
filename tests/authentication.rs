@@ -6,13 +6,14 @@ use laravel::OrAbort;
 use laravel::auth::{
     self, Auth, Authenticatable, Authenticate, Authenticated, EmailVerification, MustVerifyEmail, Passwords,
     RedirectIfAuthenticated, RememberToken, RequestGuard, RequireVerifiedEmail, ResetPasswordEmail, UserProvider,
-    VerificationEmail,
+    VerificationEmail, events,
 };
 use laravel::axum::extract::FromRequestParts;
 use laravel::axum::http::request::Parts;
 use laravel::cache::{CacheManager, MemoryStore};
 use laravel::container::Inject;
 use laravel::crypt::{Cipher, Encrypter};
+use laravel::event::Event;
 use laravel::foundation::ApplicationBuilder;
 use laravel::hash::{self, Password, PasswordHash};
 use laravel::http::NoContent;
@@ -1206,6 +1207,409 @@ async fn validation_checks_the_password_of_a_user_from_a_request_guard() {
         .json(json!({ "current_password": "wrong-password", "password": "new-password" }))
         .await
         .assert_invalid_messages(&[("current_password", "The password is incorrect.")]);
+}
+
+/// The authentication events that the session guard dispatched, in order.
+#[derive(Default)]
+struct Dispatched(Mutex<Vec<String>>);
+
+impl Dispatched {
+    fn push(&self, event: String) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).push(event);
+    }
+
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+/// Checks the credentials without logging the user in.
+async fn validate_credentials(auth: Auth<User>, Valid(form): Valid<Login>) -> laravel::Result<String> {
+    Ok(auth.validate(&form.email, &form.password).await?.is_some().to_string())
+}
+
+/// Logs Taylor in inside a database transaction, noting when the transaction is about to commit.
+#[cfg(feature = "database-sqlite")]
+async fn log_in_in_a_transaction(
+    auth: Auth<User>,
+    users: Inject<Users>,
+    dispatched: Inject<Dispatched>,
+) -> laravel::Result<Redirect> {
+    let user = users.get("taylor@example.com");
+    laravel::db::transaction(async |_| {
+        auth.login(&user).await?;
+        dispatched.push("committing".to_owned());
+
+        Ok(())
+    })
+    .await?;
+
+    Ok(Redirect::to("/dashboard"))
+}
+
+/// An application that records the authentication events.
+fn configure_with_events(users: &Arc<Users>) -> ApplicationBuilder {
+    configure(users)
+        .with_services(|app| {
+            app.instance(Dispatched::default());
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.post("/validate", validate_credentials);
+                #[cfg(feature = "database-sqlite")]
+                route.post("/transaction", log_in_in_a_transaction);
+            });
+        })
+        .with_events(|events, _| {
+            events
+                .listen(
+                    |event: Event<events::Attempting>, dispatched: Inject<Dispatched>| async move {
+                        dispatched.push(format!("attempting {} {}", event.login, event.remember));
+                    },
+                )
+                .listen(
+                    |event: Event<events::Validated<User>>, dispatched: Inject<Dispatched>| async move {
+                        dispatched.push(format!("validated {}", event.user.id));
+                    },
+                )
+                .listen(
+                    |event: Event<events::Failed<User>>, dispatched: Inject<Dispatched>| async move {
+                        let user = event.user.as_ref().map(|user| user.id);
+                        dispatched.push(format!("failed {} {user:?}", event.login));
+                    },
+                )
+                .listen(
+                    |event: Event<events::Login<User>>, dispatched: Inject<Dispatched>| async move {
+                        dispatched.push(format!("login {} {}", event.user.id, event.remember));
+                    },
+                )
+                .listen(
+                    |event: Event<events::Authenticated<User>>, dispatched: Inject<Dispatched>| async move {
+                        dispatched.push(format!("authenticated {}", event.user.id));
+                    },
+                )
+                .listen(
+                    |event: Event<events::Logout<User>>, dispatched: Inject<Dispatched>| async move {
+                        dispatched.push(format!("logout {}", event.user.id));
+                    },
+                )
+                .listen(
+                    |event: Event<events::CurrentDeviceLogout<User>>, dispatched: Inject<Dispatched>| async move {
+                        dispatched.push(format!("current device logout {}", event.user.id));
+                    },
+                )
+                .listen(
+                    |event: Event<events::OtherDeviceLogout<User>>, dispatched: Inject<Dispatched>| async move {
+                        dispatched.push(format!("other device logout {}", event.user.id));
+                    },
+                );
+        })
+}
+
+/// An application with Taylor's account that records the authentication events.
+async fn with_taylor_and_events() -> (Application, Arc<Users>, Inject<Dispatched>) {
+    let users = Arc::new(Users::default());
+    let app = configure_with_events(&users).create();
+    let password = app.scope(async || hash::make("secret-password").await).await.unwrap();
+    users.add("taylor@example.com", Some(password));
+    let dispatched = app.resolve::<Dispatched>().await;
+
+    (app, users, dispatched)
+}
+
+#[tokio::test]
+async fn attempts_dispatch_attempting_validated_login_and_authenticated() {
+    let (app, _, dispatched) = with_taylor_and_events().await;
+
+    log_in(&app, "secret-password", false)
+        .await
+        .assert_redirect_to("http://localhost/dashboard");
+
+    assert_eq!(
+        dispatched.take(),
+        [
+            "attempting taylor@example.com false",
+            "validated 1",
+            "login 1 false",
+            "authenticated 1",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn failed_attempts_dispatch_attempting_and_failed_with_the_user_they_found() {
+    let (app, _, dispatched) = with_taylor_and_events().await;
+
+    log_in(&app, "wrong-password", true).await.assert_invalid(&["email"]);
+    assert_eq!(
+        dispatched.take(),
+        [
+            "attempting taylor@example.com true",
+            "failed taylor@example.com Some(1)"
+        ]
+    );
+
+    app.post("/login")
+        .form(json!({ "email": "nobody@example.com", "password": "secret-password" }))
+        .await
+        .assert_invalid(&["email"]);
+    assert_eq!(
+        dispatched.take(),
+        ["attempting nobody@example.com false", "failed nobody@example.com None"]
+    );
+}
+
+#[tokio::test]
+async fn attempts_that_upgrade_the_hash_dispatch_validated_with_the_new_hash() {
+    let users = Arc::new(Users::default());
+    let app = configure_with_events(&users)
+        .with_events(|events, _| {
+            events.listen(
+                |event: Event<events::Validated<User>>, dispatched: Inject<Dispatched>| async move {
+                    let hash = event.user.password.as_ref().map_or("", |hash| &hash.as_str()[..7]);
+                    dispatched.push(format!("validated with {hash}"));
+                },
+            );
+        })
+        .create();
+    let older = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_env("BCRYPT_ROUNDS", "5")
+        .create();
+    let password = older.scope(async || hash::make("secret-password").await).await.unwrap();
+    users.add("taylor@example.com", Some(password));
+    let dispatched = app.resolve::<Dispatched>().await;
+
+    log_in(&app, "secret-password", false)
+        .await
+        .assert_redirect_to("http://localhost/dashboard");
+
+    assert_eq!(
+        dispatched.take(),
+        [
+            "attempting taylor@example.com false",
+            "validated 1",
+            "validated with $2y$04$",
+            "login 1 false",
+            "authenticated 1",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn validating_credentials_dispatches_only_validated() {
+    let (app, _, dispatched) = with_taylor_and_events().await;
+
+    app.post("/validate")
+        .form(json!({ "email": "taylor@example.com", "password": "secret-password" }))
+        .await
+        .assert_ok()
+        .assert_see("true");
+    assert_eq!(dispatched.take(), ["validated 1"]);
+
+    app.post("/validate")
+        .form(json!({ "email": "taylor@example.com", "password": "wrong-password" }))
+        .await
+        .assert_ok()
+        .assert_see("false");
+    assert!(dispatched.take().is_empty());
+}
+
+#[tokio::test]
+async fn logging_in_a_user_dispatches_login_and_authenticated() {
+    let (app, _, dispatched) = with_taylor_and_events().await;
+
+    app.post("/sessions/taylor@example.com").await.assert_redirect();
+
+    assert_eq!(dispatched.take(), ["login 1 false", "authenticated 1"]);
+}
+
+#[tokio::test]
+async fn the_session_dispatches_authenticated_once_per_request() {
+    let (app, _, dispatched) = with_taylor_and_events().await;
+    let response = log_in(&app, "secret-password", false).await;
+    dispatched.take();
+
+    app.get("/whoami").with_cookies_from(&response).await.assert_ok();
+    assert_eq!(dispatched.take(), ["authenticated 1"]);
+
+    app.get("/whoami").await.assert_redirect_to("http://localhost/login");
+    assert!(dispatched.take().is_empty());
+}
+
+#[tokio::test]
+async fn the_session_dispatches_authenticated_to_a_fake_without_listeners() {
+    let (app, users) = with_taylor().await;
+    let response = log_in(&app, "secret-password", false).await;
+
+    app.scope(async || {
+        let fake = laravel::event::fake();
+        app.get("/dashboard").with_cookies_from(&response).await.assert_ok();
+
+        fake.assert_dispatched_times::<events::Authenticated<User>>(1);
+        let user = &fake.dispatched::<events::Authenticated<User>>()[0].user;
+        assert_eq!(user.email, users.get("taylor@example.com").email);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn remember_cookies_dispatch_a_remembered_login() {
+    let (app, _, dispatched) = with_taylor_and_events().await;
+    let response = log_in(&app, "secret-password", true).await;
+    let remember = response.cookie("remember_web").expect("a remember cookie");
+    dispatched.take();
+
+    app.get("/dashboard")
+        .cookie("remember_web", &remember)
+        .await
+        .assert_ok();
+
+    assert_eq!(dispatched.take(), ["login 1 true"]);
+}
+
+#[tokio::test]
+async fn logging_out_dispatches_the_logout_for_how_the_user_logged_out() {
+    let (app, _, dispatched) = with_taylor_and_events().await;
+
+    for (uri, event) in [
+        ("/logout", "logout 1"),
+        ("/logout-current-device", "current device logout 1"),
+    ] {
+        let response = log_in(&app, "secret-password", false).await;
+        dispatched.take();
+
+        app.post(uri).with_cookies_from(&response).await.assert_redirect_to("/");
+        assert_eq!(dispatched.take(), ["authenticated 1", event]);
+
+        app.post(uri).await.assert_redirect_to("/");
+        assert!(dispatched.take().is_empty(), "a guest logging out dispatches nothing");
+    }
+}
+
+#[tokio::test]
+async fn a_password_changed_elsewhere_dispatches_current_device_logout() {
+    let (app, users, dispatched) = with_taylor_and_events().await;
+    let response = log_in(&app, "secret-password", false).await;
+    dispatched.take();
+    let password = app.scope(async || hash::make("new-password").await).await.unwrap();
+    users.update(1, |user| user.password = Some(password));
+
+    app.get("/dashboard")
+        .with_cookies_from(&response)
+        .await
+        .assert_redirect_to("http://localhost/login");
+
+    assert_eq!(dispatched.take(), ["current device logout 1"]);
+}
+
+#[tokio::test]
+async fn changing_a_password_dispatches_other_device_logout() {
+    let (app, _, dispatched) = with_taylor_and_events().await;
+    let response = log_in(&app, "secret-password", false).await;
+    dispatched.take();
+
+    app.post("/password")
+        .with_cookies_from(&response)
+        .form(json!({ "current_password": "secret-password", "password": "new-password" }))
+        .await
+        .assert_redirect()
+        .assert_session_missing("errors");
+
+    assert_eq!(dispatched.take(), ["authenticated 1", "other device logout 1"]);
+}
+
+#[tokio::test]
+async fn users_from_a_request_guard_or_acting_as_dispatch_nothing() {
+    let (app, users, dispatched) = with_taylor_and_events().await;
+
+    app.get("/api/me")
+        .header("authorization", "Bearer taylor@example.com")
+        .await
+        .assert_ok();
+    app.get("/billing")
+        .acting_as(&users.get("taylor@example.com"))
+        .await
+        .assert_ok();
+
+    assert!(dispatched.take().is_empty());
+}
+
+#[cfg(feature = "database-sqlite")]
+#[tokio::test]
+async fn logins_in_a_transaction_dispatch_once_it_commits() {
+    let users = Arc::new(Users::default());
+    let app = configure_with_events(&users)
+        .with_config(|config, _| {
+            let mut connection = laravel::config::database::ConnectionConfig::new("sqlite::memory:");
+            connection.max_connections = 1;
+            config.database.default = "primary".into();
+            config.database.connections.insert("primary".into(), connection);
+        })
+        .create();
+    let password = app.scope(async || hash::make("secret-password").await).await.unwrap();
+    users.add("taylor@example.com", Some(password));
+    let dispatched = app.resolve::<Dispatched>().await;
+
+    app.post("/transaction")
+        .await
+        .assert_redirect_to("/dashboard")
+        .assert_authenticated()
+        .assert_nothing_reported();
+
+    assert_eq!(dispatched.take(), ["committing", "login 1 false", "authenticated 1"]);
+}
+
+/// Fails, as a listener whose audit log is down would.
+async fn fail_to_audit(_: Event<events::Login<User>>) -> laravel::Result<()> {
+    Err(std::io::Error::other("the audit log is down").into())
+}
+
+/// Panics, as a listener with a bug would.
+async fn panic_while_auditing(_: Event<events::Logout<User>>) {
+    panic!("the audit log panicked");
+}
+
+/// An application whose `Login` listener fails and whose `Logout` listener panics, and the
+/// messages of the errors it reported.
+async fn with_failing_listeners() -> (Application, Arc<Mutex<Vec<String>>>) {
+    let users = Arc::new(Users::default());
+    let reported = Arc::new(Mutex::new(Vec::new()));
+    let reports = Arc::clone(&reported);
+    let app = configure_with_events(&users)
+        .with_events(|events, _| {
+            events.listen(fail_to_audit).listen(panic_while_auditing);
+        })
+        .with_errors(move |errors, _| {
+            errors.report_all(move |error| reports.lock().unwrap().push(error.to_string()));
+        })
+        .create();
+    let password = app.scope(async || hash::make("secret-password").await).await.unwrap();
+    users.add("taylor@example.com", Some(password));
+
+    (app, reported)
+}
+
+#[tokio::test]
+async fn failing_and_panicking_listeners_are_reported_without_failing_the_login_or_logout() {
+    let (app, reported) = with_failing_listeners().await;
+
+    let response = log_in(&app, "secret-password", false).await;
+    response
+        .assert_redirect_to("http://localhost/dashboard")
+        .assert_authenticated()
+        .assert_reported::<std::io::Error>();
+
+    app.post("/logout")
+        .with_cookies_from(&response)
+        .await
+        .assert_redirect_to("/")
+        .assert_guest();
+
+    let reported = reported.lock().unwrap().clone();
+    assert_eq!(reported.len(), 2, "{reported:?}");
+    assert!(reported[0].contains("the audit log is down"), "{reported:?}");
+    assert!(reported[1].contains("the audit log panicked"), "{reported:?}");
 }
 
 /// Ask for a reset link for `email`, open it, and return the token and the email its page shows.

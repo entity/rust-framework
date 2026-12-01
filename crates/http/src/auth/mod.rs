@@ -1,5 +1,6 @@
 //! `laravel::auth`, which the `laravel-rust` package documents.
 
+pub mod events;
 mod guard;
 mod middleware;
 #[doc(hidden)]

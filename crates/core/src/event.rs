@@ -1,8 +1,8 @@
 //! How the crates below the event dispatcher dispatch events to it.
 //!
-//! Models and the queue worker dispatch events, and the dispatcher builds after both of them,
-//! since a queued listener is a job. The application gives its context the dispatcher's entry
-//! point as a [`Dispatch`], and [`dispatch`] calls it.
+//! Models, the queue worker, and the session guard dispatch events, and the dispatcher builds
+//! after the crates they live in, since a queued listener is a job. The application gives its
+//! context the dispatcher's entry point as a [`Dispatch`], and [`dispatch`] calls it.
 
 use std::any::{Any, TypeId, type_name};
 use std::future::Future;
