@@ -520,6 +520,9 @@ impl<U: Authenticatable> Auth<U> {
     /// token, which also invalidates their remember cookies on other devices. It then removes the
     /// session's data and gives the session a new ID and CSRF token.
     ///
+    /// To keep the user logged in on their other devices, use
+    /// [`logout_current_device`](Self::logout_current_device).
+    ///
     /// # Errors
     ///
     /// Fails when the provider can't store the new remember token, or the session can't be
@@ -535,19 +538,22 @@ impl<U: Authenticatable> Auth<U> {
                 .await?;
         }
 
-        self.forget_remember_cookie(state);
-        state.session.invalidate()?;
-        let replaced = std::mem::replace(
-            &mut *self.current(),
-            Current {
-                user: Loaded::Guest,
-                remember_token: None,
-            },
-        );
-        // Drop the logged-out user after the lock, since the user type's `Drop` is application code...
-        drop(replaced);
+        self.log_out(state)
+    }
 
-        Ok(())
+    /// Logs the user out of the current device only. Like [`logout`](Self::logout), it removes the
+    /// remember cookie and the session's data and gives the session a new ID and CSRF token, but
+    /// it keeps the user's remember token, so their remember cookies on other devices keep working.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the session can't be invalidated. Fails with a `500` when the request has no
+    /// session guard for `U`, as [`validate`](Self::validate) does.
+    #[expect(clippy::unused_async, reason = "the same signature as `logout`")]
+    pub async fn logout_current_device(&self) -> Result<()> {
+        let state = self.stateful("logout_current_device")?;
+
+        self.log_out(state)
     }
 
     /// Whether the password matches the logged-in user's password, such as the value of a
@@ -641,6 +647,22 @@ impl<U: Authenticatable> Auth<U> {
         self.log_in(&user, remember).await?;
 
         Ok(user)
+    }
+
+    fn log_out(&self, state: &Stateful<U>) -> Result<()> {
+        self.forget_remember_cookie(state);
+        state.session.invalidate()?;
+        let replaced = std::mem::replace(
+            &mut *self.current(),
+            Current {
+                user: Loaded::Guest,
+                remember_token: None,
+            },
+        );
+        // Drop the logged-out user after the lock, since the user type's `Drop` is application code...
+        drop(replaced);
+
+        Ok(())
     }
 
     /// Loads the user from the session or, failing that, from the remember cookie. A session or

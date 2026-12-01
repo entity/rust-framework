@@ -332,6 +332,12 @@ async fn logout(auth: Auth<User>) -> laravel::Result<Redirect> {
     Ok(Redirect::to("/"))
 }
 
+async fn logout_current_device(auth: Auth<User>) -> laravel::Result<Redirect> {
+    auth.logout_current_device().await?;
+
+    Ok(Redirect::to("/"))
+}
+
 /// Renames a team. Only Taylor may, and the name can't be the team's slug.
 #[derive(Deserialize, Validate)]
 struct RenameTeam {
@@ -494,6 +500,7 @@ fn configure(users: &Arc<Users>) -> ApplicationBuilder {
                         route.get("/keyed", me);
                     });
                 route.post("/logout", logout);
+                route.post("/logout-current-device", logout_current_device);
                 route.post("/sessions/{email}", log_in_by_email);
                 route.post("/password", update_password).middleware(Authenticate);
                 route.post("/password/default", reset_to_a_default_password);
@@ -514,6 +521,7 @@ fn configure(users: &Arc<Users>) -> ApplicationBuilder {
                 route.middleware(Authenticate::via::<EmailTokens>()).group(|route| {
                     route.get("/me", me);
                     route.post("/logout", api_logout);
+                    route.post("/logout-current-device", logout_current_device);
                     route.get("/logged-in", logged_in);
                 });
             });
@@ -775,6 +783,28 @@ async fn logging_out_forgets_the_user_and_their_other_remember_cookies() {
         .cookie("remember_web", laptop.cookie("remember_web").unwrap())
         .await
         .assert_redirect_to("http://localhost/login");
+}
+
+#[tokio::test]
+async fn logging_out_the_current_device_keeps_the_users_other_remember_cookies() {
+    let (app, users) = with_taylor().await;
+    let laptop = log_in(&app, "secret-password", true).await;
+    let phone = log_in(&app, "secret-password", true).await;
+    let token = users.get("taylor@example.com").remember_token;
+
+    let response = app.post("/logout-current-device").with_cookies_from(&phone).await;
+    response.assert_redirect_to("/").assert_cookie_expired("remember_web");
+    assert_eq!(users.get("taylor@example.com").remember_token, token);
+
+    app.get("/dashboard")
+        .with_cookies_from(&response)
+        .await
+        .assert_redirect_to("http://localhost/login");
+    app.get("/dashboard")
+        .cookie("remember_web", laptop.cookie("remember_web").unwrap())
+        .await
+        .assert_ok()
+        .assert_see("Hello, taylor@example.com");
 }
 
 #[tokio::test]
@@ -1129,6 +1159,11 @@ async fn session_methods_fail_for_users_from_a_request_guard() {
         .await
         .assert_internal_server_error()
         .assert_see("needs a session guard");
+    app.post("/api/logout-current-device")
+        .header("authorization", "Bearer taylor@example.com")
+        .await
+        .assert_internal_server_error()
+        .assert_see("`Auth::logout_current_device` needs a session guard");
 }
 
 #[tokio::test]

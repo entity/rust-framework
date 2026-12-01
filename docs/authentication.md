@@ -16,6 +16,7 @@
     - [Redirecting guests](#redirecting-guests)
     - [Pages for guests only](#pages-for-guests-only)
 - [Logging out](#logging-out)
+    - [Logging out the current device](#logging-out-the-current-device)
     - [Logging out other devices](#logging-out-other-devices)
 - [Changing a password](#changing-a-password)
 - [Stateless authentication](#request-guards)
@@ -411,6 +412,15 @@ impl inertia::Middleware for HandleInertiaRequests {
 }
 ```
 
+<a name="logging-out-the-current-device"></a>
+### Logging out the current device
+
+To log the user out of the current device only, call `logout_current_device`. Like `logout`, it clears the session, regenerates the session ID and CSRF token, and removes this browser's "remember me" cookie, but the user's "remember me" cookies on their other devices keep working:
+
+```rust
+auth.logout_current_device().await?;
+```
+
 <a name="logging-out-other-devices"></a>
 ### Logging out other devices
 
@@ -524,7 +534,7 @@ pub async fn me(Authenticated(user): Authenticated<User>) -> Json<User> {
 }
 ```
 
-A request guard needs no session, so it works on routes in the `api` group. Because there's no session there, `login`, `attempt`, `logout`, and `update_password` return a server error on those routes.
+A request guard needs no session, so it works on routes in the `api` group. Because there's no session there, `login`, `attempt`, `logout`, `logout_current_device`, and `update_password` return a server error on those routes.
 
 <a name="testing"></a>
 ## Testing
