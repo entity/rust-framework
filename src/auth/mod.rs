@@ -46,6 +46,7 @@
 //! [`Authenticate`] middleware. [`Passwords`] sends password reset links and resets passwords.
 //! [`EmailVerification`] sends email verification links and verifies emails, and
 //! [`RequireVerifiedEmail`] keeps users who haven't verified their email out of routes.
+//! [`has_verified_email`] tells whether a user of a generic type has verified their email.
 //!
 //! To authenticate requests by something other than the session, such as an API key, implement
 //! [`RequestGuard`] and protect routes with [`Authenticate::via`].
@@ -61,7 +62,7 @@ pub use laravel_http::auth::{__Page, __PageKind, __VerifiedUser, __authenticated
 pub use laravel_http::auth::{
     Ability, Access, Auth, AuthConfig, Authenticatable, Authenticate, AuthenticateVia, Authenticated, Authorizable,
     Decision, MustVerifyEmail, PendingAttempt, PendingLogin, RedirectIfAuthenticated, RememberToken, RequestGuard,
-    RequireVerifiedEmail, UserProvider, page, policy,
+    RequireVerifiedEmail, UserProvider, has_verified_email, page, policy,
 };
 
 pub use self::passwords::{Passwords, ResetPasswordEmail};

@@ -1751,6 +1751,29 @@ async fn users_whose_type_doesnt_verify_emails_pass_require_verified_email() {
         .assert_see("Settings for 7");
 }
 
+#[test]
+fn users_whose_type_doesnt_verify_emails_count_as_verified() {
+    let mut user = User {
+        id: 1,
+        email: "taylor@example.com".to_owned(),
+        email_verified_at: None,
+        password: None,
+        remember_token: None,
+    };
+    let member = Member {
+        id: 7,
+        password: None,
+        remember_token: None,
+    };
+
+    assert!(!auth::has_verified_email(&user));
+    assert!(auth::has_verified_email(&member));
+
+    user.email_verified_at = Some(Timestamp::from_second(1_800_000_000).unwrap());
+
+    assert!(auth::has_verified_email(&user));
+}
+
 /// The panic a test request gets from an application whose auth pages are invalid, or an empty
 /// string when the request is served.
 async fn serving_problems(app: Application) -> String {
