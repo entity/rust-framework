@@ -256,6 +256,9 @@ pub(crate) fn parse_postgres_url(raw: &str) -> Result<PostgresOptions> {
         &mut options.database,
     )?;
 
+    let mut explicit_ssl_mode = false;
+    let mut system_root_cert = false;
+
     for (key, value) in parsed.query_pairs() {
         match key.as_ref() {
             "host" => {
@@ -273,8 +276,19 @@ pub(crate) fn parse_postgres_url(raw: &str) -> Result<PostgresOptions> {
             "user" => options.username = value.into_owned(),
             "password" => options.password = Some(value.into_owned()),
             "dbname" => options.database = Some(value.into_owned()),
-            "sslmode" | "ssl-mode" => options.ssl_mode = value.parse::<SslMode>()?,
-            "sslrootcert" => options.ssl_root_cert = Some(value.into_owned().into()),
+            "sslmode" | "ssl-mode" => {
+                explicit_ssl_mode = true;
+                options.ssl_mode = value.parse::<SslMode>()?;
+            }
+            "sslrootcert" => {
+                if value == "system" {
+                    system_root_cert = true;
+                    options.ssl_root_cert = None;
+                } else {
+                    system_root_cert = false;
+                    options.ssl_root_cert = Some(value.into_owned().into());
+                }
+            }
             "sslcert" => options.ssl_client_cert = Some(value.into_owned().into()),
             "sslkey" => options.ssl_client_key = Some(value.into_owned().into()),
             "application_name" => options.application_name = Some(value.into_owned()),
@@ -285,6 +299,16 @@ pub(crate) fn parse_postgres_url(raw: &str) -> Result<PostgresOptions> {
                     .map_err(|_| crate::error::fail(format!("invalid `statement_cache_capacity` value `{value}`")))?;
             }
             _ => {}
+        }
+    }
+
+    if system_root_cert {
+        if !explicit_ssl_mode {
+            options.ssl_mode = SslMode::VerifyFull;
+        } else if !matches!(options.ssl_mode, SslMode::VerifyFull | SslMode::VerifyCa) {
+            return Err(crate::error::fail(
+                "`sslrootcert=system` requires `sslmode=verify-full` or `sslmode=verify-ca`",
+            ));
         }
     }
 
@@ -411,4 +435,44 @@ pub(crate) fn parse_sqlite_url(raw: &str) -> Result<SqliteOptions> {
     }
 
     Ok(options)
+}
+
+#[cfg(all(test, feature = "database-postgres"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn postgres_sslrootcert_system_uses_default_roots_with_verify_full() {
+        let with_mode =
+            parse_postgres_url("postgres://app:secret@db.psdb.cloud:5432/app?sslmode=verify-full&sslrootcert=system")
+                .unwrap();
+        assert_eq!(with_mode.ssl_mode, SslMode::VerifyFull);
+        assert_eq!(with_mode.ssl_root_cert, None);
+
+        let with_ca = parse_postgres_url("postgres://app@db/app?sslrootcert=system&sslmode=verify-ca").unwrap();
+        assert_eq!(with_ca.ssl_mode, SslMode::VerifyCa);
+        assert_eq!(with_ca.ssl_root_cert, None);
+
+        let implicit = parse_postgres_url("postgres://app@db/app?sslrootcert=system").unwrap();
+        assert_eq!(implicit.ssl_mode, SslMode::VerifyFull);
+        assert_eq!(implicit.ssl_root_cert, None);
+    }
+
+    #[test]
+    fn postgres_sslrootcert_system_rejects_weaker_sslmodes() {
+        for mode in ["disable", "prefer", "require"] {
+            let url = format!("postgres://app@db/app?sslmode={mode}&sslrootcert=system");
+            assert!(
+                parse_postgres_url(&url).is_err(),
+                "expected sslmode={mode} with sslrootcert=system to fail"
+            );
+        }
+    }
+
+    #[test]
+    fn postgres_sslrootcert_file_path_is_kept() {
+        let options =
+            parse_postgres_url("postgres://app@db/app?sslmode=verify-full&sslrootcert=/etc/ssl/ca.pem").unwrap();
+        assert_eq!(options.ssl_root_cert, Some(PathBuf::from("/etc/ssl/ca.pem")));
+    }
 }
