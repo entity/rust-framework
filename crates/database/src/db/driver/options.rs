@@ -305,9 +305,9 @@ pub(crate) fn parse_postgres_url(raw: &str) -> Result<PostgresOptions> {
     if system_root_cert {
         if !explicit_ssl_mode {
             options.ssl_mode = SslMode::VerifyFull;
-        } else if !matches!(options.ssl_mode, SslMode::VerifyFull | SslMode::VerifyCa) {
+        } else if options.ssl_mode != SslMode::VerifyFull {
             return Err(crate::error::fail(
-                "`sslrootcert=system` requires `sslmode=verify-full` or `sslmode=verify-ca`",
+                "`sslrootcert=system` requires `sslmode=verify-full`",
             ));
         }
     }
@@ -439,6 +439,8 @@ pub(crate) fn parse_sqlite_url(raw: &str) -> Result<SqliteOptions> {
 
 #[cfg(all(test, feature = "database-postgres"))]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     #[test]
@@ -448,10 +450,7 @@ mod tests {
                 .unwrap();
         assert_eq!(with_mode.ssl_mode, SslMode::VerifyFull);
         assert_eq!(with_mode.ssl_root_cert, None);
-
-        let with_ca = parse_postgres_url("postgres://app@db/app?sslrootcert=system&sslmode=verify-ca").unwrap();
-        assert_eq!(with_ca.ssl_mode, SslMode::VerifyCa);
-        assert_eq!(with_ca.ssl_root_cert, None);
+        super::super::tls::client_config(with_mode.ssl_mode, with_mode.ssl_root_cert.as_deref(), None, None).unwrap();
 
         let implicit = parse_postgres_url("postgres://app@db/app?sslrootcert=system").unwrap();
         assert_eq!(implicit.ssl_mode, SslMode::VerifyFull);
@@ -460,7 +459,7 @@ mod tests {
 
     #[test]
     fn postgres_sslrootcert_system_rejects_weaker_sslmodes() {
-        for mode in ["disable", "prefer", "require"] {
+        for mode in ["disable", "allow", "prefer", "require", "verify-ca"] {
             let url = format!("postgres://app@db/app?sslmode={mode}&sslrootcert=system");
             assert!(
                 parse_postgres_url(&url).is_err(),
@@ -474,5 +473,13 @@ mod tests {
         let options =
             parse_postgres_url("postgres://app@db/app?sslmode=verify-full&sslrootcert=/etc/ssl/ca.pem").unwrap();
         assert_eq!(options.ssl_root_cert, Some(PathBuf::from("/etc/ssl/ca.pem")));
+
+        let local = parse_postgres_url("postgres://app@db/app?sslmode=verify-full&sslrootcert=./system").unwrap();
+        assert_eq!(local.ssl_root_cert, Some(PathBuf::from("./system")));
+
+        let overridden =
+            parse_postgres_url("postgres://app@db/app?sslrootcert=system&sslrootcert=/etc/ssl/ca.pem").unwrap();
+        assert_eq!(overridden.ssl_mode, SslMode::Prefer);
+        assert_eq!(overridden.ssl_root_cert, Some(PathBuf::from("/etc/ssl/ca.pem")));
     }
 }
