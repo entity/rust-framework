@@ -374,6 +374,39 @@ impl<M> Builder<M> {
         }
     }
 
+    /// Consumes this query into an untyped `Builder<()>` without cloning `on` or `select`.
+    pub(crate) fn into_untyped(self) -> Builder {
+        Builder {
+            on: self.on,
+            select: self.select,
+            use_write_connection: self.use_write_connection,
+            called_at: self.called_at,
+            eager: Vec::new(),
+            creates: Creates::default(),
+            timestamps: Timestamps::default(),
+            model_table: None,
+            model: PhantomData,
+        }
+    }
+
+    /// Transforms this query's `Select` using an untyped `Builder` helper without cloning `Select`.
+    pub(crate) fn map_select(mut self, f: impl FnOnce(Builder) -> Builder) -> Self {
+        let placeholder = Select::new(Source::from(""));
+        let untyped = Builder {
+            on: On::Default,
+            select: std::mem::replace(&mut self.select, placeholder),
+            use_write_connection: self.use_write_connection,
+            called_at: self.called_at,
+            eager: Vec::new(),
+            creates: Creates::default(),
+            timestamps: Timestamps::default(),
+            model_table: None,
+            model: PhantomData,
+        };
+        self.select = f(untyped).select;
+        self
+    }
+
     /// A query of `from` on this query's connection, with none of this query's clauses.
     pub(crate) fn reading(&self, from: impl Into<Source>) -> Self {
         let mut query = self.clone();

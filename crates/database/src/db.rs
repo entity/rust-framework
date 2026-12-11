@@ -55,7 +55,7 @@ pub use self::builder::{
 pub use self::builder::{
     BuilderInternals, ColumnTest, ConditionInternals, ExprInternals, Operator, OrderInternals, Test,
 };
-pub(crate) use self::builder::{ColumnName, ExprKind, On, Requalify, SourceKind, row_number};
+pub(crate) use self::builder::{ColumnName, ExprKind, On, Requalify, Select, SourceKind, row_number};
 pub(crate) use self::builder::{Creates, Entries, InlineColumn, Loader, Timestamps};
 pub use self::callbacks::{AfterCommitError, after_commit};
 pub use self::connection::Connection;
