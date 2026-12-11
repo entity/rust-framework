@@ -1,6 +1,11 @@
 use std::any::{TypeId, type_name};
+use std::convert::Infallible;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
 
-use axum::extract::{FromRequest, FromRequestParts};
+use axum::extract::{FromRequest, FromRequestParts, Request};
+use axum::response::{IntoResponse as AxumIntoResponse, Response};
 use axum::routing::{MethodFilter, MethodRouter};
 
 use crate::http::IntoResponse;
@@ -76,30 +81,113 @@ pub trait Handler<T>: Clone + Send + Sync + 'static {
     fn into_method_router(self, filter: MethodFilter) -> MethodRouter;
 }
 
+type ErasedFuture = Pin<Box<dyn Future<Output = Response> + Send>>;
+type ErasedHandler = Arc<dyn Fn(Request) -> ErasedFuture + Send + Sync>;
+
+#[derive(Clone)]
+struct BoxedHandler(ErasedHandler);
+
+struct BoxedHandlerFuture(ErasedFuture);
+
+impl Future for BoxedHandlerFuture {
+    type Output = Result<Response, Infallible>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.0.as_mut().poll(cx).map(Ok)
+    }
+}
+
+impl tower::Service<Request> for BoxedHandler {
+    type Response = Response;
+    type Error = Infallible;
+    type Future = BoxedHandlerFuture;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: Request) -> Self::Future {
+        BoxedHandlerFuture((self.0)(request))
+    }
+}
+
+fn method_router(filter: MethodFilter, handler: ErasedHandler) -> MethodRouter {
+    axum::routing::on_service(filter, BoxedHandler(handler))
+}
+
 impl<F, Fut> Handler<()> for F
 where
     F: FnOnce() -> Fut + Clone + Send + Sync + 'static,
     Fut: Future<Output: IntoResponse> + Send,
 {
     fn into_method_router(self, filter: MethodFilter) -> MethodRouter {
-        axum::routing::on(filter, move || async move { self().await.into_response().into_http() })
+        method_router(
+            filter,
+            Arc::new(move |_request: Request| {
+                let handler = self.clone();
+                Box::pin(async move { handler().await.into_response().into_http() })
+            }),
+        )
     }
 }
 
 macro_rules! handler {
-    ($($part:ident: $Part:ident),* ; $last:ident: $Last:ident) => {
-        impl<F, Fut, M, $($Part,)* $Last> Handler<(M, $($Part,)* $Last)> for F
+    (; $last:ident: $Last:ident) => {
+        impl<F, Fut, M, $Last> Handler<(M, $Last)> for F
         where
-            F: FnOnce($($Part,)* $Last) -> Fut + Clone + Send + Sync + 'static,
+            F: FnOnce($Last) -> Fut + Clone + Send + Sync + 'static,
             Fut: Future<Output: IntoResponse> + Send,
-            $($Part: FromRequestParts<()> + Send + 'static,)*
             $Last: FromRequest<(), M> + Send + 'static,
             M: 'static,
         {
             fn into_method_router(self, filter: MethodFilter) -> MethodRouter {
-                axum::routing::on(filter, move |$($part: $Part,)* $last: $Last| async move {
-                    self($($part,)* $last).await.into_response().into_http()
-                })
+                method_router(
+                    filter,
+                    Arc::new(move |request: Request| {
+                        let handler = self.clone();
+                        Box::pin(async move {
+                            let $last = match $Last::from_request(request, &()).await {
+                                Ok(value) => value,
+                                Err(rejection) => return AxumIntoResponse::into_response(rejection),
+                            };
+                            handler($last).await.into_response().into_http()
+                        })
+                    }),
+                )
+            }
+        }
+    };
+    ($($part:ident: $Part:ident),+ ; $last:ident: $Last:ident) => {
+        impl<F, Fut, M, $($Part,)+ $Last> Handler<(M, $($Part,)+ $Last)> for F
+        where
+            F: FnOnce($($Part,)+ $Last) -> Fut + Clone + Send + Sync + 'static,
+            Fut: Future<Output: IntoResponse> + Send,
+            $($Part: FromRequestParts<()> + Send + 'static,)+
+            $Last: FromRequest<(), M> + Send + 'static,
+            M: 'static,
+        {
+            fn into_method_router(self, filter: MethodFilter) -> MethodRouter {
+                method_router(
+                    filter,
+                    Arc::new(move |request: Request| {
+                        let handler = self.clone();
+                        Box::pin(async move {
+                            let (mut parts, body) = request.into_parts();
+                            $(
+                                let $part = match $Part::from_request_parts(&mut parts, &()).await {
+                                    Ok(value) => value,
+                                    Err(rejection) => return AxumIntoResponse::into_response(rejection),
+                                };
+                            )+
+                            let request = Request::from_parts(parts, body);
+                            let $last = match $Last::from_request(request, &()).await {
+                                Ok(value) => value,
+                                Err(rejection) => return AxumIntoResponse::into_response(rejection),
+                            };
+                            handler($($part,)+ $last).await.into_response().into_http()
+                        })
+                    }),
+                )
             }
         }
     };
