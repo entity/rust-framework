@@ -411,10 +411,6 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
         }))
         .unzip();
     let unloaded: Vec<TokenStream> = relations.iter().map(|relation| relation.unloaded(name)).collect();
-    let loaded_flags: Vec<Ident> = relation_idents
-        .iter()
-        .map(|ident| format_ident!("__loaded_{}", ident.unraw()))
-        .collect();
     let result = quote!(::laravel::Result);
     let future = quote!(impl ::core::future::Future);
     let send = quote!(::core::marker::Send);
@@ -836,16 +832,18 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
             /// If the row is gone, this fails with `ModelNotFound` and leaves the model as it was.
             #[track_caller]
             #vis fn refresh(&mut self) -> #future<Output = #result<()>> + #send + '_ {
-                let __laravel_fresh = ::laravel::model::__refresh(self);
-                #(let #loaded_flags = self.#relation_idents.is_loaded();)*
-                async move {
-                    let mut __laravel_fresh = __laravel_fresh.await?;
+                let __laravel_fresh = ::laravel::model::__refresh(self, &|__laravel_query| {
                     #(
-                        if #loaded_flags {
-                            __laravel_fresh.load(Self::#relation_idents).await?;
-                        }
+                        let __laravel_query = if self.#relation_idents.is_loaded() {
+                            __laravel_query.with(Self::#relation_idents)
+                        } else {
+                            __laravel_query
+                        };
                     )*
-                    *self = __laravel_fresh;
+                    __laravel_query
+                });
+                async move {
+                    *self = __laravel_fresh.await?;
                     ::core::result::Result::Ok(())
                 }
             }

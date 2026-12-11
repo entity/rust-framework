@@ -594,8 +594,17 @@ pub(super) fn add<M>(loaders: &mut Vec<Arc<dyn Loader<M>>>, loader: Arc<dyn Load
 }
 
 impl<M: Model, N: Model> Loader<M> for Eager<M, N> {
-    fn load<'a>(&'a self, models: &'a mut [&mut M], location: &'static Location<'static>) -> BoxFuture<'a, Result<()>> {
-        self.relation.load(models, self.related.query.clone(), location)
+    fn load<'a>(
+        &'a self,
+        models: &'a mut [&mut M],
+        use_write_connection: bool,
+        location: &'static Location<'static>,
+    ) -> BoxFuture<'a, Result<()>> {
+        let mut query = self.related.query.clone();
+        if use_write_connection {
+            query = query.use_write_connection();
+        }
+        self.relation.load(models, query, location)
     }
 
     fn load_missing<'a>(
@@ -631,8 +640,16 @@ struct Aggregated<M: Model, N: Model> {
 }
 
 impl<M: Model, N: Model> Loader<M> for Aggregated<M, N> {
-    fn load<'a>(&'a self, models: &'a mut [&mut M], location: &'static Location<'static>) -> BoxFuture<'a, Result<()>> {
-        let query = self.eager.related.query.clone();
+    fn load<'a>(
+        &'a self,
+        models: &'a mut [&mut M],
+        use_write_connection: bool,
+        location: &'static Location<'static>,
+    ) -> BoxFuture<'a, Result<()>> {
+        let mut query = self.eager.related.query.clone();
+        if use_write_connection {
+            query = query.use_write_connection();
+        }
         self.eager
             .relation
             .aggregate(models, query, &self.aggregate, false, location)
@@ -923,6 +940,7 @@ impl<M: Model> Builder<M> {
 pub(super) async fn load_all<M>(
     loaders: &[Arc<dyn Loader<M>>],
     models: &mut [M],
+    use_write_connection: bool,
     location: &'static Location<'static>,
 ) -> Result<()> {
     if models.is_empty() {
@@ -930,7 +948,7 @@ pub(super) async fn load_all<M>(
     }
     let mut models: Vec<&mut M> = models.iter_mut().collect();
     for loader in loaders {
-        loader.load(&mut models, location).await?;
+        loader.load(&mut models, use_write_connection, location).await?;
     }
 
     Ok(())
@@ -941,7 +959,7 @@ pub(super) async fn load_all<M>(
 pub fn __load<M: Model>(models: &mut [M], relations: impl IntoEager<M>) -> BoxFuture<'_, Result<()>> {
     let location = Location::caller();
     let loaders = relations.__with(__query::<M>()).eager;
-    Box::pin(async move { load_all(&loaders, models, location).await })
+    Box::pin(async move { load_all(&loaders, models, false, location).await })
 }
 
 /// Methods on a list of models, such as the `Vec` that a query returns, which read the models'
@@ -1096,7 +1114,8 @@ pub trait ModelList<M: Model> {
 #[track_caller]
 fn load_aggregates<M: Model>(models: &mut [M], query: Builder<M>) -> BoxFuture<'_, Result<()>> {
     let location = Location::caller();
-    Box::pin(async move { load_all(&query.eager, models, location).await })
+    let use_write_connection = query.uses_write_connection();
+    Box::pin(async move { load_all(&query.eager, models, use_write_connection, location).await })
 }
 
 impl<M: Model> ModelList<M> for [M] {
@@ -1366,8 +1385,12 @@ struct Through<N: Model> {
 /// inside `laravel-rust-database`.
 #[doc(hidden)]
 pub trait UntypedHop: Send + Sync + 'static {
+    /// Returns the intermediate model's table.
     fn table(&self) -> &'static str;
-    fn join_untyped(&self, query: Builder, intermediate: &str, through: &'static str) -> Builder;
+
+    /// Returns `query` joined to the intermediate table under `intermediate`, like
+    /// [`AnyRelation::join_parent`]. Error messages name the through relation as `through`.
+    fn join(&self, query: Builder, intermediate: &str, through: &'static str) -> Builder;
 }
 
 /// The second relation of a through relation, seen from an intermediate model whose type it
@@ -1386,7 +1409,7 @@ impl<I: Model, N: Model, F: 'static> UntypedHop for Second<I, N, F> {
         I::META.table
     }
 
-    fn join_untyped(&self, query: Builder, intermediate: &str, through: &'static str) -> Builder {
+    fn join(&self, query: Builder, intermediate: &str, through: &'static str) -> Builder {
         relation_of::<I, N, F>().join_parent(query, intermediate, through)
     }
 }
@@ -1859,14 +1882,18 @@ impl Plan<'_> {
         self.filter.and_then(|filter| filter())
     }
 
+    /// Returns the parent's column that holds the shared key.
     fn parent_column(&self) -> Expr {
         col(format!("{}.{}", self.parent_table, self.parent_column))
     }
 
+    /// Returns the related-side column that holds the parent's key.
     fn through_column(&self) -> Expr {
         self.through_on(self.intermediate())
     }
 
+    /// Returns [`Self::through_column`], with a through relation's intermediate table named
+    /// `intermediate`.
     fn through_on(&self, intermediate: &str) -> Expr {
         match self.kind {
             PlanKind::Has { .. } | PlanKind::BelongsTo => {
@@ -1879,6 +1906,11 @@ impl Plan<'_> {
         }
     }
 
+    /// Returns the name that a through relation's queries give its intermediate table.
+    ///
+    /// The name is the table's own name, or an alias when the parent or related model reads the
+    /// same table. Other relations have no intermediate table, so they get an empty name that
+    /// they never read.
     fn intermediate(&self) -> &'static str {
         let PlanKind::Through { second, .. } = self.kind else {
             return "";
@@ -1891,10 +1923,20 @@ impl Plan<'_> {
         }
     }
 
+    /// Returns `query` with the joins and conditions that reach the related rows from the parent.
+    /// For a relation with `of_many`, the query keeps only the row it picks for each parent.
     fn related(&self, query: Builder) -> Builder {
         self.apply_pick(self.joined(query, self.intermediate()), None)
     }
 
+    /// Returns `query` joined to the table that links it to the parent.
+    ///
+    /// A `#[belongs_to_many]` relation joins the join table, and a through relation joins the
+    /// intermediate table, named `intermediate`. A `#[morph_one]` or `#[morph_many]` relation
+    /// filters to the parent's morph name instead.
+    ///
+    /// A relation with a `filter` also keeps only the rows that meet it. A through relation keeps
+    /// only the intermediate rows that meet its first relation's `filter`.
     fn joined(&self, query: Builder, intermediate: &str) -> Builder {
         let query = query.filter(self.condition());
         match self.kind {
@@ -1917,7 +1959,7 @@ impl Plan<'_> {
                 }
             }
             PlanKind::Through { second, morph, filter } => {
-                let query = second.join_untyped(query, intermediate, self.name);
+                let query = second.join(query, intermediate, self.name);
                 let query = match morph {
                     Some(column) => query.filter(col(format!("{intermediate}.{column}")).eq(self.parent_morph)),
                     None => query,
@@ -1938,6 +1980,17 @@ impl Plan<'_> {
         }
     }
 
+    /// Restricts `query`, a query of the related rows, to the single row that `of_many` picks for
+    /// each parent, or returns `query` unchanged for a relation without `of_many`.
+    ///
+    /// With `keys`, the pick reads only the related rows of the parents with those keys. Without
+    /// them, as in `has`, it reads every parent's related rows. Either way the subquery doesn't
+    /// correlate with the outer query, so a database runs it once.
+    ///
+    /// A grouped subquery finds each parent's largest or smallest value of the column, which an
+    /// index answers without reading every row, and `max` and `min` skip NULLs. A second grouped
+    /// subquery breaks ties by key. Keys without `max` and `min`, such as PostgreSQL's `uuid`, rank
+    /// the tied rows with `row_number()` instead. Conditions that a caller adds apply after the pick.
     fn apply_pick(&self, query: Builder, keys: Option<&[Expr]>) -> Builder {
         let Some(of_many) = self.of_many else {
             return query;
@@ -1998,6 +2051,8 @@ impl Plan<'_> {
         query.filter(target_key.is_in(first))
     }
 
+    /// Returns the related rows that `of_many` picks from, under aliases so they don't clash with
+    /// an outer query's tables.
     fn candidates(&self, of_many: OfMany) -> Candidates {
         let intermediate = reserved_alias();
         let on = match self.related_connection {
@@ -2016,6 +2071,7 @@ impl Plan<'_> {
         }
     }
 
+    /// Prepares `query` to aggregate its related rows, dropping ordering, limit, and offset.
     fn aggregate_query(&self, query: Builder) -> Builder {
         let mut related = self.joined(query, self.intermediate());
         related.select.order_by.clear();
@@ -2024,6 +2080,13 @@ impl Plan<'_> {
         related
     }
 
+    /// Returns `related` reduced to `aggregate` over the rows of the one parent that a caller
+    /// narrows it to, or `None` when grouping every parent's rows beats a query per parent.
+    ///
+    /// `exists` stops at the first matching row. `max` and `min` on an unjoined `#[has_one]`,
+    /// `#[has_many]`, `#[morph_one]`, or `#[morph_many]` relation let a composite index on
+    /// `(foreign_key, column)` answer each parent in one probe. A `#[belongs_to]` relation and an
+    /// `of_many` relation already read at most one related row per key, so they always group.
     fn per_parent(
         &self,
         related: &Builder,
@@ -2070,6 +2133,8 @@ impl Plan<'_> {
         Ok(Some(query))
     }
 
+    /// Returns [`per_parent`](Self::per_parent)'s query correlated to the parent row of an outer
+    /// query on `parent_on`, or `None` when the parent's aggregate needs a grouped query.
     fn correlated_aggregate(
         &self,
         related: &Builder,
@@ -2187,6 +2252,8 @@ impl Plan<'_> {
         Ok(batches)
     }
 
+    /// Runs `aggregate` over `keys`: a single-parent query when [`per_parent`](Self::per_parent)
+    /// has one, or chunked correlated/grouped queries otherwise.
     async fn run_aggregate(
         &self,
         owners: Builder,
@@ -2211,6 +2278,9 @@ impl Plan<'_> {
 
         let mut all_rows = Vec::new();
         let mut owners = owners.called_at(location);
+        if related.uses_write_connection() {
+            owners = owners.use_write_connection();
+        }
         if let Some(value) = self.correlated_aggregate(&related, &owners.on, &through, aggregate, location)? {
             if self.parent_column != self.parent_key_name {
                 owners.select.group_by = vec![self.parent_column()];
@@ -2369,11 +2439,7 @@ where
                     }
                     return Ok(());
                 }
-                AggregateOutcome::Single(row) => row
-                    .into_iter()
-                    .zip(keys.iter().take(1))
-                    .map(|(row, key)| (key.clone(), row))
-                    .collect(),
+                AggregateOutcome::Single(row) => row.map(|row| (keys[0].clone(), row)).into_iter().collect(),
                 AggregateOutcome::Rows(fetched) => {
                     let mut map = HashMap::with_capacity(fetched.len());
                     for row in fetched {
@@ -2621,6 +2687,7 @@ where
     if keys.is_empty() {
         return Ok(Vec::new());
     }
+    let use_write_connection = query.uses_write_connection();
     let loaders = query.eager.clone();
     let mut rows = query.model_rows().called_at(location);
     rows.select.columns.push(plan.through_column().alias(THROUGH));
@@ -2640,7 +2707,7 @@ where
         .into_iter()
         .map(|Related(key, model, join)| ((key, join), model))
         .unzip();
-    load_all(&loaders, &mut models, location).await?;
+    load_all(&loaders, &mut models, use_write_connection, location).await?;
 
     Ok(rows
         .into_iter()

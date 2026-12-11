@@ -273,6 +273,7 @@ pub trait __MorphVariant<E: Morph>: Send + Sync {
         keys: Vec<E::Key>,
         query: Option<&'a (dyn Any + Send + Sync)>,
         parents: &'a __Connection,
+        use_write_connection: bool,
         location: &'static Location<'static>,
     ) -> BoxFuture<'a, Result<Vec<E>>>;
 
@@ -321,11 +322,16 @@ impl<E: Morph, N: Model<Key = E::Key>> __MorphVariant<E> for __Variant<E, N> {
         keys: Vec<E::Key>,
         query: Option<&'a (dyn Any + Send + Sync)>,
         parents: &'a __Connection,
+        use_write_connection: bool,
         location: &'static Location<'static>,
     ) -> BoxFuture<'a, Result<Vec<E>>> {
         Box::pin(async move {
-            let query = query.map_or_else(__query::<N>, |query| related_query::<N>(query).query.clone());
+            let mut query = query.map_or_else(__query::<N>, |query| related_query::<N>(query).query.clone());
+            if use_write_connection {
+                query = query.use_write_connection();
+            }
             let query = parents.relate(query);
+            let use_write_connection = query.uses_write_connection();
             let loaders = query.eager.clone();
             let rows = query.model_rows().called_at(location);
             let mut models = Vec::new();
@@ -333,7 +339,7 @@ impl<E: Morph, N: Model<Key = E::Key>> __MorphVariant<E> for __Variant<E, N> {
                 let chunk = rows.clone().filter(N::META.key.expr().is_in(keys.iter().cloned()));
                 models.extend(chunk.get::<N>().await?);
             }
-            load_all(&loaders, &mut models, location).await?;
+            load_all(&loaders, &mut models, use_write_connection, location).await?;
             Ok(models.into_iter().map(self.wrap).collect())
         })
     }
@@ -639,7 +645,7 @@ async fn find<E: Morph>(
         .find(|variant| variant.morph_name() == morph.name())
         .expect("a `MorphType` holds a morph name that its enum lists");
     Ok(variant
-        .load(vec![key], None, connection, location)
+        .load(vec![key], None, connection, false, location)
         .await?
         .into_iter()
         .next())
@@ -884,7 +890,12 @@ impl<K: MorphField> MorphEager<K> {
 
     /// Loads the relation into `parents`, with one query for each variant that a parent refers
     /// to.
-    async fn load_into(&self, parents: &mut [&mut K::Parent], location: &'static Location<'static>) -> Result<()> {
+    async fn load_into(
+        &self,
+        parents: &mut [&mut K::Parent],
+        use_write_connection: bool,
+        location: &'static Location<'static>,
+    ) -> Result<()> {
         let mut keys: HashMap<&'static str, Vec<<K::Enum as Morph>::Key>> = HashMap::new();
         let mut seen = HashSet::new();
         for (morph, key) in parents.iter().filter_map(|parent| target::<K>(parent)) {
@@ -903,7 +914,10 @@ impl<K: MorphField> MorphEager<K> {
                 continue;
             };
             let query = self.query_of(variant.model());
-            for model in variant.load(keys, query, &connection, location).await? {
+            for model in variant
+                .load(keys, query, &connection, use_write_connection, location)
+                .await?
+            {
                 found.insert((variant.morph_name(), Morph::key(&model).clone()), model);
             }
         }
@@ -928,9 +942,10 @@ impl<K: MorphField> Loader<K::Parent> for MorphEager<K> {
     fn load<'a>(
         &'a self,
         models: &'a mut [&mut K::Parent],
+        use_write_connection: bool,
         location: &'static Location<'static>,
     ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(self.load_into(models, location))
+        Box::pin(self.load_into(models, use_write_connection, location))
     }
 
     fn load_missing<'a>(
@@ -943,7 +958,7 @@ impl<K: MorphField> Loader<K::Parent> for MorphEager<K> {
                 .iter_mut()
                 .filter_map(|parent| (!K::field(parent).is_loaded()).then_some(&mut **parent))
                 .collect();
-            self.load_into(&mut missing, location).await?;
+            self.load_into(&mut missing, false, location).await?;
 
             // The variants' relations load into the models that were already loaded too...
             for (model, query) in &self.variants {

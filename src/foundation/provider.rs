@@ -1,4 +1,5 @@
-use std::any::type_name;
+use std::any::{TypeId, type_name};
+use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
@@ -20,9 +21,11 @@ use crate::error::Result;
 /// Every method is optional. Each method runs for every provider, in the order the providers
 /// were added, after the framework's internal providers. When the application is created:
 ///
-/// 1. `config` sets the provider's config defaults.
-/// 2. The application's config files replace the values they need.
-/// 3. `register` declares services, routes, views, and other definitions with the final
+/// 1. `providers` registers additional service providers, which run right after this provider in
+///    every phase.
+/// 2. `config` sets the provider's config defaults.
+/// 3. The application's config files replace the values they need.
+/// 4. `register` declares services, routes, views, and other definitions with the final
 ///    config, before the application's registration callbacks run.
 ///
 /// When the application boots, `boot` runs. Services are built the first time something
@@ -64,6 +67,42 @@ use crate::error::Result;
 /// }
 /// ```
 pub trait ServiceProvider: Send + Sync + 'static {
+    /// Register additional service providers bundled with this provider.
+    ///
+    /// Added providers run right after this provider in every phase (`config`, `register`, and
+    /// `boot`), in the order they are added, and may register additional providers themselves.
+    /// Each provider type is registered once; subsequent additions of the same type are ignored.
+    /// All registered providers appear in [`Application::providers`](super::Application::providers).
+    ///
+    /// ```
+    /// use laravel::foundation::{Providers, ServiceProvider};
+    ///
+    /// pub struct MonitoringServiceProvider;
+    /// pub struct HealthServiceProvider;
+    /// pub struct UptimeServiceProvider;
+    ///
+    /// impl ServiceProvider for HealthServiceProvider {}
+    /// impl ServiceProvider for UptimeServiceProvider {}
+    ///
+    /// impl ServiceProvider for MonitoringServiceProvider {
+    ///     fn providers(&self, providers: &mut Providers) {
+    ///         providers.add(HealthServiceProvider);
+    ///         providers.add(UptimeServiceProvider);
+    ///     }
+    /// }
+    ///
+    /// let app = laravel::Application::configure()
+    ///     .with_providers(|providers| {
+    ///         providers.add(MonitoringServiceProvider);
+    ///     })
+    ///     .create();
+    ///
+    /// assert_eq!(app.providers().names().len(), 3);
+    /// ```
+    fn providers(&self, providers: &mut Providers) {
+        let _ = providers;
+    }
+
     /// Set the defaults of the provider's config sections, usually read from the environment.
     ///
     /// The application's config files run after every provider's `config` hook, so they can replace
@@ -113,6 +152,8 @@ pub trait ServiceProvider: Send + Sync + 'static {
 }
 
 pub(crate) trait AnyProvider: Send + Sync + 'static {
+    fn providers(&self, providers: &mut Providers);
+
     fn config(&self, config: &mut Config, env: &Env);
 
     fn register(&self, app: &mut Registrar);
@@ -121,6 +162,10 @@ pub(crate) trait AnyProvider: Send + Sync + 'static {
 }
 
 impl<P: ServiceProvider> AnyProvider for P {
+    fn providers(&self, providers: &mut Providers) {
+        ServiceProvider::providers(self, providers);
+    }
+
     fn config(&self, config: &mut Config, env: &Env) {
         ServiceProvider::config(self, config, env);
     }
@@ -134,9 +179,10 @@ impl<P: ServiceProvider> AnyProvider for P {
     }
 }
 
-/// A provider, with its name for error messages.
+/// A provider, with its type ID and name for deduplication and error messages.
 #[derive(Clone)]
 pub struct Provider {
+    pub(crate) type_id: TypeId,
     pub(crate) name: &'static str,
     pub(crate) provider: Arc<dyn AnyProvider>,
 }
@@ -191,6 +237,7 @@ impl Providers {
     /// Add a provider after the providers already added.
     pub fn add<P: ServiceProvider>(&mut self, provider: P) -> &mut Self {
         self.0.push(Provider {
+            type_id: TypeId::of::<P>(),
             name: type_name::<P>(),
             provider: Arc::new(provider),
         });
@@ -208,6 +255,26 @@ impl Providers {
 
     pub(super) fn extend(&mut self, providers: Self) {
         self.0.extend(providers.0);
+    }
+
+    /// The providers with the providers that each one adds right after it, deduplicated by type.
+    pub(super) fn expand(self) -> Self {
+        let mut expanded = Self::default();
+        let mut seen = HashSet::new();
+        self.expand_into(&mut expanded, &mut seen);
+        expanded
+    }
+
+    fn expand_into(self, expanded: &mut Self, seen: &mut HashSet<TypeId>) {
+        for provider in self.0 {
+            if !seen.insert(provider.type_id) {
+                continue;
+            }
+            let mut added = Self::default();
+            provider.provider.providers(&mut added);
+            expanded.0.push(provider);
+            added.expand_into(expanded, seen);
+        }
     }
 }
 
@@ -361,6 +428,85 @@ mod tests {
                     .chain(std::iter::once("application"))
                     .map(move |provider| format!("{provider}:{phase}"))
             })
+            .collect::<Vec<_>>();
+        assert_eq!(*events.lock().unwrap(), expected);
+    }
+
+    /// A package's builder, which the providers it adds register into.
+    #[derive(Default)]
+    struct Added(Vec<&'static str>);
+
+    struct Package<const ID: u8> {
+        name: &'static str,
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl<const ID: u8> ServiceProvider for Package<ID> {
+        fn providers(&self, providers: &mut Providers) {
+            match ID {
+                0 => {
+                    providers.add(Package::<1> {
+                        name: "first",
+                        events: Arc::clone(&self.events),
+                    });
+                    providers.add(Package::<3> {
+                        name: "second",
+                        events: Arc::clone(&self.events),
+                    });
+                }
+                1 => {
+                    providers.add(Package::<2> {
+                        name: "nested",
+                        events: Arc::clone(&self.events),
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        fn config(&self, _: &mut Config, _: &Env) {
+            self.events.lock().unwrap().push(format!("{}:config", self.name));
+        }
+
+        fn register(&self, app: &mut Registrar) {
+            self.events.lock().unwrap().push(format!("{}:register", self.name));
+            if ID != 0 {
+                app.builder::<Added>().0.push(self.name);
+            }
+        }
+
+        async fn boot(&self, app: &Container) -> Result<()> {
+            self.events.lock().unwrap().push(format!("{}:boot", self.name));
+            if ID == 0 {
+                assert_eq!(app.resolve::<Added>().await?.0, ["first", "nested", "second", "other"]);
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn added_providers_run_right_after_the_provider_that_adds_them_and_fill_its_builders() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let app = Application::configure()
+            .replace_env(Env::default())
+            .with_providers(|providers| {
+                providers.add(Package::<0> {
+                    name: "package",
+                    events: Arc::clone(&events),
+                });
+                providers.add(Package::<4> {
+                    name: "other",
+                    events: Arc::clone(&events),
+                });
+            })
+            .create();
+        app.boot().await.unwrap();
+
+        let order = ["package", "first", "nested", "second", "other"];
+        assert_eq!(app.providers().names().count(), order.len());
+        let expected = ["config", "register", "boot"]
+            .into_iter()
+            .flat_map(|phase| order.map(|name| format!("{name}:{phase}")))
             .collect::<Vec<_>>();
         assert_eq!(*events.lock().unwrap(), expected);
     }

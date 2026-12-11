@@ -37,8 +37,8 @@ pub struct Server {
     /// above the idle timeout of the proxy in front of the server.
     #[env("SERVER_IDLE_TIMEOUT", seconds, default = 75)]
     pub idle_timeout: ExactDuration,
-    /// How long a request's body may go without sending more bytes before reading it fails with
-    /// a `408` response, or `0` to disable, read from `SERVER_BODY_TIMEOUT`.
+    /// How long the server waits, on average, for each 16 KB of a request's body before reading it
+    /// fails with a `408` response, or `0` to disable, read from `SERVER_BODY_TIMEOUT`.
     #[env("SERVER_BODY_TIMEOUT", seconds, default = 60)]
     pub body_timeout: ExactDuration,
     /// How many files one request may upload. The body limit caps the total size of the files

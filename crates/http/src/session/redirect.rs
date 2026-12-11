@@ -21,7 +21,6 @@ pub(crate) fn previous_url(context: &Context) -> String {
         .request()
         .and_then(|request| request.referer())
         .filter(|referer| is_same_origin(referer, context.origin()))
-        .map(str::to_owned)
         .or_else(|| Session::of(context)?.previous_url())
         .unwrap_or_else(|| format!("{}/", context.origin()))
 }

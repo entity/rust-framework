@@ -739,6 +739,74 @@ async fn users_are_guests_once_their_session_and_remember_cookies_expire() {
 }
 
 #[tokio::test]
+async fn the_guard_can_remember_users_for_less_than_400_days() {
+    let users = Arc::new(Users::default());
+    let app = configure(&users)
+        .with_auth(|auth, _| {
+            auth.remember_for(14.days());
+        })
+        .create();
+    let password = app.scope(async || hash::make("secret-password").await).await.unwrap();
+    users.add("taylor@example.com", Some(password));
+    app.freeze_time();
+    let remembered = log_in(&app, "secret-password", true).await;
+    let raw_cookie = remembered.cookie("remember_web").expect("a remember cookie");
+
+    app.travel(13.days());
+    app.get("/dashboard").with_cookies_from(&remembered).await.assert_ok();
+    app.get("/dashboard")
+        .cookie("remember_web", &raw_cookie)
+        .await
+        .assert_ok();
+
+    app.travel(2.days());
+    app.get("/dashboard")
+        .with_cookies_from(&remembered)
+        .await
+        .assert_redirect_to("http://localhost/login");
+    // Even replaying the cookie directly stops working once its configured lifetime passes...
+    app.get("/dashboard")
+        .cookie("remember_web", &raw_cookie)
+        .await
+        .assert_redirect_to("http://localhost/login")
+        .assert_cookie_expired("remember_web");
+
+    // Updating a password while remembered keeps the configured 14-day lifetime...
+    let fresh = log_in(&app, "secret-password", true).await;
+    let changed = app
+        .post("/password")
+        .with_cookies_from(&fresh)
+        .form(json!({ "current_password": "secret-password", "password": "new-password" }))
+        .await;
+    changed.assert_redirect().assert_session_missing("errors");
+    let refreshed = changed.cookie("remember_web").expect("a refreshed remember cookie");
+
+    app.travel(13.days());
+    app.get("/dashboard")
+        .cookie("remember_web", &refreshed)
+        .await
+        .assert_ok();
+
+    app.travel(2.days());
+    app.get("/dashboard")
+        .cookie("remember_web", &refreshed)
+        .await
+        .assert_redirect_to("http://localhost/login")
+        .assert_cookie_expired("remember_web");
+}
+
+#[test]
+#[should_panic(expected = "the remember cookie's lifetime must be at least a second")]
+fn remember_for_rejects_lifetimes_shorter_than_a_second() {
+    let users = Arc::new(Users::default());
+    let _ = configure(&users)
+        .with_auth(|auth, _| {
+            auth.remember_for(0.seconds());
+        })
+        .create();
+}
+
+#[tokio::test]
 async fn logging_out_forgets_the_user_and_their_other_remember_cookies() {
     let (app, _) = with_taylor().await;
     let laptop = log_in(&app, "secret-password", true).await;
@@ -1098,6 +1166,82 @@ async fn request_guards_replace_a_guest_found_earlier_in_the_request() {
         .await
         .assert_ok()
         .assert_see("Hello, taylor@example.com");
+}
+
+#[tokio::test]
+async fn request_guards_nested_in_another_for_the_same_user_type_still_run() {
+    /// Authenticates a request whose `x-admin-token` header is Taylor's email address.
+    struct AdminTokens {
+        users: Arc<Users>,
+    }
+
+    impl RequestGuard for AdminTokens {
+        type User = User;
+
+        async fn user(&self, request: &Request) -> laravel::Result<Option<User>> {
+            match request.header("x-admin-token") {
+                Some(token @ "taylor@example.com") => self.users.find_for_login(token).await,
+                _ => Ok(None),
+            }
+        }
+    }
+
+    let users = Arc::new(Users::default());
+    let shared = Arc::clone(&users);
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_services(move |app| {
+            app.instance_as(shared);
+            app.singleton(|app| async move {
+                Ok(EmailTokens {
+                    users: app.resolve::<Users>().await?,
+                })
+            });
+            app.singleton(|app| async move {
+                Ok(AdminTokens {
+                    users: app.resolve::<Users>().await?,
+                })
+            });
+        })
+        .with_routing(|routing, _| {
+            routing.api(|route| {
+                route.middleware(Authenticate::via::<EmailTokens>()).group(|route| {
+                    route.get("/me", me);
+                    route.middleware(Authenticate::via::<AdminTokens>()).group(|route| {
+                        route.get("/admin", me);
+                    });
+                });
+            });
+        })
+        .create();
+    users.add("taylor@example.com", None);
+    users.add("jess@example.com", None);
+
+    app.get("/api/me")
+        .header("authorization", "Bearer jess@example.com")
+        .await
+        .assert_ok()
+        .assert_see("Hello, jess@example.com");
+    app.get("/api/admin")
+        .header("authorization", "Bearer jess@example.com")
+        .await
+        .assert_unauthorized();
+    app.get("/api/admin")
+        .header("authorization", "Bearer jess@example.com")
+        .header("x-admin-token", "jess@example.com")
+        .await
+        .assert_unauthorized();
+    app.get("/api/admin")
+        .header("authorization", "Bearer jess@example.com")
+        .header("x-admin-token", "taylor@example.com")
+        .await
+        .assert_ok()
+        .assert_see("Hello, taylor@example.com");
+    app.get("/api/admin")
+        .acting_as(&users.get("jess@example.com"))
+        .await
+        .assert_ok()
+        .assert_see("Hello, jess@example.com");
 }
 
 #[tokio::test]

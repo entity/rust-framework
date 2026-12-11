@@ -314,7 +314,7 @@ impl QueryRef<'_> {
         Ok(Execution {
             connection: self.on.connection()?,
             location: self.location,
-            use_write_connection: self.use_write_connection || self.select.lock.is_some(),
+            use_write_connection: self.use_write_connection,
         })
     }
 
@@ -377,11 +377,8 @@ impl QueryRef<'_> {
         async move { Ok(query.await?.scalar::<u64>().await?.unwrap_or(0)) }
     }
 
-    fn insert_returning(
-        &self,
-        row: &Values,
-        caller: &'static Location<'static>,
-    ) -> impl Future<Output = Result<(Row, RowReader)>> + use<> {
+    fn insert_returning(&self, row: &Values) -> impl Future<Output = Result<(Row, RowReader)>> + use<> {
+        let location = self.location;
         let query = self.prepare(Statement::Insert {
             table: &self.select.from,
             rows: std::slice::from_ref(row),
@@ -393,7 +390,7 @@ impl QueryRef<'_> {
             let row = query
                 .insert_returning()
                 .await?
-                .ok_or_else(|| crate::error::fail("the insert returned no row").at(caller))?;
+                .ok_or_else(|| crate::error::fail("the insert returned no row").at(location))?;
             Ok((row, reader))
         }
     }
@@ -575,7 +572,7 @@ impl<M> Builder<M> {
         QueryRef {
             on: &self.on,
             select: &self.select,
-            use_write_connection: self.use_write_connection,
+            use_write_connection: self.uses_write_connection(),
             location,
             timestamps: self.timestamps,
             model_table: self.model_table,
@@ -1153,8 +1150,7 @@ impl<M> Builder<M> {
     /// Only a driver that [returns inserted rows](Driver::returns_inserted_rows) can.
     #[track_caller]
     pub(crate) fn insert_returning(&self, row: &Values) -> impl Future<Output = Result<(Row, RowReader)>> + use<M> {
-        self.query_ref(self.call_site())
-            .insert_returning(row, Location::caller())
+        self.query_ref(self.call_site()).insert_returning(row)
     }
 
     /// Run the query and return every row, with what maps them.

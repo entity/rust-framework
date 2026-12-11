@@ -387,7 +387,7 @@ impl Request {
     /// [`LimitUploads`](crate::http::middleware::LimitUploads) (16 MB by default), when a
     /// multipart form's text fields together are larger than the `LimitBody`, or when a form has
     /// more fields or files than the `server` config section allows. It fails with `408 Request
-    /// Timeout` when the client stops sending the body for the `server` config section's
+    /// Timeout` when the client sends the body too slowly for the `server` config section's
     /// `body_timeout`, and with `400 Bad Request` when the body can't be read or isn't valid for
     /// its content type.
     pub async fn load_input(&mut self) -> Result<()> {

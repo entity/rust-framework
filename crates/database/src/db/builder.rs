@@ -389,11 +389,11 @@ impl<M> Builder<M> {
         }
     }
 
-    /// Transforms this query's `Select` using an untyped `Builder` helper without cloning `Select`.
+    /// Transforms this query's `Select` using an untyped `Builder` helper without cloning `on` or `Select`.
     pub(crate) fn map_select(mut self, f: impl FnOnce(Builder) -> Builder) -> Self {
         let placeholder = Select::new(Source::from(""));
         let untyped = Builder {
-            on: On::Default,
+            on: std::mem::replace(&mut self.on, On::Default),
             select: std::mem::replace(&mut self.select, placeholder),
             use_write_connection: self.use_write_connection,
             called_at: self.called_at,
@@ -403,7 +403,9 @@ impl<M> Builder<M> {
             model_table: None,
             model: PhantomData,
         };
-        self.select = f(untyped).select;
+        let result = f(untyped);
+        self.on = result.on;
+        self.select = result.select;
         self
     }
 
@@ -770,6 +772,11 @@ impl<M> Builder<M> {
     pub const fn use_write_connection(mut self) -> Self {
         self.use_write_connection = true;
         self
+    }
+
+    /// Whether this query routes reads to the write connection.
+    pub(crate) const fn uses_write_connection(&self) -> bool {
+        self.use_write_connection || self.select.lock.is_some()
     }
 }
 

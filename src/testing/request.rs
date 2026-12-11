@@ -383,7 +383,7 @@ impl TestRequest {
     /// # }
     /// ```
     pub fn acting_as<U: crate::auth::Authenticatable>(mut self, user: &U) -> Self {
-        crate::auth::RequestUser::insert(&mut self.extensions, user.clone());
+        crate::auth::RequestUser::acting_as(&mut self.extensions, user.clone());
         self
     }
 

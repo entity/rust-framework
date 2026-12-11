@@ -1913,6 +1913,151 @@ async fn first_or_create_and_update_or_create_read_from_the_writer() -> laravel:
     .await
 }
 
+#[tokio::test]
+async fn fresh_refresh_and_update_values_read_from_the_writer() -> laravel::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let base = directory.path().to_owned();
+    let app = Application::configure()
+        .replace_env(laravel::config::Env::default())
+        .with_config(move |config, _| {
+            config.app.base_path = base;
+            config.database.default = "primary".into();
+            let mut primary = ConnectionConfig::new("sqlite://unused/never.sqlite");
+            primary.write = Some(Endpoint::new("sqlite://writer.sqlite?mode=rwc"));
+            primary.read = Some(Endpoint::new("sqlite://reader.sqlite?mode=rwc"));
+            config.database.add_connection("primary", primary);
+            let mut non_sticky = ConnectionConfig::new("sqlite://unused/never.sqlite");
+            non_sticky.write = Some(Endpoint::new("sqlite://writer.sqlite?mode=rwc"));
+            non_sticky.read = Some(Endpoint::new("sqlite://reader.sqlite?mode=rwc"));
+            non_sticky.sticky = false;
+            config.database.add_connection("non_sticky", non_sticky);
+            config
+                .database
+                .add_connection("writer", ConnectionConfig::new("sqlite://writer.sqlite?mode=rwc"));
+            config
+                .database
+                .add_connection("reader", ConnectionConfig::new("sqlite://reader.sqlite?mode=rwc"));
+        })
+        .create();
+
+    app.scope(async || {
+        for (name, contestant, team, project) in [
+            ("writer", "Primary", "Primary Team", "Primary Project"),
+            ("reader", "Replica", "Replica Team", "Replica Project"),
+        ] {
+            let connection = db::connection(name)?;
+            connection
+                .schema()
+                .create("contestants", |table| {
+                    table.id();
+                    table.string("name");
+                    table.string("email").unique();
+                })
+                .await?;
+            connection
+                .schema()
+                .create("teams", |table| {
+                    table.id();
+                    table.string("name");
+                })
+                .await?;
+            connection
+                .schema()
+                .create("projects", |table| {
+                    table.id();
+                    table.integer("team_id");
+                    table.string("name");
+                })
+                .await?;
+            connection
+                .table("contestants")
+                .insert(db::values! { name: contestant, email: "taylor@laravel.com" })
+                .await?;
+            connection.table("teams").insert(db::values! { name: team }).await?;
+            connection
+                .table("projects")
+                .insert(db::values! { team_id: 1, name: project })
+                .await?;
+        }
+        db::connection("writer")?
+            .table("projects")
+            .insert(db::values! { team_id: 1, name: "Writer Only Project" })
+            .await?;
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    // Fresh scope with default `sticky = true`: no write has run in this request yet, so plain
+    // reads hit the lagging replica while `fresh`, `refresh`, and `use_write_connection().with(..)`
+    // must read from the writer.
+    app.scope(async || {
+        let mut contestant = Contestant::query().find_or_fail(1).await?;
+        assert_eq!(contestant.name, "Replica");
+
+        let fresh = contestant.fresh().await?.map(|fresh| fresh.name);
+        assert_eq!(fresh.as_deref(), Some("Primary"), "`fresh` reads the writer's row");
+
+        contestant.name = "Edited".to_owned();
+        contestant.refresh().await?;
+        assert_eq!(contestant.name, "Primary", "`refresh` reads the writer's row");
+
+        let mut team = Team::query().with(Team::projects).find_or_fail(1).await?;
+        assert_eq!(team.name, "Replica Team");
+        assert_eq!(
+            team.projects
+                .iter()
+                .map(|project| project.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Replica Project"]
+        );
+
+        team.refresh().await?;
+        assert_eq!(team.name, "Primary Team", "`refresh` reloads the model from the writer");
+        assert_eq!(
+            team.projects
+                .iter()
+                .map(|project| project.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Primary Project", "Writer Only Project"],
+            "`refresh` reloads loaded relations from the writer"
+        );
+        assert!(!team.open_projects.is_loaded());
+
+        let eager = Team::query()
+            .use_write_connection()
+            .with(Team::projects)
+            .with_count(Team::projects)
+            .find_or_fail(1)
+            .await?;
+        assert_eq!(eager.name, "Primary Team");
+        assert_eq!(
+            eager
+                .projects
+                .iter()
+                .map(|project| project.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Primary Project", "Writer Only Project"],
+            "`use_write_connection` propagates to eager-loaded relations"
+        );
+        assert_eq!(eager.projects.count(), 2);
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    // With `sticky = false`, `update_values` also reloads the row it just wrote from the writer.
+    app.scope(async || {
+        let mut contestant = Contestant::query()
+            .connection("non_sticky")
+            .use_write_connection()
+            .find_or_fail(1)
+            .await?;
+        contestant.update_values(db::values! { name: "Updated" }).await?;
+        assert_eq!(contestant.name, "Updated", "`update_values` reloads the row it wrote");
+        Ok(())
+    })
+    .await
+}
+
 #[derive(Clone, Debug, Authenticatable)]
 pub struct Account {
     id: i64,

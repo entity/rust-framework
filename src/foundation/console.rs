@@ -1393,18 +1393,70 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn spoofing_methods_waits_for_a_form_only_so_long_in_all() {
+        async fn an_upload_that_trickles_in_fails_with_408() {
             let (address, stop, server) = serving(app(Duration::from_millis(300))).await;
 
             let stream = connect(
                 address,
-                b"POST /ignore HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 1000\r\n\r\n",
+                b"POST /read HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: 1000\r\n\r\n--b\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"a.jpg\"\r\n\r\n",
             )
             .await;
             let (mut reader, mut writer) = stream.into_split();
             let trickle = tokio::spawn(async move {
                 for _ in 0..1000 {
                     if writer.write_all(b"a").await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            });
+            let mut buffer = [0; 12];
+            tokio::time::timeout(Duration::from_secs(5), reader.read_exact(&mut buffer))
+                .await
+                .expect("the server answers a trickling upload")
+                .unwrap();
+
+            assert_eq!(&buffer, b"HTTP/1.1 408");
+            trickle.abort();
+            stop.send(()).unwrap();
+            stopped(server).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_slow_body_that_keeps_arriving_is_read() {
+            let (address, stop, server) = serving(app(Duration::from_millis(300))).await;
+
+            let body = format!("{{\"a\":\"{}\"}}", "a".repeat(48 * 1024));
+            let (first, rest) = body.as_bytes().split_at(24 * 1024);
+            let request = format!(
+                "POST /read HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let mut stream = connect(address, request.as_bytes()).await;
+            for chunk in [first, rest] {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                stream.write_all(chunk).await.unwrap();
+            }
+            let status = status_line(&mut stream, Duration::from_secs(5)).await;
+
+            assert_eq!(status.as_deref(), Some("HTTP/1.1 200"));
+            stop.send(()).unwrap();
+            stopped(server).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn spoofing_methods_waits_for_a_form_only_so_long_in_all() {
+            let (address, stop, server) = serving(app(Duration::from_millis(300))).await;
+
+            let stream = connect(
+                address,
+                b"POST /ignore HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 1048576\r\n\r\n",
+            )
+            .await;
+            let (mut reader, mut writer) = stream.into_split();
+            let trickle = tokio::spawn(async move {
+                for _ in 0..128 {
+                    if writer.write_all(&[b'a'; 8192]).await.is_err() {
                         return;
                     }
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1580,13 +1632,13 @@ mod tests {
 
             let stream = connect(
                 address,
-                b"POST /submit HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n",
+                b"POST /submit HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 1048576\r\n\r\n",
             )
             .await;
             let (mut reader, mut writer) = stream.into_split();
             let trickle = tokio::spawn(async move {
-                for _ in 0..1000 {
-                    if writer.write_all(b" ").await.is_err() {
+                for _ in 0..128 {
+                    if writer.write_all(&[b' '; 8192]).await.is_err() {
                         return;
                     }
                     tokio::time::sleep(Duration::from_millis(50)).await;

@@ -13,8 +13,10 @@ use std::any::{Any, type_name};
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::future::BoxFuture;
+use jiff::ZonedDateTimeArithmetic;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -538,6 +540,7 @@ pub trait RequestGuard: Send + Sync + 'static {
 pub struct AuthConfig {
     guard: Option<Arc<dyn ErasedGuard>>,
     marks: pages::Marks,
+    remember_for: Option<Duration>,
 }
 
 /// Resolves a guard's provider from the container.
@@ -566,6 +569,33 @@ impl AuthConfig {
             id_column: P::__id_column(),
             verified: verification::verified_of::<P::User>(),
         }));
+        self
+    }
+
+    /// Sets how long the session guard's remember cookie lasts, such as `30.days()`. The default is
+    /// 400 days, the longest that browsers allow. Once the lifetime passes, the cookie expires and
+    /// the guard no longer accepts it, so a remembered user whose session has ended has to log in
+    /// again.
+    ///
+    /// ```no_run
+    /// use laravel::time::ToSpan;
+    ///
+    /// laravel::Application::configure().with_auth(|auth, _| {
+    ///     auth.remember_for(30.days());
+    /// });
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics when `lifetime` is shorter than one second.
+    #[track_caller]
+    pub fn remember_for(&mut self, lifetime: impl Into<ZonedDateTimeArithmetic>) -> &mut Self {
+        let lifetime = crate::clock::exact_duration(lifetime);
+        assert!(
+            lifetime.as_secs() > 0,
+            "the remember cookie's lifetime must be at least a second"
+        );
+        self.remember_for = Some(lifetime);
         self
     }
 
@@ -618,6 +648,7 @@ impl AuthConfigInternals for AuthConfig {
         let registry = Registry {
             guard: self.guard,
             pages: self.marks.pages,
+            remember_for: self.remember_for.unwrap_or(guard::DEFAULT_REMEMBER_LIFETIME),
         };
 
         Ok((registry, problems))
@@ -629,6 +660,7 @@ impl fmt::Debug for AuthConfig {
         f.debug_struct("AuthConfig")
             .field("session", &self.guard.as_ref().map(|guard| guard.user_type()))
             .field("pages", &self.marks.pages)
+            .field("remember_for", &self.remember_for)
             .finish()
     }
 }
@@ -637,6 +669,7 @@ impl fmt::Debug for AuthConfig {
 pub struct Registry {
     guard: Option<Arc<dyn ErasedGuard>>,
     pub pages: Pages,
+    remember_for: Duration,
 }
 
 impl fmt::Debug for Registry {

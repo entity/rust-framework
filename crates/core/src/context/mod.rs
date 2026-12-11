@@ -206,7 +206,7 @@ pub struct RequestState {
     current_route: OnceLock<Arc<dyn Any + Send + Sync>>,
     boundary_snapshot: OnceLock<Arc<http::request::Parts>>,
     boundary_snapshot_clean: AtomicBool,
-    referer: Option<String>,
+    referer: Mutex<Option<String>>,
     broadcast_socket: Option<String>,
     cloud_request_id: Option<String>,
     /// Whether the request has the `X-Inertia` header.
@@ -257,10 +257,12 @@ impl RequestState {
             current_route: OnceLock::new(),
             boundary_snapshot: OnceLock::new(),
             boundary_snapshot_clean: AtomicBool::new(false),
-            referer: headers
-                .get(http::header::REFERER)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned),
+            referer: Mutex::new(
+                headers
+                    .get(http::header::REFERER)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned),
+            ),
             broadcast_socket: headers
                 .get(X_SOCKET_ID)
                 .map(|value| value.to_str().unwrap_or_default().to_owned()),
@@ -350,9 +352,10 @@ impl RequestState {
         self.current_route.get()
     }
 
-    /// Record the outer `ResponseBoundary`'s snapshot of the request parts.
-    pub fn set_boundary_snapshot(&self, parts: Arc<http::request::Parts>) {
-        let _ = self.boundary_snapshot.set(parts);
+    /// Record the outer `ResponseBoundary`'s snapshot of the request parts, returning `true` when
+    /// this call recorded the first snapshot.
+    pub fn set_boundary_snapshot(&self, parts: Arc<http::request::Parts>) -> bool {
+        self.boundary_snapshot.set(parts).is_ok()
     }
 
     /// The outer `ResponseBoundary`'s snapshot of the request parts, if recorded.
@@ -373,8 +376,17 @@ impl RequestState {
         self.boundary_snapshot_clean.load(Ordering::Relaxed) && self.boundary_snapshot.get().is_some()
     }
 
-    pub fn referer(&self) -> Option<&str> {
-        self.referer.as_deref()
+    pub fn referer(&self) -> Option<String> {
+        self.referer.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Updates the request's `Referer` as middleware left it, so rewriting or removing the header
+    /// changes where `Redirect::back()` leads.
+    pub fn set_referer(&self, referer: Option<&str>) {
+        let mut current = self.referer.lock().unwrap_or_else(PoisonError::into_inner);
+        if current.as_deref() != referer {
+            *current = referer.map(str::to_owned);
+        }
     }
 
     /// The `X-Socket-ID` header, which names the browser's broadcast connection.

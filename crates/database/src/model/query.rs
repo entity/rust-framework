@@ -130,9 +130,10 @@ pub fn query_of<M: Model>(model: &M) -> Builder<M> {
 async fn loaded<M>(
     loaders: Vec<Arc<dyn Loader<M>>>,
     mut models: Vec<M>,
+    use_write_connection: bool,
     location: &'static Location<'static>,
 ) -> Result<Vec<M>> {
-    load_all(&loaders, &mut models, location).await?;
+    load_all(&loaders, &mut models, use_write_connection, location).await?;
     Ok(models)
 }
 
@@ -199,7 +200,7 @@ impl<M: Model> Builder<M> {
                 models.push(hydrate_row(row, reader.read(row)?, &prepared.plan.inlined, location)?);
             }
 
-            loaded(prepared.plan.loaders, models, location).await
+            loaded(prepared.plan.loaders, models, query.uses_write_connection(), location).await
         }
     }
 
@@ -287,6 +288,7 @@ impl<M: Model> Builder<M> {
         }
         select_joined_orders::<M>(&mut query);
         let connection = query.connection_name();
+        let use_write_connection = query.uses_write_connection();
         let plan: Arc<Mutex<Option<HydratePlan<M>>>> = Arc::new(Mutex::new(None));
         let store = Arc::clone(&plan);
         crate::pagination::cursor_paginate(
@@ -310,7 +312,7 @@ impl<M: Model> Builder<M> {
                         .iter()
                         .map(|row| hydrate_row(row, read(row, connection.as_ref())?, &plan.inlined, location))
                         .collect::<Result<Vec<_>>>()?;
-                    loaded(plan.loaders, models, location).await
+                    loaded(plan.loaders, models, use_write_connection, location).await
                 })
             },
         )
@@ -487,7 +489,13 @@ impl<M: Model> Builder<M> {
             match (rows.pop(), rows.is_empty()) {
                 (Some(row), true) => {
                     let mut model = hydrate_row(&row, reader.read(&row)?, &prepared.plan.inlined, location)?;
-                    load_all(&prepared.plan.loaders, std::slice::from_mut(&mut model), location).await?;
+                    load_all(
+                        &prepared.plan.loaders,
+                        std::slice::from_mut(&mut model),
+                        query.uses_write_connection(),
+                        location,
+                    )
+                    .await?;
                     Ok(model)
                 }
                 (None, _) => Err(crate::Error::from(RecordNotFound).at(location)),
@@ -708,8 +716,9 @@ impl<M: Model> Builder<M> {
     #[track_caller]
     fn loading(&self, pages: BoxStream<'static, Result<Vec<M>>>) -> BoxStream<'static, Result<Vec<M>>> {
         let loaders = self.eager.clone();
+        let use_write_connection = self.uses_write_connection();
         let location = self.call_site();
-        Box::pin(pages.and_then(move |models| loaded(loaders.clone(), models, location)))
+        Box::pin(pages.and_then(move |models| loaded(loaders.clone(), models, use_write_connection, location)))
     }
 }
 
@@ -731,6 +740,12 @@ async fn first_model<M: Model>(query: Builder<M>, location: &'static Location<'s
         Some((row, reader)) => Some(hydrate_row(&row, reader.read(&row)?, &prepared.plan.inlined, location)?),
         None => None,
     };
-    load_all(&prepared.plan.loaders, model.as_mut_slice(), location).await?;
+    load_all(
+        &prepared.plan.loaders,
+        model.as_mut_slice(),
+        query.uses_write_connection(),
+        location,
+    )
+    .await?;
     Ok(model)
 }

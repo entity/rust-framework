@@ -606,8 +606,9 @@ impl<N: Model, J: JoinRow> JoinedQuery<N, J> {
     pub fn get(&self) -> impl Future<Output = Result<Vec<Joined<N, J>>>> + Send + use<N, J> {
         let location = self.query.call_site();
         let loaders = self.query.eager.clone();
+        let use_write_connection = self.query.uses_write_connection();
         let rows = self.rows().get::<Decoded<N, J>>();
-        async move { loaded(loaders, rows.await?, location).await }
+        async move { loaded(loaders, rows.await?, use_write_connection, location).await }
     }
 
     /// Returns the first related model with its join row, or `None` when the query matches none.
@@ -620,10 +621,11 @@ impl<N: Model, J: JoinRow> JoinedQuery<N, J> {
     pub fn first(&self) -> impl Future<Output = Result<Option<Joined<N, J>>>> + Send + use<N, J> {
         let location = self.query.call_site();
         let loaders = self.query.eager.clone();
+        let use_write_connection = self.query.uses_write_connection();
         let row = self.rows().first::<Decoded<N, J>>();
         async move {
             let rows = row.await?.into_iter().collect();
-            Ok(loaded(loaders, rows, location).await?.pop())
+            Ok(loaded(loaders, rows, use_write_connection, location).await?.pop())
         }
     }
 
@@ -768,10 +770,11 @@ impl<N: Model, J: JoinRow> FromRow for Decoded<N, J> {
 async fn loaded<N: Model, J>(
     loaders: Vec<Arc<dyn Loader<N>>>,
     rows: Vec<Decoded<N, J>>,
+    use_write_connection: bool,
     location: &'static Location<'static>,
 ) -> Result<Vec<Joined<N, J>>> {
     let (mut models, joins): (Vec<N>, Vec<J>) = rows.into_iter().map(|Decoded(model, join)| (model, join)).unzip();
-    load_all(&loaders, &mut models, location).await?;
+    load_all(&loaders, &mut models, use_write_connection, location).await?;
     Ok(models
         .into_iter()
         .zip(joins)

@@ -143,16 +143,22 @@ struct TimedBody {
     body: Option<Incoming>,
     timeout: Duration,
     sleep: Option<Pin<Box<Sleep>>>,
-    waiting: bool,
+    waiting_since: Option<Instant>,
+    waited: Duration,
+    received: usize,
 }
 
 impl TimedBody {
+    const PROGRESS: usize = 16 * 1024;
+
     const fn new(body: Incoming, timeout: Duration) -> Self {
         Self {
             body: Some(body),
             timeout,
             sleep: None,
-            waiting: false,
+            waiting_since: None,
+            waited: Duration::ZERO,
+            received: 0,
         }
     }
 }
@@ -168,7 +174,16 @@ impl hyper::body::Body for TimedBody {
         };
 
         if let Poll::Ready(frame) = Pin::new(body).poll_frame(cx) {
-            this.waiting = false;
+            if let Some(since) = this.waiting_since.take() {
+                this.waited += since.elapsed();
+            }
+            if let Some(Ok(frame)) = &frame {
+                this.received += frame.data_ref().map_or(0, Bytes::len);
+                if this.received >= Self::PROGRESS {
+                    this.received -= Self::PROGRESS;
+                    this.waited = Duration::ZERO;
+                }
+            }
             if frame.is_none() {
                 this.body = None;
                 this.sleep = None;
@@ -176,19 +191,20 @@ impl hyper::body::Body for TimedBody {
             return Poll::Ready(frame.map(|frame| frame.map_err(Into::into)));
         }
 
-        if !this.waiting {
-            let deadline = Instant::now() + this.timeout;
+        if this.waiting_since.is_none() {
+            let now = Instant::now();
+            let deadline = now + this.timeout.saturating_sub(this.waited);
             match &mut this.sleep {
                 Some(sleep) => sleep.as_mut().reset(deadline),
                 None => this.sleep = Some(Box::pin(tokio::time::sleep_until(deadline))),
             }
-            this.waiting = true;
+            this.waiting_since = Some(now);
         }
 
         ready!(this.sleep.as_mut().expect("sleep armed above").as_mut().poll(cx));
         this.body = None;
         this.sleep = None;
-        this.waiting = false;
+        this.waiting_since = None;
         Poll::Ready(Some(Err(BodyTimedOut.into())))
     }
 

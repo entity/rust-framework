@@ -36,7 +36,12 @@ impl<M> fmt::Debug for InlineColumn<M> {
 
 /// Puts what one `with` or `with_count` asked for into the models a query returned.
 pub(crate) trait Loader<M>: Send + Sync {
-    fn load<'a>(&'a self, models: &'a mut [&mut M], location: &'static Location<'static>) -> BoxFuture<'a, Result<()>>;
+    fn load<'a>(
+        &'a self,
+        models: &'a mut [&mut M],
+        use_write_connection: bool,
+        location: &'static Location<'static>,
+    ) -> BoxFuture<'a, Result<()>>;
 
     /// What `load` puts into the models, put only into the models that don't hold it yet.
     fn load_missing<'a>(
