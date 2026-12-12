@@ -318,6 +318,11 @@ impl Application {
         self.shared.shutdown.cut_off();
     }
 
+    #[cfg(test)]
+    pub(crate) async fn background_finished(&self) {
+        self.shared.shutdown.background_finished().await;
+    }
+
     /// The application's encrypter, built from `APP_KEY`, `APP_CIPHER`, and `APP_PREVIOUS_KEYS`.
     ///
     /// # Errors
