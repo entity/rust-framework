@@ -28,7 +28,8 @@ use crate::time::ExactDuration;
 /// `Content-Length` is larger, the request fails with `413 Content Too Large` before the route's
 /// middleware and handler run, whether or not they read the body. When a body arrives without a
 /// length, the request fails once the input, an extractor such as `Json`, or a middleware reads
-/// past the limit.
+/// past the limit. For JSON bodies, `LimitBody` also caps the cumulative byte length of all keys
+/// (each counted with its enclosing keys) at ten times the body limit (20 MB by default).
 ///
 /// Multipart forms, whose files stream to disk, are held to [`LimitUploads`] instead. A multipart
 /// form's text fields are read into memory, though, so those fields together are also held to
@@ -190,22 +191,33 @@ pub(crate) fn max_upload(extensions: &http::Extensions) -> Option<usize> {
         .0
 }
 
+/// The multiplier from a route's [`LimitBody`] to the cumulative key bytes a JSON body may
+/// contain, each key counted with its parent prefix (20 MB at the default 2 MB body limit).
+const JSON_KEY_BYTES_MULTIPLIER: usize = 10;
+
 pub(crate) fn max_in_memory(extensions: &http::Extensions) -> Option<usize> {
     closest(extensions, |limits| limits.body)
         .unwrap_or(LimitBody::DEFAULT)
         .0
 }
 
+pub(crate) fn max_json_key_bytes(extensions: &http::Extensions) -> Option<usize> {
+    max_in_memory(extensions).map(|limit| limit.saturating_mul(JSON_KEY_BYTES_MULTIPLIER))
+}
+
 /// The `413` for a body whose `Content-Length` is over its limit, checked once the request is
 /// routed. A body sent without a length is instead held to its limit as it's read.
 pub(crate) fn check_length(parts: &http::request::Parts) -> Result<(), Error> {
-    let length = parts
+    let Some(length) = parts
         .headers
         .get(header::CONTENT_LENGTH)
-        .and_then(|length| length.to_str().ok()?.parse::<usize>().ok());
+        .and_then(|length| length.to_str().ok()?.parse::<usize>().ok())
+    else {
+        return Ok(());
+    };
 
-    match (max_body(&parts.extensions, &parts.headers), length) {
-        (Some(max), Some(length)) if length > max => Err(too_large(BodyKind::of(&parts.headers), max)),
+    match max_body(&parts.extensions, &parts.headers) {
+        Some(max) if length > max => Err(too_large(BodyKind::of(&parts.headers), max)),
         _ => Ok(()),
     }
 }
@@ -228,6 +240,14 @@ pub(crate) fn too_large(kind: BodyKind, limit: usize) -> Error {
 pub(crate) fn text_fields_too_large(limit: usize) -> Error {
     post_too_large(format!(
         "the form's text fields are larger than their {} limit (`LimitBody`)",
+        size(limit)
+    ))
+}
+
+/// The `413` for a JSON body whose cumulative key bytes exceed `limit`.
+pub(crate) fn json_keys_too_large(limit: usize) -> Error {
+    post_too_large(format!(
+        "the JSON body's keys add up to more than their {} limit (`LimitBody`)",
         size(limit)
     ))
 }
@@ -322,35 +342,87 @@ impl fmt::Display for TimedOut {
     }
 }
 
-/// Enforces the request's limits around its route's handler.
+/// Enforces the request's limits around its route's handler without boxing the future on
+/// requests that finish without suspending.
 #[derive(Debug, Clone, Copy)]
 pub struct Enforce;
 
-impl crate::http::Around for Enforce {
-    fn around<S>(self, request: HttpRequest, next: S) -> impl Future<Output = HttpResponse> + Send + 'static
-    where
-        S: tower::Service<HttpRequest, Response = HttpResponse, Error = std::convert::Infallible> + Send + 'static,
-        S::Future: Send,
-    {
-        enforce(request, next)
+impl<S> tower::Layer<S> for Enforce {
+    type Service = EnforceService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        EnforceService { inner }
     }
 }
 
-async fn enforce<S>(request: HttpRequest, next: S) -> HttpResponse
+#[derive(Debug, Clone)]
+pub struct EnforceService<S> {
+    inner: S,
+}
+
+pub struct EnforceFuture<F> {
+    fut: F,
+    after: Option<Duration>,
+    sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<F> fmt::Debug for EnforceFuture<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnforceFuture").finish_non_exhaustive()
+    }
+}
+
+impl<F> Future for EnforceFuture<F>
 where
-    S: tower::Service<HttpRequest, Response = HttpResponse, Error = std::convert::Infallible>,
+    F: Future<Output = Result<HttpResponse, std::convert::Infallible>>,
 {
-    let request = match max_body(request.extensions(), request.headers()) {
-        Some(max) => request.map(|body| Body::new(Limited::new(body, max))),
-        None => request,
-    };
+    type Output = Result<HttpResponse, std::convert::Infallible>;
 
-    let timeout = closest(request.extensions(), |limits| limits.timeout).unwrap_or(Timeout::DEFAULT);
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+        // SAFETY: `fut` is structurally pinned and never moved out of `self`.
+        let this = unsafe { self.get_unchecked_mut() };
+        match unsafe { std::pin::Pin::new_unchecked(&mut this.fut) }.poll(cx) {
+            std::task::Poll::Ready(response) => std::task::Poll::Ready(response),
+            std::task::Poll::Pending => {
+                if let Some(after) = this.after {
+                    let sleep = this.sleep.get_or_insert_with(|| Box::pin(tokio::time::sleep(after)));
+                    if sleep.as_mut().poll(cx).is_ready() {
+                        return std::task::Poll::Ready(Ok(Error::new(503, TimedOut { after }).into_response()));
+                    }
+                }
+                std::task::Poll::Pending
+            }
+        }
+    }
+}
 
-    match timeout.0 {
-        Some(after) => tokio::time::timeout(after, crate::http::call_next(next, request))
-            .await
-            .unwrap_or_else(|_| Error::new(503, TimedOut { after }).into_response()),
-        None => crate::http::call_next(next, request).await,
+impl<S> tower::Service<HttpRequest> for EnforceService<S>
+where
+    S: tower::Service<HttpRequest, Response = HttpResponse, Error = std::convert::Infallible> + Send + 'static,
+    S::Future: Send + 'static,
+{
+    type Response = HttpResponse;
+    type Error = std::convert::Infallible;
+    type Future = EnforceFuture<S::Future>;
+
+    fn poll_ready(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: HttpRequest) -> Self::Future {
+        let timeout = closest(request.extensions(), |limits| limits.timeout).unwrap_or(Timeout::DEFAULT);
+        let request = if http_body::Body::is_end_stream(request.body()) {
+            request
+        } else if let Some(max) = max_body(request.extensions(), request.headers()) {
+            request.map(|body| Body::new(Limited::new(body, max)))
+        } else {
+            request
+        };
+
+        EnforceFuture {
+            fut: self.inner.call(request),
+            after: timeout.0,
+            sleep: None,
+        }
     }
 }

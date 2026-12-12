@@ -2,7 +2,7 @@
 //! fusion of a text ranking with a semantic one.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
@@ -120,10 +120,9 @@ pub(crate) fn no_embedding_field(what: &str, model: &str) -> crate::Error {
 /// [`FUSED`] keys, and a key that repeats within one ranking counts once. The fused list holds at
 /// most [`FUSED`] keys, so a window past them is empty and still reports the total.
 pub(crate) fn fuse(rankings: &[(&[Json], f64)], offset: u64, limit: Option<u64>) -> Hits {
-    let mut scores: HashMap<String, f64> = HashMap::new();
-    let mut keys: Vec<(String, Json)> = Vec::new();
+    let mut scored: HashMap<String, (Json, f64)> = HashMap::new();
     for (ranking, weight) in rankings {
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         let mut rank = 0.0;
         for key in ranking.iter().take(FUSED) {
             let text = key.to_string();
@@ -131,15 +130,13 @@ pub(crate) fn fuse(rankings: &[(&[Json], f64)], offset: u64, limit: Option<u64>)
                 continue;
             }
             rank += 1.0;
-            if !scores.contains_key(&text) {
-                keys.push((text.clone(), key.clone()));
-            }
-            *scores.entry(text).or_default() += weight / (RANK_CONSTANT + rank);
+            scored.entry(text).or_insert_with(|| (key.clone(), 0.0)).1 += weight / (RANK_CONSTANT + rank);
         }
     }
-    keys.sort_by(|(a_text, a), (b_text, b)| {
-        scores[b_text]
-            .partial_cmp(&scores[a_text])
+    let mut keys: Vec<(Json, f64)> = scored.into_values().collect();
+    keys.sort_by(|(a, a_score), (b, b_score)| {
+        b_score
+            .partial_cmp(a_score)
             .unwrap_or(Ordering::Equal)
             .then_with(|| compare_keys(b, a))
     });
@@ -149,7 +146,7 @@ pub(crate) fn fuse(rankings: &[(&[Json], f64)], offset: u64, limit: Option<u64>)
     let limit = limit.map_or(usize::MAX, |limit| usize::try_from(limit).unwrap_or(usize::MAX));
 
     Hits::new(
-        keys.into_iter().skip(offset).take(limit).map(|(_, key)| key).collect(),
+        keys.into_iter().skip(offset).take(limit).map(|(key, _)| key).collect(),
         total,
     )
 }

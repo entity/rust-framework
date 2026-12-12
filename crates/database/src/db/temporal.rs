@@ -1,36 +1,6 @@
+//! Temporal precision helpers and SQLite ISO-8601 text formatting/parsing.
+
 use jiff::Timestamp;
-#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
-use jiff::civil::{Date, DateTime, Time};
-
-#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
-pub(super) fn date(value: Date) -> time::Date {
-    let month = time::Month::try_from(value.month() as u8).expect("Jiff's months are valid");
-    time::Date::from_calendar_date(value.year().into(), month, value.day() as u8)
-        .expect("Jiff's dates fit the time crate's range")
-}
-
-#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
-/// `value` truncated to the connection's `precision`, the fractional digits of seconds it keeps.
-pub(super) fn time(value: Time, precision: u8) -> time::Time {
-    time::Time::from_hms_nano(
-        value.hour() as u8,
-        value.minute() as u8,
-        value.second() as u8,
-        truncated(value.subsec_nanosecond() as u32, precision),
-    )
-    .expect("Jiff's times are valid")
-}
-
-#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
-pub(super) fn datetime(value: DateTime, precision: u8) -> time::PrimitiveDateTime {
-    time::PrimitiveDateTime::new(date(value.date()), time(value.time(), precision))
-}
-
-#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
-pub(super) fn timestamp(value: Timestamp, precision: u8) -> time::OffsetDateTime {
-    time::OffsetDateTime::from_unix_timestamp_nanos(truncate_timestamp(value, precision).as_nanosecond())
-        .expect("Jiff's timestamps fit the time crate's range")
-}
 
 /// `value` truncated to `precision`, as a bind of it on a connection with that precision stores it.
 /// A model sets the timestamps it writes to this, so it holds what the database stores.
@@ -41,9 +11,9 @@ pub(crate) fn truncate_timestamp(value: Timestamp, precision: u8) -> Timestamp {
     Timestamp::from_nanosecond(nanos - nanos.rem_euclid(step)).expect("truncating a timestamp stays in range")
 }
 
-/// Nanoseconds of a second, truncated to `precision` digits. The databases round a fraction to
-/// a column's precision, so a bind with more digits could be stored later than it is.
-const fn truncated(nanos: u32, precision: u8) -> u32 {
+/// Nanoseconds of a second, truncated to `precision` digits. Databases round a fraction to a column's
+/// precision, so a bind with more digits could be stored later than it is.
+pub(crate) const fn truncated(nanos: u32, precision: u8) -> u32 {
     nanos - nanos % step(precision)
 }
 
@@ -51,135 +21,35 @@ const fn step(precision: u8) -> u32 {
     10_u32.pow(9 - if precision > 9 { 9 } else { precision as u32 })
 }
 
-#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
-pub(super) fn from_date(value: time::Date) -> Result<Date, sqlx::error::BoxDynError> {
-    Ok(Date::new(
-        value.year().try_into()?,
-        u8::from(value.month()) as i8,
-        value.day() as i8,
-    )?)
-}
-
-#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
-pub(super) fn from_time(value: time::Time) -> Result<Time, jiff::Error> {
-    Time::new(
-        value.hour() as i8,
-        value.minute() as i8,
-        value.second() as i8,
-        value.nanosecond() as i32,
-    )
-}
-
-#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
-pub(super) fn from_datetime(value: time::PrimitiveDateTime) -> Result<DateTime, sqlx::error::BoxDynError> {
-    Ok(from_date(value.date())?.to_datetime(from_time(value.time())?))
-}
-
-#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
-pub(super) fn from_timestamp(value: time::OffsetDateTime) -> Result<Timestamp, jiff::Error> {
-    Timestamp::from_nanosecond(value.unix_timestamp_nanos())
-}
-
-#[cfg(feature = "database-mysql")]
-pub(super) fn mysql_time(row: &sqlx::mysql::MySqlRow, index: usize) -> sqlx::Result<time::Time> {
-    use sqlx::Row as _;
-
-    let value: sqlx::mysql::types::MySqlTime = row.try_get(index)?;
-    if !value.is_valid_time_of_day() {
-        return Err(sqlx::Error::ColumnDecode {
-            index: index.to_string(),
-            source: "database TIME isn't a valid time of day".into(),
-        });
-    }
-
-    value.try_into().map_err(|error| sqlx::Error::ColumnDecode {
-        index: index.to_string(),
-        source: error,
-    })
-}
-
-#[cfg(feature = "database-postgres")]
-pub(super) fn guard_postgres(row: &sqlx::postgres::PgRow, index: usize) -> sqlx::Result<()> {
-    use sqlx::{Row as _, TypeInfo as _, ValueRef as _};
-
-    let value = row.try_get_raw(index)?;
-    if value.format() != sqlx::postgres::PgValueFormat::Binary {
-        return Ok(());
-    }
-
-    // Native time decoding panics when a date overflows and wraps TIME, so reject those values first...
-    let epoch = time::Date::from_calendar_date(2000, time::Month::January, 1).expect("valid PostgreSQL epoch");
-    let valid = match value.type_info().name() {
-        "DATE" => {
-            let days =
-                <i32 as sqlx::Decode<sqlx::Postgres>>::decode(value).map_err(|error| decode_error(index, error))?;
-            epoch.checked_add(time::Duration::days(days.into())).is_some()
-        }
-        "TIMESTAMP" | "TIMESTAMPTZ" => {
-            let micros =
-                <i64 as sqlx::Decode<sqlx::Postgres>>::decode(value).map_err(|error| decode_error(index, error))?;
-            epoch
-                .midnight()
-                .checked_add(time::Duration::microseconds(micros))
-                .is_some()
-        }
-        "TIME" => {
-            let micros =
-                <i64 as sqlx::Decode<sqlx::Postgres>>::decode(value).map_err(|error| decode_error(index, error))?;
-            (0..86_400_000_000).contains(&micros)
-        }
-        _ => true,
-    };
-    if !valid {
-        return Err(decode_error(
-            index,
-            "database temporal value is outside the supported finite range",
-        ));
-    }
-
-    Ok(())
-}
-
-#[cfg(feature = "database-postgres")]
-fn decode_error(index: usize, error: impl Into<sqlx::error::BoxDynError>) -> sqlx::Error {
-    sqlx::Error::ColumnDecode {
-        index: index.to_string(),
-        source: error.into(),
-    }
-}
-
 /// SQLite stores dates and times as text, so Laravel writes and reads that text itself: `2024-02-29`,
 /// `23:17:41.123456`, `1999-12-31 23:17:41.5`, and `2024-02-29T17:47:41+00:00`, with 0, 3, 6, or 9
 /// fractional digits. Reads also accept a `T` or space between the date and time, minutes without
 /// seconds, and a `Z` or `+hh:mm` offset, which a timestamp applies and the others ignore.
 #[cfg(feature = "database-sqlite")]
-pub(super) mod sqlite {
+pub(crate) mod sqlite {
     use std::fmt::Write as _;
 
     use jiff::civil::{Date, DateTime, Time};
     use jiff::tz::Offset;
     use jiff::{Span, Timestamp};
-    use sqlx::sqlite::SqliteRow;
-    use sqlx::{Row as _, TypeInfo as _, ValueRef as _};
 
     use crate::Result;
+    use crate::db::driver::sqlite::{SqliteCell, SqliteRow};
     use crate::error::fail;
 
-    use super::super::row::native;
-
-    pub(in super::super) fn date(value: Date) -> String {
+    pub(crate) fn date(value: Date) -> String {
         let mut text = String::new();
         write_date(&mut text, value);
         text
     }
 
-    pub(in super::super) fn time(value: Time, precision: u8) -> String {
+    pub(crate) fn time(value: Time, precision: u8) -> String {
         let mut text = String::new();
         write_time(&mut text, value, precision);
         text
     }
 
-    pub(in super::super) fn datetime(value: DateTime, precision: u8) -> String {
+    pub(crate) fn datetime(value: DateTime, precision: u8) -> String {
         let mut text = String::new();
         write_date(&mut text, value.date());
         text.push(' ');
@@ -187,7 +57,7 @@ pub(super) mod sqlite {
         text
     }
 
-    pub(in super::super) fn timestamp(value: Timestamp, precision: u8) -> String {
+    pub(crate) fn timestamp(value: Timestamp, precision: u8) -> String {
         let value = Offset::UTC.to_datetime(super::truncate_timestamp(value, precision));
         let mut text = String::new();
         write_date(&mut text, value.date());
@@ -226,7 +96,7 @@ pub(super) mod sqlite {
         written.expect("writing to a string succeeds");
     }
 
-    pub(in super::super) fn decode_date(row: &SqliteRow, index: usize) -> Result<Date> {
+    pub(crate) fn decode_date(row: &SqliteRow, index: usize) -> Result<Date> {
         let text = text(row, index)?;
         let mut parser = Parser(text.as_bytes());
         parser
@@ -235,7 +105,7 @@ pub(super) mod sqlite {
             .ok_or_else(|| invalid("date", text))
     }
 
-    pub(in super::super) fn decode_time(row: &SqliteRow, index: usize) -> Result<Time> {
+    pub(crate) fn decode_time(row: &SqliteRow, index: usize) -> Result<Time> {
         let text = text(row, index)?;
         let mut parser = Parser(text.as_bytes());
         parser
@@ -245,9 +115,8 @@ pub(super) mod sqlite {
     }
 
     /// A date and time in the zone it was written in, ignoring any offset.
-    pub(in super::super) fn decode_datetime(row: &SqliteRow, index: usize) -> Result<DateTime> {
+    pub(crate) fn decode_datetime(row: &SqliteRow, index: usize) -> Result<DateTime> {
         match number(row, index)? {
-            // Civil dates reach further than timestamps, so convert without a `Timestamp`...
             Some((seconds, nanos)) => {
                 let days = Span::new().try_days(seconds.div_euclid(86_400))?;
                 let seconds = seconds.rem_euclid(86_400);
@@ -269,7 +138,7 @@ pub(super) mod sqlite {
     }
 
     /// An instant, where a date and time without an offset is in UTC.
-    pub(in super::super) fn decode_timestamp(row: &SqliteRow, index: usize) -> Result<Timestamp> {
+    pub(crate) fn decode_timestamp(row: &SqliteRow, index: usize) -> Result<Timestamp> {
         match number(row, index)? {
             Some((seconds, nanos)) => Ok(Timestamp::new(seconds, nanos as i32)?),
             None => {
@@ -281,22 +150,16 @@ pub(super) mod sqlite {
     }
 
     fn text(row: &SqliteRow, index: usize) -> Result<&str> {
-        if row.try_get_raw(index)?.is_null() {
-            return Err(native(sqlx::Error::ColumnDecode {
-                index: index.to_string(),
-                source: sqlx::error::UnexpectedNullError.into(),
-            }));
+        match row.cell(index)? {
+            SqliteCell::Text(text) => Ok(text.as_str()),
+            other => Err(fail(format!("expected SQLite text temporal value, found {other:?}"))),
         }
-
-        row.try_get_unchecked(index).map_err(native)
     }
 
-    /// Unix seconds and nanoseconds from an INTEGER of seconds, or from a REAL Julian day number,
-    /// which SQLite's own date and time functions return.
     fn number(row: &SqliteRow, index: usize) -> Result<Option<(i64, u32)>> {
-        match row.try_get_raw(index)?.type_info().name() {
-            "INTEGER" => Ok(Some((row.try_get_unchecked(index)?, 0))),
-            "REAL" => julian(row.try_get_unchecked(index)?).map(Some),
+        match row.cell(index)? {
+            SqliteCell::Integer(seconds) => Ok(Some((*seconds, 0))),
+            SqliteCell::Real(day) => julian(*day).map(Some),
             _ => Ok(None),
         }
     }
@@ -331,7 +194,6 @@ pub(super) mod sqlite {
     struct Parser<'a>(&'a [u8]);
 
     impl Parser<'_> {
-        /// `[-]yyyy-mm-dd`, where each number may have fewer digits.
         fn date(&mut self) -> Option<Date> {
             let negative = self.byte(b"-+") == Some(b'-');
             let year = i16::try_from(self.number(1, 5)?).ok()?;
@@ -343,7 +205,6 @@ pub(super) mod sqlite {
             Date::new(if negative { -year } else { year }, month, day).ok()
         }
 
-        /// `hh:mm[:ss[.fraction]]`, where each number may have one digit, keeping nanoseconds.
         fn time(&mut self) -> Option<Time> {
             let hour = self.number(1, 2)? as i8;
             self.byte(b":")?;
@@ -365,7 +226,6 @@ pub(super) mod sqlite {
             Time::new(hour, minute, second, nanos as i32).ok()
         }
 
-        /// The rest of the text: nothing, `Z`, or `+hh:mm` with an optional colon.
         fn offset(&mut self) -> Option<Option<Offset>> {
             let offset = match self.byte(b"Zz+-") {
                 None => None,
@@ -390,7 +250,6 @@ pub(super) mod sqlite {
             })
         }
 
-        /// A number of `min` to `max` digits, taking as many as there are.
         fn number(&mut self, min: usize, max: usize) -> Option<u32> {
             let count = self.0.iter().take(max).take_while(|byte| byte.is_ascii_digit()).count();
             if count < min {

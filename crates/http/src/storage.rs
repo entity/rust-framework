@@ -428,6 +428,21 @@ pub fn response(path: &str) -> Result<FileResponse> {
     default_disk()?.response(path)
 }
 
+/// The filesystem path of `path` on the default disk, when it's a local disk. See
+/// [`Disk::path`].
+///
+/// # Errors
+///
+/// Fails when the default disk can't be resolved or the path is invalid.
+///
+/// # Panics
+///
+/// Panics outside an application context.
+#[track_caller]
+pub fn path(path: &str) -> Result<Option<PathBuf>> {
+    default_disk()?.path(path)
+}
+
 /// Reads a JSON file of up to 8 MiB on the default disk as a `T`. See [`Disk::json`].
 ///
 /// # Errors

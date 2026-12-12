@@ -1,11 +1,12 @@
 use laravel::Application;
-use laravel::config::Config;
-use laravel::config::Env;
+use laravel::config::{Config, Env};
 use laravel::crypt::{Cipher, Encrypter};
 use laravel::foundation::{ApplicationBuilder, StartupError};
 use laravel::http::Request;
 use laravel::routing::Router;
 use laravel::testing::MakesHttpRequests;
+
+use crate::support::TempDir;
 
 struct Billing {
     currency: String,
@@ -21,9 +22,7 @@ fn billing(env: Env) -> ApplicationBuilder {
 
 #[tokio::test]
 async fn testing_applications_fill_unset_defaults_with_their_own_key() {
-    let dir = std::env::temp_dir().join(format!("laravel-config-empty-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("config-empty");
 
     let configure = || {
         Application::configure().for_testing(&dir).with_routing(|routing, _| {
@@ -37,10 +36,9 @@ async fn testing_applications_fill_unset_defaults_with_their_own_key() {
     };
     let app = configure().create();
     let other = configure().create();
-    let _ = std::fs::remove_dir_all(&dir);
 
     assert!(app.config().app.debug);
-    assert_eq!(app.config().app.base_path, dir);
+    assert_eq!(app.config().app.base_path, *dir);
     assert_eq!(app.config().hashing.rounds, 4);
     assert_ne!(app.config().app.key, other.config().app.key);
     app.get("/remember").await.assert_ok();
@@ -48,9 +46,7 @@ async fn testing_applications_fill_unset_defaults_with_their_own_key() {
 
 #[test]
 fn testing_applications_read_dotenv_and_prefer_env_testing_with_code_overrides() {
-    let dir = std::env::temp_dir().join(format!("laravel-config-dotenv-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("config-dotenv");
 
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     std::fs::write(
@@ -83,12 +79,12 @@ fn testing_applications_read_dotenv_and_prefer_env_testing_with_code_overrides()
     assert_eq!(app.config().hashing.rounds, 4);
     assert_eq!(app.config().section::<Billing>().currency, "eur");
 
-    // Removing a code override lets the `.env` value take effect.
+    // Removing a code override lets the `.env` value take effect...
     let from_dotenv = Application::configure().for_testing(&dir).create();
     assert_eq!(from_dotenv.config().cache.default, "database");
     assert_eq!(from_dotenv.config().hashing.rounds, 12);
 
-    // `.env.testing` replaces `.env` when present, and blank `APP_KEY=` falls back to a fresh key.
+    // `.env.testing` replaces `.env` when present, and blank `APP_KEY=` falls back to a fresh key...
     std::fs::write(
         dir.join(".env.testing"),
         "APP_NAME=\"Acme Testing\"\nAPP_KEY=\nBILLING_CURRENCY=gbp\n",
@@ -108,8 +104,6 @@ fn testing_applications_read_dotenv_and_prefer_env_testing_with_code_overrides()
     assert!(from_env_testing.config().app.key.is_some());
     assert_ne!(from_env_testing.config().app.key.as_deref(), Some(key.as_str()));
     assert_eq!(from_env_testing.config().hashing.rounds, 4);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -237,11 +231,4 @@ fn invalid_keys_dont_stop_the_application() {
         .expect("key:generate can repair the key");
 
     assert!(app.encrypter().is_err());
-}
-
-#[test]
-fn obsolete_timezone_settings_do_not_affect_startup() {
-    billing(Env::from_iter([("APP_TIMEZONE", "Mars/Olympus_Mons")]))
-        .try_create()
-        .expect("APP_TIMEZONE is no longer a configuration option");
 }

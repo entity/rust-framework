@@ -113,10 +113,14 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
     };
     let created_at = stamp("created_at");
     let updated_at = stamp("updated_at");
+    let non_upper_case =
+        |ident: &syn::Ident| {
+            ident.unraw().to_string().chars().any(char::is_lowercase).then(
+                || quote!(#[expect(non_upper_case_globals, reason = "a column's constant is named after its field")]),
+            )
+        };
     let constants = columns.iter().map(|Column { ident, ty, name, .. }| {
-        let lint = ident.unraw().to_string().chars().any(char::is_lowercase).then(
-            || quote!(#[expect(non_upper_case_globals, reason = "a column's constant is named after its field")]),
-        );
+        let lint = non_upper_case(ident);
         let doc = format!("The `{}` column of `{}`.", name.value(), table.value());
         quote_spanned! {ty.span()=>
             #[doc = #doc]
@@ -145,6 +149,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
             id_column,
             ..
         } = morph;
+        let lint = non_upper_case(ident);
         let doc = format!(
             "The `{}` and `{}` columns of `{}`, which `#[morph_to_many]` and `#[morphed_by_many]` name.",
             type_column.value(),
@@ -153,7 +158,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
         );
         quote! {
             #[doc = #doc]
-            #[expect(non_upper_case_globals, reason = "a column's constant is named after its field")]
+            #lint
             #vis const #ident: #laravel::JoinMorphColumns<#marker> = #laravel::JoinMorphColumns::__new();
         }
     });
@@ -200,7 +205,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
             const __CREATED_AT: ::core::option::Option<&'static str> = #created_at;
             const __UPDATED_AT: ::core::option::Option<&'static str> = #updated_at;
 
-            fn __from_row(__laravel_row: &::laravel::db::AnyRow) -> ::laravel::Result<Self> {
+            fn __from_row(__laravel_row: &::laravel::db::Row) -> ::laravel::Result<Self> {
                 ::core::result::Result::Ok(Self { #(#decoded),* })
             }
         }

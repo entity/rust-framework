@@ -75,7 +75,7 @@ impl RunInfo {
     pub fn output<T: DeserializeOwned>(&self) -> crate::Result<Option<T>> {
         self.output
             .as_deref()
-            .map(|output| serde_json::from_str(output))
+            .map(serde_json::from_str)
             .transpose()
             .map_err(Into::into)
     }

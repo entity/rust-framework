@@ -89,11 +89,7 @@ impl EventFake {
     /// ```
     #[must_use = "keep the selected event fake alive while exercising the application"]
     pub fn only<E: Send + Sync + 'static>(self) -> Self {
-        self.recording
-            .state()
-            .only
-            .get_or_insert_with(HashSet::new)
-            .insert(TypeId::of::<E>());
+        self.recording.state().only.insert(TypeId::of::<E>());
         self
     }
 
@@ -303,13 +299,13 @@ impl Recording {
 
 #[derive(Default)]
 struct State {
-    only: Option<HashSet<TypeId>>,
+    only: HashSet<TypeId>,
     except: HashSet<TypeId>,
     events: Vec<(&'static str, Payload)>,
 }
 
 impl State {
     fn records(&self, event: TypeId) -> bool {
-        !self.except.contains(&event) && self.only.as_ref().is_none_or(|types| types.contains(&event))
+        !self.except.contains(&event) && (self.only.is_empty() || self.only.contains(&event))
     }
 }

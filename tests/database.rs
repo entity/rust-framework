@@ -6,10 +6,7 @@ use laravel::Application;
 use laravel::config::database::{ConnectionConfig, Endpoint};
 use laravel::config::{Config, Env};
 use laravel::container::Inject;
-use laravel::db::{
-    self, DatabaseManager,
-    sqlx::{self, Row, Sqlite},
-};
+use laravel::db::{self, DatabaseError, DatabaseManager};
 use laravel::testing::{MakesConsoleRequests, MakesHttpRequests};
 
 #[cfg(feature = "database-postgres")]
@@ -32,15 +29,15 @@ fn application() -> Application {
         .create()
 }
 
-async fn default_connection(app: &Application) -> laravel::Result<db::Connection<Sqlite>> {
-    app.resolve::<DatabaseManager>().await.default_connection()?.typed()
+async fn default_connection(app: &Application) -> laravel::Result<db::Connection> {
+    app.resolve::<DatabaseManager>().await.default_connection()
 }
 
 #[tokio::test]
 async fn raw_queries_bind_values_and_return_rows_counts_and_insert_ids() -> laravel::Result<()> {
     let app = application();
     let manager = app.resolve::<DatabaseManager>().await;
-    let connection = manager.default_connection()?.typed::<Sqlite>()?;
+    let connection = manager.default_connection()?;
     connection
         .query("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, active BOOLEAN)")
         .statement()
@@ -53,7 +50,7 @@ async fn raw_queries_bind_values_and_return_rows_counts_and_insert_ids() -> lara
         .insert()
         .await?;
     assert_eq!(inserted.rows_affected(), 1);
-    assert_eq!(inserted.last_insert_rowid(), 1);
+    assert_eq!(inserted.last_insert_id()?, Some(1));
     connection
         .query("INSERT INTO users (name, active) VALUES (?, ?)")
         .bind("Taylor")
@@ -66,7 +63,7 @@ async fn raw_queries_bind_values_and_return_rows_counts_and_insert_ids() -> lara
         .select()
         .await?;
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].try_get::<String, _>("name")?, name);
+    assert_eq!(rows[0].try_get::<String>("name")?, name);
     assert_eq!(
         connection
             .query("UPDATE users SET active = ? WHERE name = ?")
@@ -105,7 +102,7 @@ async fn raw_queries_bind_values_and_return_rows_counts_and_insert_ids() -> lara
         .select()
         .await
         .unwrap_err();
-    assert!(error.is::<sqlx::Error>());
+    assert!(error.is::<DatabaseError>());
     assert_eq!(
         error.to_string(),
         "no such table: missing_table (Connection: primary, Driver: SQLite, SQL: SELECT * FROM missing_table)"
@@ -122,15 +119,14 @@ async fn connection_failures_name_the_connection() -> laravel::Result<()> {
         "archive",
         ConnectionConfig::new("sqlite://missing/dir/archive.sqlite?mode=ro"),
     );
-    let connection = manager.connection("archive")?.typed::<Sqlite>()?;
+    let connection = manager.connection("archive")?;
 
     let query = connection.query("SELECT 1").select().await.unwrap_err();
     let begin = connection.begin().await.err().unwrap();
-    let acquire = connection.acquire().await.unwrap_err();
 
-    for error in [query, begin, acquire] {
+    for error in [query, begin] {
         assert!(format!("{error:#}").contains("`archive`"), "{error:#}");
-        assert!(error.is::<sqlx::Error>());
+        assert!(error.is::<DatabaseError>());
     }
     Ok(())
 }
@@ -139,9 +135,9 @@ async fn connection_failures_name_the_connection() -> laravel::Result<()> {
 async fn named_connections_are_isolated_and_concurrent_lookups_share_a_pool() -> laravel::Result<()> {
     let app = application();
     let manager = app.resolve::<DatabaseManager>().await;
-    let primary = manager.default_connection()?.typed::<Sqlite>()?;
-    let another = manager.connection("primary")?.typed::<Sqlite>()?;
-    // Each pool holds one in-memory database, so `another` sees the table only through the same pool.
+    let primary = manager.default_connection()?;
+    let another = manager.connection("primary")?;
+    // Each pool holds one in-memory database, so `another` sees the table only through the same pool...
     let (first, second) = tokio::join!(
         primary.query("SELECT 1").scalar::<i64>(),
         another.query("SELECT 1").scalar::<i64>()
@@ -152,10 +148,10 @@ async fn named_connections_are_isolated_and_concurrent_lookups_share_a_pool() ->
         .statement()
         .await?;
     primary.query("INSERT INTO records VALUES (17)").insert().await?;
-    let reporting = manager.connection("reporting")?.typed::<Sqlite>()?;
+    let reporting = manager.connection("reporting")?;
     assert!(reporting.query("SELECT * FROM records").select().await.is_err());
     let row = another.query("SELECT value FROM records").select_one().await?.unwrap();
-    assert_eq!(row.try_get::<i64, _>("value")?, 17);
+    assert_eq!(row.try_get::<i64>("value")?, 17);
     let missing_line = line!() + 1;
     let missing = manager.connection("missing").unwrap_err();
     assert_eq!(missing.to_string(), "database connection `missing` isn't defined");
@@ -171,7 +167,7 @@ async fn named_connections_are_isolated_and_concurrent_lookups_share_a_pool() ->
     assert_eq!(missing.location().unwrap().file(), file!());
     assert_eq!(missing.location().unwrap().line(), default_line);
     manager.set_default_connection("reporting");
-    assert_eq!(manager.default_connection()?.typed::<Sqlite>()?.name(), "reporting");
+    assert_eq!(manager.default_connection()?.name(), "reporting");
     Ok(())
 }
 
@@ -184,21 +180,24 @@ async fn transactions_commit_rollback_and_release_the_connection_on_drop() -> la
         .statement()
         .await?;
     let mut transaction = connection.begin().await?;
-    sqlx::query("INSERT INTO records VALUES (?)")
+    transaction
+        .query("INSERT INTO records VALUES (?)")
         .bind(11_i64)
-        .execute(&mut *transaction.native().await?)
+        .insert()
         .await?;
     transaction.commit().await?;
     let mut transaction = connection.begin().await?;
-    sqlx::query("INSERT INTO records VALUES (?)")
+    transaction
+        .query("INSERT INTO records VALUES (?)")
         .bind(29_i64)
-        .execute(&mut *transaction.native().await?)
+        .insert()
         .await?;
     transaction.rollback().await?;
     let mut transaction = connection.begin().await?;
-    sqlx::query("INSERT INTO records VALUES (?)")
+    transaction
+        .query("INSERT INTO records VALUES (?)")
         .bind(43_i64)
-        .execute(&mut *transaction.native().await?)
+        .insert()
         .await?;
     drop(transaction);
     let rows = tokio::time::timeout(
@@ -207,7 +206,7 @@ async fn transactions_commit_rollback_and_release_the_connection_on_drop() -> la
     )
     .await??;
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].try_get::<i64, _>("value")?, 11);
+    assert_eq!(rows[0].try_get::<i64>("value")?, 11);
     Ok(())
 }
 
@@ -223,34 +222,33 @@ async fn definitions_can_be_added_at_boot_and_runtime_without_reconfiguring_the_
             routing.routes(|route| {
                 route.get("/database", |manager: Inject<DatabaseManager>| async move {
                     manager.add_connection("runtime", memory());
-                    let connection = db::connection_for::<Sqlite>("runtime")?;
+                    let connection = db::connection("runtime")?;
                     let row = connection
                         .query("SELECT ? AS value")
                         .bind(73_i64)
                         .select_one()
                         .await?
                         .unwrap();
-                    Ok::<_, laravel::Error>(row.try_get::<i64, _>("value")?.to_string())
+                    Ok::<_, laravel::Error>(row.try_get::<i64>("value")?.to_string())
                 });
             });
         })
         .create();
     app.get("/database").await.assert_ok().assert_see("73");
     let manager = app.resolve::<DatabaseManager>().await;
-    let boot = manager.connection("boot")?.typed::<Sqlite>()?;
+    let boot = manager.connection("boot")?;
     boot.query("CREATE TABLE records (value INTEGER)").statement().await?;
     manager.add_connection("boot", memory());
     assert!(
         manager
             .connection("boot")?
-            .typed::<Sqlite>()?
             .query("SELECT * FROM records")
             .select()
             .await
             .is_err()
     );
     assert!(boot.query("SELECT * FROM records").select().await.is_ok());
-    let replacement = manager.connection("boot")?.typed::<Sqlite>()?;
+    let replacement = manager.connection("boot")?;
     replacement
         .query("CREATE TABLE replacement (value INTEGER)")
         .statement()
@@ -259,7 +257,6 @@ async fn definitions_can_be_added_at_boot_and_runtime_without_reconfiguring_the_
     assert!(
         manager
             .connection("boot")?
-            .typed::<Sqlite>()?
             .query("SELECT * FROM replacement")
             .select()
             .await
@@ -295,8 +292,8 @@ async fn cli_boot_and_pool_lookup_do_not_touch_the_database_and_sqlite_uses_the_
     assert!(!path.exists());
     app.command("route:list --json").await.assert_successful();
     let manager = app.resolve::<DatabaseManager>().await;
-    let connection = manager.default_connection()?.typed::<Sqlite>()?;
-    manager.connection("unused")?.typed::<Sqlite>()?.close().await;
+    let connection = manager.default_connection()?;
+    manager.connection("unused")?.close().await;
     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
     assert!(!path.exists());
     connection
@@ -304,14 +301,7 @@ async fn cli_boot_and_pool_lookup_do_not_touch_the_database_and_sqlite_uses_the_
         .statement()
         .await?;
     assert!(path.exists());
-    assert!(
-        manager
-            .connection("unused")?
-            .typed::<Sqlite>()?
-            .acquire()
-            .await
-            .is_err()
-    );
+    assert!(manager.connection("unused")?.query("SELECT 1").select().await.is_err());
     connection.close().await;
     Ok(())
 }
@@ -335,10 +325,10 @@ async fn read_write_application(sticky: bool) -> laravel::Result<(Application, t
         .with_routing(|routing, _| {
             routing.routes(|route| {
                 route.get("/read", || async {
-                    Ok::<_, laravel::Error>(value(&db::default_connection_for::<Sqlite>()?).await?.to_string())
+                    Ok::<_, laravel::Error>(value(&db::default_connection()?).await?.to_string())
                 });
                 route.get("/transaction", || async {
-                    let connection = db::default_connection_for::<Sqlite>()?;
+                    let connection = db::default_connection()?;
                     let id = 1_i64;
                     connection
                         .transaction_with_attempts(2, async |tx| {
@@ -351,13 +341,12 @@ async fn read_write_application(sticky: bool) -> laravel::Result<(Application, t
                         .await?;
                     let value = connection
                         .transaction(async |tx| {
-                            Ok(tx
-                                .query("SELECT value FROM records WHERE id = ?")
+                            tx.query("SELECT value FROM records WHERE id = ?")
                                 .bind(id)
                                 .select_one()
                                 .await?
                                 .unwrap()
-                                .try_get::<i64, _>("value")?)
+                                .try_get::<i64>("value")
                         })
                         .await?;
                     Ok::<_, laravel::Error>(value.to_string())
@@ -366,28 +355,29 @@ async fn read_write_application(sticky: bool) -> laravel::Result<(Application, t
         })
         .create();
     let connection = default_connection(&app).await?;
-    sqlx::raw_sql("CREATE TABLE records (id INTEGER PRIMARY KEY, value INTEGER); INSERT INTO records VALUES (1, 41)")
-        .execute(&mut *connection.acquire().await?)
+    connection
+        .query("CREATE TABLE records (id INTEGER PRIMARY KEY, value INTEGER); INSERT INTO records VALUES (1, 41)")
+        .unprepared()
         .await?;
     let reader = app
         .resolve::<DatabaseManager>()
         .await
-        .connect(ConnectionConfig::new("sqlite://reader.sqlite?mode=rwc"))?
-        .typed::<Sqlite>()?;
-    sqlx::raw_sql("CREATE TABLE records (id INTEGER PRIMARY KEY, value INTEGER); INSERT INTO records VALUES (1, 7)")
-        .execute(&mut *reader.acquire().await?)
+        .connect(ConnectionConfig::new("sqlite://reader.sqlite?mode=rwc"))?;
+    reader
+        .query("CREATE TABLE records (id INTEGER PRIMARY KEY, value INTEGER); INSERT INTO records VALUES (1, 7)")
+        .unprepared()
         .await?;
     reader.close().await;
     Ok((app, directory))
 }
 
-async fn value(connection: &db::Connection<Sqlite>) -> laravel::Result<i64> {
-    Ok(connection
+async fn value(connection: &db::Connection) -> laravel::Result<i64> {
+    connection
         .query("SELECT value FROM records WHERE id = 1")
         .select_one()
         .await?
         .unwrap()
-        .try_get("value")?)
+        .try_get("value")
 }
 
 /// A locked row must be the writer's current row, so a locking read skips the replica.
@@ -419,7 +409,7 @@ async fn read_write_routing_sticky_and_writer_overrides_match_operation_semantic
                 .select_one()
                 .await?
                 .unwrap()
-                .try_get::<i64, _>("value")?,
+                .try_get::<i64>("value")?,
             7
         );
         assert_eq!(
@@ -429,12 +419,12 @@ async fn read_write_routing_sticky_and_writer_overrides_match_operation_semantic
                 .select_one()
                 .await?
                 .unwrap()
-                .try_get::<i64, _>("value")?,
+                .try_get::<i64>("value")?,
             41
         );
         assert!(!connection.has_modified_records());
         connection.use_write_connection_when_reading(true);
-        assert_eq!(value(&db::default_connection_for::<Sqlite>()?).await?, 41);
+        assert_eq!(value(&db::default_connection()?).await?, 41);
         connection.use_write_connection_when_reading(false);
         assert_eq!(value(&connection).await?, 7);
 
@@ -460,8 +450,8 @@ async fn read_write_routing_sticky_and_writer_overrides_match_operation_semantic
             .update()
             .await?;
         assert!(connection.has_modified_records());
-        assert_eq!(value(&db::default_connection_for::<Sqlite>()?).await?, 60);
-        assert_eq!(value(&db::connection_for::<Sqlite>("reporting")?).await?, 7);
+        assert_eq!(value(&db::default_connection()?).await?, 60);
+        assert_eq!(value(&db::connection("reporting")?).await?, 7);
         connection
             .query("UPDATE records SET value = 60 WHERE id = 99")
             .update()
@@ -512,7 +502,7 @@ async fn read_write_routing_sticky_and_writer_overrides_match_operation_semantic
 
     let (app, _directory) = read_write_application(false).await?;
     app.scope(async || {
-        let connection = db::default_connection_for::<Sqlite>()?;
+        let connection = db::default_connection()?;
         connection
             .query("UPDATE records SET value = 80 WHERE id = 1")
             .update()
@@ -529,7 +519,7 @@ async fn read_write_routing_sticky_and_writer_overrides_match_operation_semantic
 async fn transactions_pin_the_writer_and_savepoints_do_not_commit_the_outer_transaction() -> laravel::Result<()> {
     let (app, _directory) = read_write_application(true).await?;
     app.scope(async || {
-        let connection = db::default_connection_for::<Sqlite>()?;
+        let connection = db::default_connection()?;
         let mut transaction = connection.begin().await?;
         assert_eq!(
             transaction
@@ -537,7 +527,7 @@ async fn transactions_pin_the_writer_and_savepoints_do_not_commit_the_outer_tran
                 .select_one()
                 .await?
                 .unwrap()
-                .try_get::<i64, _>("value")?,
+                .try_get::<i64>("value")?,
             41
         );
         assert_eq!(value(&connection).await?, 41);
@@ -553,7 +543,7 @@ async fn transactions_pin_the_writer_and_savepoints_do_not_commit_the_outer_tran
                 .select_one()
                 .await?
                 .unwrap()
-                .try_get::<i64, _>("value")?,
+                .try_get::<i64>("value")?,
             41
         );
         let mut nested = transaction.begin().await?;
@@ -606,7 +596,7 @@ async fn transactions_pin_the_writer_and_savepoints_do_not_commit_the_outer_tran
 async fn returning_inserts_use_the_writer_and_activate_sticky_reads() -> laravel::Result<()> {
     let (app, _directory) = read_write_application(true).await?;
     app.scope(async || {
-        let typed = db::default_connection_for::<Sqlite>()?;
+        let typed = db::default_connection()?;
         assert_eq!(value(&typed).await?, 7);
         assert!(!typed.has_modified_records());
         assert_eq!(
@@ -740,17 +730,17 @@ async fn routing_is_isolated_between_concurrent_scopes_and_shared_with_inherited
     let barrier = tokio::sync::Barrier::new(2);
     let (writer, reader) = tokio::join!(
         app.scope(async || {
-            let connection = db::default_connection_for::<Sqlite>()?;
+            let connection = db::default_connection()?;
             connection.use_write_connection_when_reading(true);
             barrier.wait().await;
             assert_eq!(value(&connection).await?, 41);
-            let inherited = laravel::task::spawn(async { value(&db::default_connection_for::<Sqlite>()?).await });
+            let inherited = laravel::task::spawn(async { value(&db::default_connection()?).await });
             assert_eq!(inherited.await??, 41);
             Ok::<_, laravel::Error>(())
         }),
         app.scope(async || {
             barrier.wait().await;
-            assert_eq!(value(&db::default_connection_for::<Sqlite>()?).await?, 7);
+            assert_eq!(value(&db::default_connection()?).await?, 7);
             Ok::<_, laravel::Error>(())
         }),
     );
@@ -765,7 +755,7 @@ async fn disconnect_refreshes_both_pools_without_invalidating_active_transaction
     let (app, _directory) = read_write_application(true).await?;
     app.scope(async || {
         let manager = db::manager();
-        let connection = db::default_connection_for::<Sqlite>()?;
+        let connection = db::default_connection()?;
         let mut transaction = connection.begin().await?;
         manager.disconnect("primary");
         transaction
@@ -779,21 +769,21 @@ async fn disconnect_refreshes_both_pools_without_invalidating_active_transaction
         assert_eq!(value(&connection).await?, 61);
         connection.use_write_connection_when_reading(true);
         manager.purge("primary");
-        let fresh = db::default_connection_for::<Sqlite>()?;
+        let fresh = db::default_connection()?;
         assert!(fresh.has_modified_records());
         assert_eq!(value(&fresh).await?, 61);
         assert_eq!(value(&connection).await?, 61);
         manager.remove_connection("primary");
-        assert!(db::default_connection_for::<Sqlite>().is_err());
+        assert!(db::default_connection().is_err());
         assert_eq!(value(&fresh).await?, 61);
-        let on_demand = manager.connect(memory())?.typed::<Sqlite>()?;
+        let on_demand = manager.connect(memory())?;
         assert_eq!(
             on_demand
                 .query("SELECT 73 AS value")
                 .select_one()
                 .await?
                 .unwrap()
-                .try_get::<i64, _>("value")?,
+                .try_get::<i64>("value")?,
             73
         );
         connection.close().await;
@@ -820,7 +810,7 @@ async fn configured_reader_failures_do_not_fall_back_to_the_writer_and_unused_si
         .create();
     app.command("route:list --json").await.assert_successful();
     app.scope(async || {
-        let connection = db::default_connection_for::<Sqlite>()?;
+        let connection = db::default_connection()?;
         assert!(connection.query("SELECT 1").select().await.is_err());
         assert_eq!(
             connection
@@ -829,13 +819,13 @@ async fn configured_reader_failures_do_not_fall_back_to_the_writer_and_unused_si
                 .select_one()
                 .await?
                 .unwrap()
-                .try_get::<i64, _>("value")?,
+                .try_get::<i64>("value")?,
             23
         );
         let mut config = memory();
         config.read = Some(Endpoint::new("postgres://unused:secret@localhost/app"));
         db::manager().add_connection("wrong-reader", config);
-        let wrong_reader = db::connection_for::<Sqlite>("wrong-reader")?;
+        let wrong_reader = db::connection("wrong-reader")?;
         assert!(wrong_reader.query("SELECT 1").select().await.is_err());
         assert!(
             wrong_reader
@@ -949,8 +939,8 @@ async fn after_commit_preserves_nested_order_and_discards_rolled_back_descendant
 async fn ambient_callbacks_are_isolated_between_joined_transactions_and_inherited_by_tasks() -> laravel::Result<()> {
     let app = application();
     app.scope(async || {
-        let primary = db::default_connection_for::<Sqlite>()?;
-        let reporting = db::connection_for::<Sqlite>("reporting")?;
+        let primary = db::default_connection()?;
+        let reporting = db::connection("reporting")?;
         let mut first = primary.begin().await?;
         let mut second = reporting.begin().await?;
         let records = Arc::new(Mutex::new(Vec::new()));
@@ -1001,23 +991,68 @@ async fn ambient_callbacks_are_isolated_between_joined_transactions_and_inherite
     .await
 }
 
+#[tokio::test]
+async fn connections_report_whether_their_queries_join_a_transaction() -> laravel::Result<()> {
+    let app = application();
+    app.scope(async || {
+        let primary = db::default_connection()?;
+        assert!(!db::in_transaction()?);
+        assert!(!primary.in_transaction());
+
+        primary
+            .transaction(async |_| {
+                assert!(db::in_transaction()?);
+                assert!(db::default_connection()?.in_transaction());
+                assert!(!db::default_connection()?.outside_transaction().in_transaction());
+                assert!(!db::connection("reporting")?.in_transaction());
+
+                db::default_connection()?
+                    .transaction(async |_| {
+                        assert!(db::default_connection()?.in_transaction());
+                        Ok(())
+                    })
+                    .await?;
+                db::connection("reporting")?
+                    .transaction(async |_| {
+                        assert!(db::in_transaction()?);
+                        assert!(db::connection("reporting")?.in_transaction());
+                        Ok(())
+                    })
+                    .await?;
+                assert!(!db::connection("reporting")?.in_transaction());
+
+                let spawned = db::default_connection()?;
+                assert!(!laravel::task::spawn(async move { spawned.in_transaction() }).await?);
+                Ok(())
+            })
+            .await?;
+
+        let rolled_back: laravel::Result<()> = primary
+            .transaction(async |_| Err(laravel::abort_with(400, "Rollback the transaction")))
+            .await;
+        assert!(rolled_back.is_err());
+        assert!(!db::in_transaction()?);
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
 #[cfg(feature = "database-postgres")]
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
 async fn postgres_canceled_begin_discards_the_lease_and_canceled_savepoint_invalidates_its_parent()
 -> laravel::Result<()> {
-    use laravel::db::sqlx::Postgres;
     let url = std::env::var("LARAVEL_TEST_POSTGRES_URL")?;
     let proxy = postgres_proxy::PostgresProxy::new(&url).await?;
     let manager = application().resolve::<DatabaseManager>().await;
-    let observer = manager.connect(ConnectionConfig::new(url))?.typed::<Postgres>()?;
+    let observer = manager.connect(ConnectionConfig::new(url))?;
     observer
         .query("CREATE TABLE laravel_canceled_records (value INTEGER)")
         .statement()
         .await?;
     let mut config = ConnectionConfig::new(&proxy.url);
     config.max_connections = 1;
-    let connection = manager.connect(config)?.typed::<Postgres>()?;
+    let connection = manager.connect(config)?;
     connection.query("SELECT 1").select().await?;
     proxy.pause_next.store(true, Ordering::Release);
     let mut begin = Box::pin(connection.begin());
@@ -1089,11 +1124,8 @@ async fn postgres_canceled_begin_discards_the_lease_and_canceled_savepoint_inval
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
 async fn postgres_caught_statement_error_cannot_commit_or_dispatch_callbacks() -> laravel::Result<()> {
-    use laravel::db::sqlx::Postgres;
     let manager = application().resolve::<DatabaseManager>().await;
-    let connection = manager
-        .connect(ConnectionConfig::new(std::env::var("LARAVEL_TEST_POSTGRES_URL")?))?
-        .typed::<Postgres>()?;
+    let connection = manager.connect(ConnectionConfig::new(std::env::var("LARAVEL_TEST_POSTGRES_URL")?))?;
     connection
         .query("CREATE TABLE laravel_aborted_records (value INTEGER PRIMARY KEY)")
         .unprepared()
@@ -1156,11 +1188,8 @@ async fn postgres_caught_statement_error_cannot_commit_or_dispatch_callbacks() -
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
 async fn postgres_commit_failure_retries_without_retaining_failed_attempt_callbacks() -> laravel::Result<()> {
-    use laravel::db::sqlx::Postgres;
     let manager = application().resolve::<DatabaseManager>().await;
-    let connection = manager
-        .connect(ConnectionConfig::new(std::env::var("LARAVEL_TEST_POSTGRES_URL")?))?
-        .typed::<Postgres>()?;
+    let connection = manager.connect(ConnectionConfig::new(std::env::var("LARAVEL_TEST_POSTGRES_URL")?))?;
     connection
         .query(
             "DROP TABLE IF EXISTS laravel_retry_records; DROP SEQUENCE IF EXISTS laravel_retry_attempt;
@@ -1194,7 +1223,7 @@ async fn postgres_commit_failure_retries_without_retaining_failed_attempt_callba
             .select_one()
             .await?
             .unwrap()
-            .try_get::<i32, _>("value")?,
+            .try_get::<i32>("value")?,
         42
     );
     assert_eq!(
@@ -1216,7 +1245,7 @@ async fn released_savepoint_contexts_forward_to_the_parent_and_other_connections
     let app = application();
     app.scope(async || {
         let records = Arc::new(Mutex::new(Vec::new()));
-        let connection = db::default_connection_for::<Sqlite>()?;
+        let connection = db::default_connection()?;
         let child = connection
             .transaction({
                 let records = Arc::clone(&records);
@@ -1234,7 +1263,7 @@ async fn released_savepoint_contexts_forward_to_the_parent_and_other_connections
                         .await?;
                     savepoint.commit().await?;
                     context.scope(record_after_commit(Arc::clone(&records), 3)).await?;
-                    let child = db::connection_for::<Sqlite>("reporting")?.begin().await?;
+                    let child = db::connection("reporting")?.begin().await?;
                     child.after_commit(push(&records, 4)).await?;
                     Ok(child)
                 }
@@ -1253,14 +1282,14 @@ async fn background_work_begins_its_own_transaction_after_the_one_it_started_in(
     let app = application();
     app.scope(async || {
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        db::default_connection_for::<Sqlite>()?
+        db::default_connection()?
             .transaction(async move |_| {
                 let started = Arc::new(tokio::sync::Notify::new());
                 laravel::task::background({
                     let started = Arc::clone(&started);
                     async move {
                         started.notify_one();
-                        let result = db::default_connection_for::<Sqlite>()?
+                        let result = db::default_connection()?
                             .transaction(async |tx| {
                                 tx.query("SELECT 1").statement().await?;
                                 Ok(())
@@ -1325,7 +1354,7 @@ async fn a_query_without_tx_joins_the_transaction_that_holds_the_only_connection
 }
 
 async fn assert_nests_in_a_savepoint() -> laravel::Result<()> {
-    let connection = db::default_connection_for::<Sqlite>()?;
+    let connection = db::default_connection()?;
     let savepoint = tokio::time::timeout(Duration::from_secs(5), connection.begin())
         .await
         .expect("a nested begin on the same connection must not wait for its pool")?;
@@ -1338,8 +1367,8 @@ async fn transactions_begun_inside_another_transactions_closure_keep_their_own_c
     let app = application();
     app.scope(async || {
         let records = Arc::new(Mutex::new(Vec::new()));
-        let reporting = db::connection_for::<Sqlite>("reporting")?;
-        let result: laravel::Result<()> = db::default_connection_for::<Sqlite>()?
+        let reporting = db::connection("reporting")?;
+        let result: laravel::Result<()> = db::default_connection()?
             .transaction({
                 let records = Arc::clone(&records);
                 let reporting = reporting.clone();
@@ -1390,7 +1419,7 @@ async fn callback_factory_restores_its_captured_application_context_even_for_man
         .scope({
             let records = Arc::clone(&records);
             async move || {
-                let tx = db::default_connection_for::<Sqlite>()?.begin().await?;
+                let tx = db::default_connection()?.begin().await?;
                 tx.after_commit(move || {
                     assert!(laravel::context::Context::current().is_some());
                     async move {
@@ -1425,11 +1454,8 @@ async fn callback_factory_restores_its_captured_application_context_even_for_man
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable InnoDB database"]
 async fn mysql_nested_deadlock_discards_the_lease_and_retries_the_root_transaction() -> laravel::Result<()> {
-    use laravel::db::sqlx::MySql;
     let manager = application().resolve::<DatabaseManager>().await;
-    let connection = manager
-        .connect(ConnectionConfig::new(std::env::var("LARAVEL_TEST_MYSQL_URL")?))?
-        .typed::<MySql>()?;
+    let connection = manager.connect(ConnectionConfig::new(std::env::var("LARAVEL_TEST_MYSQL_URL")?))?;
     connection
         .query(
             "DROP TABLE IF EXISTS laravel_retry_records;
@@ -1504,7 +1530,7 @@ async fn mysql_nested_deadlock_discards_the_lease_and_retries_the_root_transacti
                 .select_one()
                 .await?
                 .unwrap()
-                .try_get::<i32, _>("value")?,
+                .try_get::<i32>("value")?,
             2
         );
     }
@@ -1540,7 +1566,7 @@ async fn after_commit_failure_keeps_committed_data_and_never_retries_the_body() 
                             .select_one()
                             .await?
                             .unwrap()
-                            .try_get::<i64, _>("value")?,
+                            .try_get::<i64>("value")?,
                         42
                     );
                     record_after_commit(Arc::clone(&records), 1).await?;
@@ -1592,7 +1618,7 @@ async fn failed_commit_cancellation_and_panic_discard_callbacks_and_roll_back() 
             }
         })
         .await;
-    assert!(result.unwrap_err().is::<sqlx::Error>());
+    assert!(result.unwrap_err().is::<DatabaseError>());
     assert!(connection.query("SELECT * FROM children").select().await?.is_empty());
 
     let mut canceled = Box::pin(connection.transaction({
@@ -1634,8 +1660,8 @@ async fn retries_roll_back_busy_attempts_and_only_dispatch_successful_attempt_ca
         directory.path().join("retry.sqlite").display()
     ));
     config.max_connections = 1;
-    let connection = manager.connect(config.clone())?.typed::<Sqlite>()?;
-    let blocker = manager.connect(config)?.typed::<Sqlite>()?;
+    let connection = manager.connect(config.clone())?;
+    let blocker = manager.connect(config)?;
     connection
         .query("CREATE TABLE records (id INTEGER PRIMARY KEY, value INTEGER)")
         .statement()
@@ -1668,7 +1694,7 @@ async fn retries_roll_back_busy_attempts_and_only_dispatch_successful_attempt_ca
                     .await;
                 if attempt == 1 {
                     let error = result.unwrap_err();
-                    assert!(error.is::<sqlx::Error>());
+                    assert!(error.is::<DatabaseError>());
                     lock.lock().await.take().unwrap().rollback().await?;
                     return Err(error);
                 }
@@ -1685,7 +1711,7 @@ async fn retries_roll_back_busy_attempts_and_only_dispatch_successful_attempt_ca
             .select_one()
             .await?
             .unwrap()
-            .try_get::<i64, _>("value")?,
+            .try_get::<i64>("value")?,
         1
     );
 
@@ -1708,7 +1734,7 @@ async fn retries_roll_back_busy_attempts_and_only_dispatch_successful_attempt_ca
             }
         })
         .await;
-    assert!(result.unwrap_err().is::<sqlx::Error>());
+    assert!(result.unwrap_err().is::<DatabaseError>());
     assert_eq!(attempts.load(Ordering::SeqCst), 3);
     assert_eq!(*records.lock().unwrap(), [102, 2]);
     locked.rollback().await?;
@@ -1943,7 +1969,7 @@ async fn query_errors_point_at_the_query_in_application_code() -> laravel::Resul
         let query = db::query!("SELECT * FROM missing");
         let line = line!() - 1;
         let error = query.select().await.expect_err("the table is missing");
-        assert!(error.is::<sqlx::Error>(), "{error:?}");
+        assert!(error.is::<DatabaseError>(), "{error:?}");
         let location = error.location().expect("the error has a location");
         assert_eq!((location.file(), location.line()), (file!(), line));
 

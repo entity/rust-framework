@@ -8,6 +8,7 @@ use super::Statements;
 use crate::Result;
 use crate::db::Driver;
 use crate::db::identifier::{TableName, quote};
+use crate::error::ErrorInternals as _;
 
 #[derive(Debug)]
 pub(super) enum Task {
@@ -125,16 +126,9 @@ async fn rebuild(
     let definition = Definition::parse(&sql)
         .ok_or_else(|| crate::error::fail(format!("can't read the definition of SQLite table `{}`", rebuild.table)))?;
     let temporary = format!("__temp__{table}");
-    let create = definition.rebuilt(
-        &rebuild,
-        &format!(
-            "{}.{}",
-            quote(Driver::Sqlite, schema),
-            quote(Driver::Sqlite, &temporary)
-        ),
-    )?;
     let qualified = |name: &str| format!("{}.{}", quote(Driver::Sqlite, schema), quote(Driver::Sqlite, name));
-    // SQLite keeps sequences only for `autoincrement` tables, in a table it creates with the first one.
+    let create = definition.rebuilt(&rebuild, &qualified(&temporary))?;
+    // SQLite keeps sequences only for `autoincrement` tables, in a table it creates with the first one...
     let autoincrement = [&sql, &create]
         .iter()
         .all(|definition| words(definition).any(|word| word.eq_ignore_ascii_case("autoincrement")));
@@ -147,8 +141,8 @@ async fn rebuild(
             qualified(table)
         ),
     ];
-    // The new table's sequence starts from its largest copied key, so it would hand out the keys of
-    // deleted rows again. Carry the old table's sequence over instead.
+    // The new table's sequence starts from its largest copied key, so it would hand out the keys of...
+    // deleted rows again. Carry the old table's sequence over instead...
     if autoincrement {
         let sequences = qualified("sqlite_sequence");
         statements.push(format!(
@@ -358,35 +352,42 @@ struct Definition<'s> {
 impl<'s> Definition<'s> {
     fn parse(sql: &'s str) -> Option<Self> {
         let mut depth = 0;
-        let mut start = None;
+        // The span from the current definition's first token to its last, which leaves out the...
+        // comments around it, so a comment after the last definition can't swallow added ones...
+        let mut definition: Option<(usize, usize)> = None;
         let mut definitions = Vec::new();
         let mut position = 0;
         while let Some((token_start, token_end)) = token(sql, position) {
             position = token_end;
             match &sql[token_start..token_end] {
-                "(" => {
-                    depth += 1;
-                    if depth == 1 {
-                        start = Some(token_end);
-                    }
+                "(" if depth == 0 => {
+                    depth = 1;
+                    continue;
                 }
-                ")" => {
-                    depth -= 1;
-                    if depth == 0 {
-                        definitions.push(sql[start?..token_start].trim());
-                        let (columns, constraints) = split_constraints(definitions);
-                        return Some(Self {
-                            columns,
-                            constraints,
-                            options: sql[token_end..].trim(),
-                        });
-                    }
+                ")" if depth == 1 => {
+                    let (start, end) = definition?;
+                    definitions.push(&sql[start..end]);
+                    let (columns, constraints) = definitions
+                        .into_iter()
+                        .partition(|definition| !is_constraint(definition));
+                    return Some(Self {
+                        columns,
+                        constraints,
+                        options: sql[token_end..].trim(),
+                    });
                 }
                 "," if depth == 1 => {
-                    definitions.push(sql[start?..token_start].trim());
-                    start = Some(token_end);
+                    let (start, end) = definition.take()?;
+                    definitions.push(&sql[start..end]);
+                    continue;
                 }
+                "(" => depth += 1,
+                ")" => depth -= 1,
                 _ => {}
+            }
+            if depth > 0 {
+                let start = definition.map_or(token_start, |(start, _)| start);
+                definition = Some((start, token_end));
             }
         }
 
@@ -396,7 +397,7 @@ impl<'s> Definition<'s> {
     /// The `create table` statement for `table` with the blueprint's changes.
     fn rebuilt(&self, rebuild: &Rebuild, table: &str) -> Result<String> {
         let mut columns: Vec<String> = self.columns.iter().map(|column| (*column).to_owned()).collect();
-        // A changed column keeps its key, as on the other databases, unless the blueprint drops it.
+        // A changed column keeps its key, as on the other databases, unless the blueprint drops it...
         let mut inline_primary_dropped = false;
         let mut kept_primary = None;
         for (name, definition) in &rebuild.changed {
@@ -461,13 +462,6 @@ impl<'s> Definition<'s> {
 
         Ok(sql)
     }
-}
-
-/// Split definitions into columns and the table constraints after them.
-fn split_constraints(definitions: Vec<&str>) -> (Vec<&str>, Vec<&str>) {
-    definitions
-        .into_iter()
-        .partition(|definition| !is_constraint(definition))
 }
 
 /// Whether a definition is a table constraint. A column named like a keyword is quoted, so an
@@ -563,9 +557,9 @@ fn renamed_index(sql: &str, to: &str) -> Option<String> {
 }
 
 /// The next token from `from`: a quoted identifier or string, a word, or one other character.
+/// Comments are skipped like whitespace.
 fn token(sql: &str, from: usize) -> Option<(usize, usize)> {
-    let rest = &sql[from..];
-    let start = from + rest.len() - rest.trim_start().len();
+    let start = after_blanks(sql, from);
     let mut chars = sql[start..].char_indices();
     let (_, first) = chars.next()?;
     let close = match first {
@@ -598,6 +592,22 @@ fn token(sql: &str, from: usize) -> Option<(usize, usize)> {
     }
 
     Some((start, start + first.len_utf8()))
+}
+
+/// The position after the whitespace and comments at `from`. SQLite keeps the comments of a
+/// `create table` statement in its definition, as they were written.
+fn after_blanks(sql: &str, mut from: usize) -> usize {
+    loop {
+        let rest = sql[from..].trim_start();
+        from = sql.len() - rest.len();
+        if let Some(comment) = rest.strip_prefix("--") {
+            from += 2 + comment.find('\n').map_or(comment.len(), |end| end + 1);
+        } else if let Some(comment) = rest.strip_prefix("/*") {
+            from += 2 + comment.find("*/").map_or(comment.len(), |end| end + 2);
+        } else {
+            return from;
+        }
+    }
 }
 
 fn unquote(token: &str) -> String {

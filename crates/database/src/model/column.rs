@@ -618,8 +618,8 @@ pub trait ComparableTo<T>: IntoExpr {
     }
 }
 
-// `Decode` holds for every column type and not for `Builder`, which lets a subquery compare with
-// every column.
+// `Decode` holds for every column type and not for `Builder`, which lets a subquery compare...
+// with every column...
 impl<T: IntoExpr + Clone + Decode> ComparableTo<T> for T {
     fn __typed(&self) -> Option<T> {
         Some(self.clone())

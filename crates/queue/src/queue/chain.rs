@@ -17,6 +17,7 @@ use super::queueable::ModelRows;
 use super::{Job, JobId, QueueManager};
 use crate::context::{Context, Internals, Values};
 use crate::time::Moment;
+use crate::time::MomentInternals as _;
 use crate::{Error, Result};
 
 /// A job encoded for its payload, with its ID, name, and data.
@@ -117,44 +118,40 @@ impl Link {
 ///     .await?;
 /// # Ok(()) }
 /// ```
-pub trait IntoJobs<Kind = ()>: sealed::Sealed<Kind> {
-    /// Encode the jobs, in order.
-    #[doc(hidden)]
-    fn into_links(self) -> Result<Vec<Link>>;
-}
+pub trait IntoJobs<Kind = ()>: sealed::Sealed<Kind> {}
 
-impl<J: Job> sealed::Sealed for J {}
-
-impl<J: Job> IntoJobs for J {
+impl<J: Job> sealed::Sealed for J {
     fn into_links(self) -> Result<Vec<Link>> {
         Ok(vec![Link::new(self)?])
     }
 }
+
+impl<J: Job> IntoJobs for J {}
 
 /// Distinguishes iterable inputs from single jobs during type inference.
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum Iterable {}
 
-impl<I: IntoIterator<Item: Job>> sealed::Sealed<Iterable> for I {}
-
-impl<I: IntoIterator<Item: Job>> IntoJobs<Iterable> for I {
+impl<I: IntoIterator<Item: Job>> sealed::Sealed<Iterable> for I {
     fn into_links(self) -> Result<Vec<Link>> {
         self.into_iter().map(Link::new).collect()
     }
 }
 
+impl<I: IntoIterator<Item: Job>> IntoJobs<Iterable> for I {}
+
 macro_rules! tuple_jobs {
     ($($name:ident),+) => {
-        impl<$($name: Job),+> sealed::Sealed for ($($name,)+) {}
-
-        impl<$($name: Job),+> IntoJobs for ($($name,)+) {
+        impl<$($name: Job),+> sealed::Sealed for ($($name,)+) {
             #[expect(non_snake_case, reason = "the bindings reuse the type parameters' names")]
             fn into_links(self) -> Result<Vec<Link>> {
                 let ($($name,)+) = self;
                 Ok(vec![$(Link::new($name)?),+])
             }
         }
+
+        impl<$($name: Job),+> IntoJobs for ($($name,)+) {}
     };
 }
 
@@ -172,7 +169,11 @@ tuple_jobs!(A, B, C, D, E, F, G, H, I, K, L);
 tuple_jobs!(A, B, C, D, E, F, G, H, I, K, L, M);
 
 pub(super) mod sealed {
-    pub trait Sealed<Kind = ()> {}
+    use super::{Link, Result};
+
+    pub trait Sealed<Kind = ()> {
+        fn into_links(self) -> Result<Vec<Link>>;
+    }
 }
 
 /// The rest of a job's chain, kept in the job's payload.

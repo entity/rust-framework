@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use super::batch::{BatchId, BatchSpec};
 use super::callback::{Callback, EncodedCallback};
-use super::chain::Link;
+use super::chain::{Chain, Link};
 use super::payload::Payload;
 use super::queueable::ModelRows;
 use super::{Job, JobId, QueueManager, Queueable};
@@ -93,11 +93,7 @@ impl QueueFake {
     /// the selection before you dispatch jobs.
     #[must_use = "keep the selected queue fake alive while exercising the application"]
     pub fn only<J: Job>(self) -> Self {
-        self.recording
-            .state()
-            .only
-            .get_or_insert_with(HashSet::new)
-            .insert(J::NAME);
+        self.recording.state().only.insert(J::NAME);
         self
     }
 
@@ -127,17 +123,29 @@ impl QueueFake {
             .cloned()
             .collect();
 
-        // Check outside the lock, since deserialization may reenter the application...
+        // Decode outside the lock, since deserialization may reenter the application...
         records
             .into_iter()
-            .map(|record| Pushed {
-                job: dispatched::<J>(&record.payload.dispatched, record.payload.data, "job"),
-                id: record.payload.id,
-                connection: record.connection,
-                queue: record.queue,
-                delay: record.delay,
-                chain: JobList(record.payload.chain.jobs),
-                catch: CallbackList(record.payload.chain.catch),
+            .map(|record| {
+                let connection = record.payload.chain.connection.as_deref();
+                let queue = record.payload.chain.queue.as_deref();
+                let chain = record
+                    .payload
+                    .chain
+                    .jobs
+                    .into_iter()
+                    .map(|link| with_routing(link, connection, queue))
+                    .collect();
+
+                Pushed {
+                    job: dispatched::<J>(&record.payload.dispatched, record.payload.data, "job"),
+                    id: record.payload.id,
+                    connection: record.connection,
+                    queue: record.queue,
+                    delay: record.delay,
+                    chain: JobList(chain),
+                    catch: CallbackList(record.payload.chain.catch),
+                }
             })
             .collect()
     }
@@ -464,6 +472,14 @@ impl<J> Pushed<J> {
     }
 }
 
+impl<J> Deref for Pushed<J> {
+    type Target = J;
+
+    fn deref(&self) -> &J {
+        &self.job
+    }
+}
+
 /// The jobs waiting in a chain or a batch, as a test sees them.
 ///
 /// The list holds each job's name and the job as you dispatched it. A batch that's a step of a
@@ -471,12 +487,18 @@ impl<J> Pushed<J> {
 #[derive(Debug, Clone, Default)]
 pub struct JobList(Vec<Link>);
 
-impl JobList {
-    #[doc(hidden)]
-    pub const fn new(jobs: Vec<Link>) -> Self {
+/// Framework-only constructors on [`JobList`].
+pub trait JobListInternals: Sized {
+    fn new(jobs: Vec<Link>) -> Self;
+}
+
+impl JobListInternals for JobList {
+    fn new(jobs: Vec<Link>) -> Self {
         Self(jobs)
     }
+}
 
+impl JobList {
     /// The number of jobs in the list.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -591,7 +613,7 @@ impl PushedBatch {
             self.0
                 .jobs
                 .iter()
-                .filter_map(|chain| chain.jobs.first().cloned())
+                .filter_map(|chain| Some(self.routed(chain, chain.jobs.first()?.clone())))
                 .collect(),
         )
     }
@@ -601,13 +623,26 @@ impl PushedBatch {
     /// The list is empty for a job that isn't a chain.
     #[must_use]
     pub fn chain(&self, index: usize) -> JobList {
+        let Some(chain) = self.0.jobs.get(index) else {
+            return JobList::default();
+        };
+
         JobList(
-            self.0
+            chain
                 .jobs
-                .get(index)
-                .map(|chain| chain.jobs.iter().skip(1).cloned().collect())
-                .unwrap_or_default(),
+                .iter()
+                .skip(1)
+                .map(|link| self.routed(chain, link.clone()))
+                .collect(),
         )
+    }
+
+    /// A step of one of the batch's chains, with the routing its batch and chain give it.
+    fn routed(&self, chain: &Chain, link: Link) -> Link {
+        let connection = self.0.options.connection.as_deref().or(chain.connection.as_deref());
+        let queue = self.0.options.queue.as_deref().or(chain.queue.as_deref());
+
+        with_routing(link, connection, queue)
     }
 
     /// The callbacks the batch calls once every one of its jobs has succeeded.
@@ -651,25 +686,31 @@ impl PushedBatch {
 /// `(ShipOrder, RecordShipment)`.
 ///
 /// [`QueueFake::assert_chained`] and the test job chain assertions accept this trait.
-pub trait JobTypes {
-    /// The jobs' names, in order.
-    #[doc(hidden)]
-    fn names() -> Vec<&'static str>;
+pub trait JobTypes: sealed::JobTypes {}
+
+mod sealed {
+    pub trait JobTypes {
+        fn names() -> Vec<&'static str>;
+    }
 }
 
-impl<J: Job> JobTypes for J {
+impl<J: Job> sealed::JobTypes for J {
     fn names() -> Vec<&'static str> {
         vec![J::NAME]
     }
 }
 
+impl<J: Job> JobTypes for J {}
+
 macro_rules! job_types {
     ($($name:ident),+) => {
-        impl<$($name: Job),+> JobTypes for ($($name,)+) {
+        impl<$($name: Job),+> sealed::JobTypes for ($($name,)+) {
             fn names() -> Vec<&'static str> {
                 vec![$($name::NAME),+]
             }
         }
+
+        impl<$($name: Job),+> JobTypes for ($($name,)+) {}
     };
 }
 
@@ -681,14 +722,6 @@ job_types!(A, B, C, D, E);
 job_types!(A, B, C, D, E, F);
 job_types!(A, B, C, D, E, F, G);
 job_types!(A, B, C, D, E, F, G, H);
-
-impl<J> Deref for Pushed<J> {
-    type Target = J;
-
-    fn deref(&self) -> &J {
-        &self.job
-    }
-}
 
 /// The models of a job or callback as it was dispatched, without their relationships, kept
 /// beside its encoded data so a queue fake's assertions can read them without a database.
@@ -715,6 +748,13 @@ impl fmt::Debug for Dispatched {
     }
 }
 
+fn with_routing(mut link: Link, connection: Option<&str>, queue: Option<&str>) -> Link {
+    if let Link::Batch { batch } = &mut link {
+        batch.inherit_routing(connection, queue);
+    }
+    link
+}
+
 /// The value decoded from its payload, with its models as they were dispatched, without their
 /// relationships, as a worker would read them.
 fn dispatched<Q: Queueable>(dispatched: &Dispatched, data: Value, kind: &str) -> Arc<Q> {
@@ -736,7 +776,7 @@ fn dispatched<Q: Queueable>(dispatched: &Dispatched, data: Value, kind: &str) ->
 #[derive(Debug, Default)]
 pub(crate) struct Fakes(FakeStack<Recording>);
 
-impl std::ops::Deref for Fakes {
+impl Deref for Fakes {
     type Target = FakeStack<Recording>;
 
     fn deref(&self) -> &Self::Target {
@@ -806,7 +846,7 @@ impl Recording {
 
 #[derive(Default)]
 struct State {
-    only: Option<HashSet<&'static str>>,
+    only: HashSet<&'static str>,
     except: HashSet<&'static str>,
     records: Vec<Record>,
     batches: Vec<RecordedBatch>,
@@ -819,7 +859,7 @@ struct RecordedBatch {
 
 impl State {
     fn selects(&self, job: &str) -> bool {
-        !self.except.contains(job) && self.only.as_ref().is_none_or(|jobs| jobs.contains(job))
+        !self.except.contains(job) && (self.only.is_empty() || self.only.contains(job))
     }
 }
 

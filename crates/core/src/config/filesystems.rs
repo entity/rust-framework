@@ -144,6 +144,7 @@ impl LocalDisk {
             public: false,
         }
     }
+
     /// Sets the URL path where the application serves the disk's files.
     ///
     /// Each mount needs its own path, and the path can't be `/`. The longest matching mount wins,
@@ -155,6 +156,7 @@ impl LocalDisk {
         self.mount = Some(mount.into());
         self
     }
+
     /// Lets anyone download the disk's files from its mount, without a signed URL.
     pub fn public(mut self) -> Self {
         self.public = true;
@@ -404,11 +406,13 @@ impl ReadThroughDisk {
             promotion: Promotion::BestEffort,
         }
     }
+
     /// Leaves files that reads find on the fallback where they are, with [`Promotion::Disabled`].
     pub fn without_promotion(mut self) -> Self {
         self.promotion = Promotion::Disabled;
         self
     }
+
     /// Makes a read fail when copying the file to the primary fails, with [`Promotion::Required`].
     pub fn throw_on_promotion_failure(mut self) -> Self {
         self.promotion = Promotion::Required;
@@ -434,16 +438,19 @@ impl From<LocalDisk> for DiskConfig {
         Self::Local(value)
     }
 }
+
 impl From<S3Disk> for DiskConfig {
     fn from(value: S3Disk) -> Self {
         Self::S3(value)
     }
 }
+
 impl From<LaravelCloudDisk> for DiskConfig {
     fn from(value: LaravelCloudDisk) -> Self {
         Self::LaravelCloud(value)
     }
 }
+
 impl From<ReadThroughDisk> for DiskConfig {
     fn from(value: ReadThroughDisk) -> Self {
         Self::ReadThrough(value)

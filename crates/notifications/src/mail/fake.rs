@@ -385,9 +385,7 @@ impl Built {
             name: type_name::<M>(),
         }
     }
-}
 
-impl Built {
     /// The mailable's type name.
     pub(crate) const fn name(&self) -> &'static str {
         self.name

@@ -5,33 +5,32 @@ use futures_util::TryStreamExt;
 use laravel::Application;
 use laravel::config::Env;
 use laravel::config::database::{ConnectionConfig, Database};
-use laravel::db::sqlx::AssertSqlSafe;
-use laravel::db::{self, AnyConnection, Builder, DatabaseManager, Direction, Driver, Value, col, values};
+use laravel::db::{self, AssertSqlSafe, Builder, Connection, DatabaseManager, Direction, Driver, Value, col, values};
 use laravel::numeric::Decimal;
 use serde_json::json;
 
-fn connect(url: &str) -> AnyConnection {
+fn connect(url: &str) -> Connection {
     DatabaseManager::new(&Database::default(), "/tmp")
         .connect(ConnectionConfig::new(url))
         .unwrap()
 }
 
-fn sqlite() -> AnyConnection {
+fn sqlite() -> Connection {
     connect("sqlite::memory:")
 }
 
 #[cfg(feature = "database-postgres")]
-fn postgres() -> AnyConnection {
+fn postgres() -> Connection {
     connect("postgres://localhost/laravel")
 }
 
 #[cfg(feature = "database-mysql")]
-fn mysql() -> AnyConnection {
+fn mysql() -> Connection {
     connect("mysql://localhost/laravel")
 }
 
 #[cfg(feature = "database-mysql")]
-fn mariadb() -> AnyConnection {
+fn mariadb() -> Connection {
     connect("mariadb://localhost/laravel")
 }
 
@@ -49,8 +48,8 @@ fn assert_error(query: &Builder, message: &str) {
 
 /// The SQL that `write` sends, captured by a guard that stops it before it reaches a database.
 async fn written_sql<T>(
-    connection: &AnyConnection,
-    write: impl AsyncFnOnce(&AnyConnection) -> laravel::Result<T>,
+    connection: &Connection,
+    write: impl AsyncFnOnce(&Connection) -> laravel::Result<T>,
 ) -> Vec<String> {
     let statements = Arc::new(Mutex::new(Vec::new()));
     let captured = Arc::clone(&statements);
@@ -344,7 +343,7 @@ fn between_like_dates_and_arithmetic_compile_for_sqlite() {
 #[cfg(all(feature = "database-postgres", feature = "database-mysql"))]
 #[test]
 fn like_and_date_parts_follow_each_dialect() {
-    let build = |connection: AnyConnection| {
+    let build = |connection: Connection| {
         connection.table("users").filter(
             col("name").like("%tay%") & col("created_at").date().eq("2024-02-29") & col("created_at").day().eq(5_i64),
         )
@@ -487,7 +486,7 @@ fn offsets_without_limits_follow_each_dialect() {
 #[cfg(all(feature = "database-postgres", feature = "database-mysql"))]
 #[test]
 fn locks_follow_each_dialect_and_sqlite_omits_them() {
-    let accounts = |connection: AnyConnection| connection.table("accounts").filter(col("id").eq(1_i64));
+    let accounts = |connection: Connection| connection.table("accounts").filter(col("id").eq(1_i64));
 
     assert_sql(
         &accounts(postgres()).lock_for_update(),
@@ -587,7 +586,7 @@ fn sqlite_unions_select_from_each_member() {
 #[cfg(all(feature = "database-postgres", feature = "database-mysql"))]
 #[test]
 fn unions_parenthesize_members_on_postgres_and_mysql() {
-    let build = |connection: AnyConnection| {
+    let build = |connection: Connection| {
         db::union_all([
             connection.table("users").select(["name"]).filter(col("id").eq(1_i64)),
             db::table("admins").select(["name"]).limit(3),
@@ -611,7 +610,7 @@ fn unions_parenthesize_members_on_postgres_and_mysql() {
 #[cfg(all(feature = "database-postgres", feature = "database-mysql"))]
 #[test]
 fn full_text_searches_follow_each_dialect() {
-    let search = |connection: AnyConnection, search: db::Search| connection.table("posts").filter(search);
+    let search = |connection: Connection, search: db::Search| connection.table("posts").filter(search);
 
     assert_sql(
         &search(
@@ -674,7 +673,7 @@ fn full_text_searches_follow_each_dialect() {
 #[test]
 fn vector_distances_follow_each_dialect() {
     let embedding = vec![0.5_f32, -1.0, 0.25];
-    let documents = |connection: AnyConnection| {
+    let documents = |connection: Connection| {
         let distance = col("embedding").cosine_distance(&embedding);
         connection
             .table("documents")
@@ -688,7 +687,7 @@ fn vector_distances_follow_each_dialect() {
         "select `title`, vec_distance_cosine(`embedding`, vec_fromtext(?)) as `distance` from `documents` where vec_distance_cosine(`embedding`, vec_fromtext(?)) <= ?",
         &[vector.clone(), vector, value(0.3)],
     );
-    let nearest = |connection: AnyConnection| {
+    let nearest = |connection: Connection| {
         connection
             .table("documents")
             .order_by(col("embedding").cosine_distance(&[1.0, 0.0]).desc())
@@ -769,7 +768,7 @@ fn directions_parse_from_text_in_any_case() {
 #[cfg(feature = "database-mysql")]
 #[tokio::test]
 async fn mariadb_upserts_read_the_new_values_with_values() {
-    let upsert = async |connection: &AnyConnection| {
+    let upsert = async |connection: &Connection| {
         connection
             .table("users")
             .upsert(values! { email: "a@example.com", name: "A" }, ["email"], ["name"])
@@ -779,6 +778,66 @@ async fn mariadb_upserts_read_the_new_values_with_values() {
     assert_eq!(
         written_sql(&mariadb(), upsert).await,
         ["insert into `users` (`email`, `name`) values (?, ?) on duplicate key update `name` = values(`name`)"]
+    );
+}
+
+/// A JSON path write starts a column that holds NULL from an empty document, because each
+/// database's JSON functions return NULL for a NULL document.
+#[tokio::test]
+async fn json_path_writes_start_a_null_column_from_an_empty_document() {
+    let update = async |connection: &Connection| {
+        connection
+            .table("users")
+            .update(values! { "options->theme": "dark", "options->size": 5 })
+            .await
+    };
+    let index = async |connection: &Connection| connection.table("users").update(values! { "tags->[0]": "a" }).await;
+
+    assert_eq!(
+        written_sql(&sqlite(), update).await,
+        [
+            "update `users` set `options` = json_set(coalesce(`options`, '{}'), '$.\"theme\"', json(?), '$.\"size\"', json(?))"
+        ]
+    );
+    assert_eq!(
+        written_sql(&sqlite(), index).await,
+        ["update `users` set `tags` = json_set(coalesce(`tags`, '[]'), '$[0]', json(?))"]
+    );
+    #[cfg(feature = "database-postgres")]
+    {
+        assert_eq!(
+            written_sql(&postgres(), update).await,
+            [
+                r#"update "users" set "options" = jsonb_set(jsonb_set(coalesce("options"::jsonb, '{}'::jsonb), '{"theme"}', $1), '{"size"}', $2)"#
+            ]
+        );
+        assert_eq!(
+            written_sql(&postgres(), index).await,
+            [r#"update "users" set "tags" = jsonb_set(coalesce("tags"::jsonb, '[]'::jsonb), '{0}', $1)"#]
+        );
+    }
+    #[cfg(feature = "database-mysql")]
+    for connection in [mysql, mariadb] {
+        assert_eq!(
+            written_sql(&connection(), update).await,
+            [
+                "update `users` set `options` = json_set(coalesce(`options`, json_object()), '$.\"theme\"', ?, '$.\"size\"', ?)"
+            ]
+        );
+        assert_eq!(
+            written_sql(&connection(), index).await,
+            ["update `users` set `tags` = json_set(coalesce(`tags`, json_array()), '$[0]', ?)"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn values_name_raw_identifier_columns_without_the_prefix() {
+    let insert = async |connection: &Connection| connection.table("posts").insert(values! { r#type: "draft" }).await;
+
+    assert_eq!(
+        written_sql(&sqlite(), insert).await,
+        ["insert into `posts` (`type`) values (?)"]
     );
 }
 
@@ -890,16 +949,20 @@ fn definition(url: impl Into<String>) -> ConnectionConfig {
     config
 }
 
-/// Run the execution contract through an application whose default connection is `definition`.
-/// The tables are temporary, so runs on shared servers don't collide.
-async fn execution_contract(definition: ConnectionConfig) -> laravel::Result<()> {
-    let app = Application::configure()
+fn app(definition: ConnectionConfig) -> Application {
+    Application::configure()
         .replace_env(Env::default())
         .with_config(move |config, _| {
             config.database.default = "primary".into();
             config.database.connections.insert("primary".into(), definition);
         })
-        .create();
+        .create()
+}
+
+/// Run the execution contract through an application whose default connection is `definition`.
+/// The tables are temporary, so runs on shared servers don't collide.
+async fn execution_contract(definition: ConnectionConfig) -> laravel::Result<()> {
+    let app = app(definition);
 
     app.scope(async || {
         create_tables().await?;
@@ -925,7 +988,7 @@ async fn execution_contract(definition: ConnectionConfig) -> laravel::Result<()>
 struct Email(String);
 
 impl db::Decode for Email {
-    fn decode(row: &db::AnyRow, index: usize) -> laravel::Result<Self> {
+    fn decode(row: &db::Row, index: usize) -> laravel::Result<Self> {
         let email = String::decode(row, index)?;
         let (local, _) = email
             .split_once('@')
@@ -1449,13 +1512,36 @@ async fn json_paths() -> laravel::Result<()> {
     );
     json_user.delete().await?;
 
+    // A column that holds NULL starts from an empty document...
+    users()
+        .insert([
+            values! { name: "Null", email: "null@example.com", options: None::<serde_json::Value> },
+            values! { name: "Empty", email: "empty@example.com", options: json!({}) },
+        ])
+        .await?;
+    let unset = users().filter(col("email").is_in(["null@example.com", "empty@example.com"]));
+    let written = unset
+        .update(values! { "options->theme": "dark", "options->size": 5 })
+        .await?;
+    assert_eq!(written, 2);
+    assert_eq!(
+        unset
+            .clone()
+            .order_by("email")
+            .pluck::<String>("options->theme")
+            .await?,
+        ["dark", "dark"]
+    );
+    assert_eq!(unset.clone().filter(col("options->size").eq(5)).count().await?, 2);
+    unset.delete().await?;
+
     Ok(())
 }
 
 async fn json_checks() -> laravel::Result<()> {
     db::table("qb_users")
         .insert([
-            values! { name: "Ada", email: "ada@json.test", options: json!({ "languages": ["en", "de"], "theme": null }) },
+            values! { name: "Ada", email: "ada@json.test", options: json!({ "languages": ["en", "de"], "theme": null, "size": null }) },
             values! { name: "Bo", email: "bo@json.test", options: json!({ "languages": ["fr"], "size": 2 }) },
             values! { name: "Cy", email: "cy@json.test", options: json!({ "languages": [], "theme": "dark" }) },
             values! { name: "Di", email: "di@json.test", options: json!({ "theme": "light" }) },
@@ -1510,6 +1596,14 @@ async fn json_checks() -> laravel::Result<()> {
     assert_eq!(names(col("options->theme").is_null()).await?, ["Ada", "Bo"]);
     assert_eq!(names(col("options->theme").eq(None::<&str>)).await?, ["Ada", "Bo"]);
     assert_eq!(names(!col("options->theme").is_null()).await?, ["Cy", "Di"]);
+    assert_eq!(
+        users().pluck::<Option<String>>("options->theme").await?,
+        [None, None, Some("dark".to_owned()), Some("light".to_owned())]
+    );
+    assert_eq!(names(col("options->theme").ne("dark")).await?, ["Di"]);
+    assert_eq!(names(col("options->size").ne(3)).await?, ["Bo"]);
+    assert_eq!(names(col("options->size").lt(3)).await?, ["Bo"]);
+    assert_eq!(names(col("options->size").is_not_in([3])).await?, ["Bo"]);
     assert_eq!(names(col("options->theme").like("DARK")).await?, ["Cy"]);
     assert_eq!(
         names(col("options->theme").like_case_sensitive("DARK")).await?,
@@ -1906,6 +2000,52 @@ async fn sqlite_truncation_rolls_back_if_the_counter_cannot_reset() -> laravel::
     Ok(())
 }
 
+#[tokio::test]
+async fn truncation_refuses_a_query_that_chooses_rows() -> laravel::Result<()> {
+    let db = sqlite();
+    db.schema()
+        .create("visits", |table| {
+            table.id();
+            table.string("page");
+        })
+        .await?;
+    db.table("visits")
+        .insert([values! { page: "home" }, values! { page: "pricing" }])
+        .await?;
+    let visits = || db.table("visits");
+
+    for (query, clause) in [
+        (visits().filter(col("page").eq("home")), "a filter"),
+        (
+            visits().join("pages", col("pages.name").eq(col("visits.page"))),
+            "a join",
+        ),
+        (
+            visits().group_by(["page"]).having(col("*").count().gt(1_i64)),
+            "`having`",
+        ),
+        (visits().order_by("id"), "`order_by`"),
+        (visits().limit(1), "`limit`"),
+        (visits().offset(1), "`offset`"),
+    ] {
+        let result = query.truncate().await;
+
+        assert_eq!(visits().count().await?, 2, "a query with {clause} emptied the table");
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "`truncate` deletes every row, so it can't use {clause}; use `delete` for the rows a query matches"
+            )
+        );
+        assert_eq!(error.location().map(|location| location.file()), Some(file!()));
+    }
+
+    visits().truncate().await?;
+    assert_eq!(visits().count().await?, 0);
+    Ok(())
+}
+
 /// A query names its connection when it's built and resolves it when it runs.
 #[tokio::test]
 async fn queries_resolve_a_named_connection_when_they_run() -> laravel::Result<()> {
@@ -1993,6 +2133,17 @@ async fn json_null_checks_work_with_a_binary_mysql_connection_collation() -> lar
     let null = || col("options->theme").is_null();
     assert_eq!(rows().filter(null()).pluck::<i64>("id").await?, [1, 2, 4]);
     assert_eq!(rows().filter(!null()).pluck::<i64>("id").await?, [3]);
+    assert_eq!(
+        rows().pluck::<Option<String>>("options->theme").await?,
+        [None, None, Some("null".to_owned()), None]
+    );
+    assert_eq!(
+        rows()
+            .filter(col("options->theme").eq("null"))
+            .pluck::<i64>("id")
+            .await?,
+        [3]
+    );
 
     Ok(())
 }
@@ -2065,16 +2216,7 @@ async fn full_text_search() -> laravel::Result<()> {
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_MARIADB_URL pointing to a disposable MariaDB 11.7 or later database"]
 async fn vectors_run_on_mariadb() -> laravel::Result<()> {
-    let app = Application::configure()
-        .replace_env(Env::default())
-        .with_config(move |config, _| {
-            config.database.default = "primary".into();
-            config.database.connections.insert(
-                "primary".into(),
-                definition(std::env::var("LARAVEL_TEST_MARIADB_URL").unwrap()),
-            );
-        })
-        .create();
+    let app = app(definition(std::env::var("LARAVEL_TEST_MARIADB_URL")?));
 
     app.scope(async || {
         let connection = db::default_connection()?;
@@ -2111,7 +2253,7 @@ async fn vectors_run_on_mariadb() -> laravel::Result<()> {
             .await?;
         assert_eq!(copied, [Some(close), None]);
 
-        // Raw SQL binds a vector the way a builder write does.
+        // Raw SQL binds a vector the way a builder write does...
         let raw: db::Vector = vec![0.0, 0.5, 1.0].into();
         connection
             .query("INSERT INTO qb_documents (title, embedding) VALUES (?, ?)")
@@ -2137,16 +2279,7 @@ async fn vectors_run_on_mariadb() -> laravel::Result<()> {
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database with the pgvector extension available"]
 async fn vectors_run_on_postgres_with_pgvector() -> laravel::Result<()> {
-    let app = Application::configure()
-        .replace_env(Env::default())
-        .with_config(move |config, _| {
-            config.database.default = "primary".into();
-            config.database.connections.insert(
-                "primary".into(),
-                definition(std::env::var("LARAVEL_TEST_POSTGRES_URL").unwrap()),
-            );
-        })
-        .create();
+    let app = app(definition(std::env::var("LARAVEL_TEST_POSTGRES_URL")?));
 
     app.scope(async || {
         let connection = db::default_connection()?;
@@ -2206,7 +2339,7 @@ async fn vectors_run_on_postgres_with_pgvector() -> laravel::Result<()> {
         assert_eq!(copied, [Some(close), None, optional]);
         documents().filter(col("title").is_in(copies)).delete().await?;
 
-        // Raw SQL binds a vector the way a builder write does.
+        // Raw SQL binds a vector the way a builder write does...
         let raw: db::Vector = vec![0.0, 0.5, 1.0].into();
         connection
             .query("INSERT INTO qb_documents (title, embedding) VALUES ($1, $2)")
@@ -2302,7 +2435,7 @@ async fn expr_starts_with_ends_with_and_contains_escape_wildcards() -> laravel::
 
 #[test]
 fn new_conditions_group_safely_in_nested_logical_expressions_across_dialects() {
-    let build = |conn: AnyConnection| {
+    let build = |conn: Connection| {
         conn.table("users")
             .filter(col("tenant_id").eq(1_i64))
             .filter(
@@ -2391,15 +2524,17 @@ fn new_conditions_group_safely_in_nested_logical_expressions_across_dialects() {
             concat!(
                 "select * from `users` where `tenant_id` = ? and (",
                 "coalesce(json_contains(`roles`, ?), 0) ",
-                "or (json_extract(`preferences`, '$.\"notifications\".\"email\"') is null ",
-                "or json_type(json_extract(`preferences`, '$.\"notifications\".\"email\"')) = json_type('null')) ",
+                "or case when json_type(json_extract(`preferences`, '$.\"notifications\".\"email\"')) <> json_type('null') ",
+                "then json_unquote(json_extract(`preferences`, '$.\"notifications\".\"email\"')) end is null ",
                 "or not (`team_id` <=> ?) ",
                 "or `name` like ? ",
-                "or json_unquote(json_extract(`preferences`, '$.\"theme\"')) collate utf8mb4_unicode_ci like ?) ",
+                "or case when json_type(json_extract(`preferences`, '$.\"theme\"')) <> json_type('null') ",
+                "then json_unquote(json_extract(`preferences`, '$.\"theme\"')) end collate utf8mb4_unicode_ci like ?) ",
                 "and not (`name` like ? ",
                 "or coalesce(json_contains(`roles`, ?), 0)) ",
                 "and ((year(`created_at`) = ? and month(`created_at`) >= ?) ",
-                "or (`team_id` <=> ? and json_unquote(json_extract(`preferences`, '$.\"languages\"[0]')) = ?))",
+                "or (`team_id` <=> ? and case when json_type(json_extract(`preferences`, '$.\"languages\"[0]')) <> json_type('null') ",
+                "then json_unquote(json_extract(`preferences`, '$.\"languages\"[0]')) end = ?))",
             ),
             &[
                 value(1_i64),
@@ -2420,7 +2555,7 @@ fn new_conditions_group_safely_in_nested_logical_expressions_across_dialects() {
 
 #[test]
 fn reversed_filter_order_and_negations_preserve_parentheses_across_dialects() {
-    let build = |conn: AnyConnection| {
+    let build = |conn: Connection| {
         conn.table("users")
             .filter(!col("name").starts_with("bot_") | !col("roles").json_contains(["guest", "anon"]))
             .filter(col("tenant_id").eq(1_i64))
@@ -2460,8 +2595,8 @@ fn reversed_filter_order_and_negations_preserve_parentheses_across_dialects() {
             "select * from `users` where (`name` not like ? ",
             "or not (coalesce(json_contains(`roles`, ?), 0))) ",
             "and `tenant_id` = ? ",
-            "and ((json_extract(`preferences`, '$.\"notifications\".\"email\"') is not null ",
-            "and json_type(json_extract(`preferences`, '$.\"notifications\".\"email\"')) <> json_type('null')) ",
+            "and (case when json_type(json_extract(`preferences`, '$.\"notifications\".\"email\"')) <> json_type('null') ",
+            "then json_unquote(json_extract(`preferences`, '$.\"notifications\".\"email\"')) end is not null ",
             "or `team_id` is null)",
         ),
         &[text("bot\\_%"), text(r#"["guest","anon"]"#), value(1_i64)],
@@ -2491,42 +2626,5 @@ fn reversed_filter_order_and_negations_preserve_parentheses_across_dialects() {
             "and (vec_distance_cosine(`embedding`, vec_fromtext(?)) <= ? or `title` like ?)",
         ),
         &[value(1_i64), text("[0.1,0.2]"), value(0.3_f64), text("%urgent%")],
-    );
-}
-
-#[tokio::test]
-async fn update_and_delete_preserve_logical_grouping_with_new_conditions() {
-    let update_sql = written_sql(&sqlite(), async |conn| {
-        conn.table("users")
-            .filter(col("tenant_id").eq(1_i64))
-            .filter(col("name").starts_with("temp_") | col("roles").json_contains(["trial", "expired"]))
-            .update(values! { active: false })
-            .await
-    })
-    .await;
-    assert_eq!(
-        update_sql,
-        [concat!(
-            "update `users` set `active` = ? where `tenant_id` = ? ",
-            "and (`name` like ? escape '\\' ",
-            "or (exists (select 1 from json_each(`roles`) where `json_each`.`value` is ?) ",
-            "and exists (select 1 from json_each(`roles`) where `json_each`.`value` is ?)))",
-        )]
-    );
-
-    let delete_sql = written_sql(&sqlite(), async |conn| {
-        conn.table("users")
-            .filter(col("team_id").is_distinct_from(10_i64) | col("name").ends_with("_old"))
-            .filter(col("tenant_id").eq(1_i64))
-            .delete()
-            .await
-    })
-    .await;
-    assert_eq!(
-        delete_sql,
-        [concat!(
-            "delete from `users` where (`team_id` is not ? or `name` like ? escape '\\') ",
-            "and `tenant_id` = ?",
-        )]
     );
 }

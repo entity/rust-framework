@@ -194,6 +194,11 @@ pub struct MissingModels {
 }
 
 impl MissingModels {
+    #[cfg_attr(not(feature = "database"), expect(dead_code, reason = "only models restore rows"))]
+    pub(crate) const fn new(model: &'static str, keys: Vec<String>) -> Self {
+        Self { model, keys }
+    }
+
     /// The missing model's name, such as `User`.
     #[must_use]
     pub const fn model(&self) -> &'static str {
@@ -453,7 +458,7 @@ impl<T: Serialize + DeserializeOwned> SerdeField<T> for &Field<T> {
             None => serde_json::from_value(Value::Null).map_err(|_| __undecodable(format!("missing field `{name}`"))),
         };
 
-        value.map(|value| Pending(PendingValue::Ready(value)))
+        value.map(Pending::ready)
     }
 }
 
@@ -523,13 +528,6 @@ impl ModelRows {
 /// The keys of one model type that a restore needs, and the rows it read.
 pub(crate) trait Group: Any + Send + Sync {
     fn load(&mut self) -> BoxFuture<'_, Result<()>>;
-}
-
-impl MissingModels {
-    #[cfg_attr(not(feature = "database"), expect(dead_code, reason = "only models restore rows"))]
-    pub(crate) const fn new(model: &'static str, keys: Vec<String>) -> Self {
-        Self { model, keys }
-    }
 }
 
 /// The error restoring the value of the job, listener or callback named `name` failed with:

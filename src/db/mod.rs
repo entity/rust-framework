@@ -30,9 +30,8 @@
 //! # Ok(()) }
 //! ```
 //!
-//! [`default_connection`] and [`connection`] return an [`AnyConnection`], which works with every
-//! enabled driver. [`connection_for`] returns a [`Connection`] for one `SQLx` backend, for code that
-//! needs the native driver.
+//! [`default_connection`] and [`connection`] return a [`Connection`], which works with every
+//! enabled driver.
 
 mod commands;
 mod provider;
@@ -46,42 +45,50 @@ pub use laravel_database::db::{
 };
 #[doc(inline)]
 pub use laravel_database::db::{
-    AfterCommitError, AnyConnection, AnyQuery, AnyQueryResult, AnyResultSet, AnyRow, AnyTransaction, Backend, Binding,
-    Builder, ColumnIndex, Condition, Connection, DatabaseManager, Decode, Direction, Driver, Embed, EncodedJson, Expr,
-    FromRow, InOrderOfColumn, IntoColumn, IntoCondition, IntoExpr, IntoList, IntoRows, IntoSelections, IntoUpdates,
-    Json, JsonElement, Literal, Migrations, MultipleRecordsFound, Nullable, Order, OrderColumn, Query, QueryError,
-    QueryInfo, Raw, RecordNotFound, ResultSet, SchemaDumps, Search, Selection, Source, Sql, Transaction, Value, Values,
-    Vector, after_commit, all, any, begin, col, connection, connection_for, default_connection, default_connection_for,
-    excluded, exists, expr, is_check_violation, is_foreign_key_violation, is_lost_connection, is_unique_violation,
-    listen, manager, query, random, raw, schema, search, seeder, sqlx, sub, table, transaction,
+    AfterCommitError, AssertSqlSafe, Binding, Builder, ColumnIndex, Condition, Connection, DatabaseError,
+    DatabaseManager, Decode, Direction, Driver, Embed, EncodedJson, ErrorKind, Expr, FromRow, InOrderOfColumn,
+    IntoColumn, IntoCondition, IntoExpr, IntoList, IntoRows, IntoSelections, IntoUpdates, Json, JsonElement, Literal,
+    Migrations, MultipleRecordsFound, Nullable, Order, OrderColumn, Query, QueryError, QueryInfo, QueryResult, Raw,
+    RecordNotFound, ResultSet, Row, SchemaDumps, Search, Selection, ServerError, Source, Sql, SqlSafeStr, SqlStr,
+    Transaction, Value, Values, Vector, after_commit, all, any, begin, col, connection, default_connection, excluded,
+    exists, expr, in_transaction, is_check_violation, is_foreign_key_violation, is_lost_connection,
+    is_unique_violation, listen, manager, query, random, raw, schema, search, seeder, sub, table, transaction,
     transaction_with_attempts, union, union_all, using_connection, vector,
 };
 /// A struct whose fields are columns of a model's table, re-exported here beside its derive.
 #[doc(inline)]
 pub use laravel_database::model::Embed;
 
-/// Compile a directory of migrations into the binary, returning [`Migrations`].
+/// Compile a directory of migrations into the binary, defining a function that returns
+/// [`Migrations`].
 ///
-/// The path is relative to the crate's `Cargo.toml`. Each `.rs` file in the directory, but not in
-/// its subdirectories, is a migration named after the file, such as
-/// `2026_10_27_143000_create_posts_table`. Migrations run in name order.
+/// Invoke the macro at module level with `[vis] fn name = "directory"`. The path is relative to
+/// the crate's `Cargo.toml`. Each `.rs` file in the directory, but not in its subdirectories, is a
+/// migration named after the file, such as `2026_10_27_143000_create_posts_table`. Migrations run
+/// in name order.
+///
+/// ```ignore
+/// laravel::db::migrations!(fn migrations = "database/migrations");
+///
+/// laravel::Application::configure().with_migrations(migrations());
+/// ```
 ///
 /// A migration has one public `migrate` function. Migrations only run forward, so a file that
 /// defines `up` or `down` is a compile error. To change or undo a migration that has run, add a new
 /// one. `migrate` takes one parameter, which decides how it runs:
 ///
-/// - `&mut AnyTransaction<'_>` runs it in a transaction, which also records it in the
+/// - `&mut Transaction<'_>` runs it in a transaction, which also records it in the
 ///   `migrations` table. If it fails, neither its changes nor the record are kept. On MySQL, a DDL
 ///   statement commits everything before it and ends the transaction, so changes up to the failure
 ///   can stay.
-/// - `&AnyConnection` runs it without a transaction, for statements that can't run in one, such as
+/// - `&Connection` runs it without a transaction, for statements that can't run in one, such as
 ///   PostgreSQL's `CREATE INDEX CONCURRENTLY`. The record is written once it succeeds.
 ///
 /// ```ignore
 /// // database/migrations/2026_10_27_143000_create_posts_table.rs
-/// use laravel::db::AnyTransaction;
+/// use laravel::db::Transaction;
 ///
-/// pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+/// pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
 ///     tx.query("CREATE TABLE posts (id BIGSERIAL PRIMARY KEY, title TEXT NOT NULL)").statement().await?;
 ///
 ///     Ok(())
@@ -112,8 +119,10 @@ pub use laravel_rust_database_macros::migrations;
 /// [`ApplicationBuilder::with_schema`](crate::foundation::ApplicationBuilder::with_schema):
 ///
 /// ```ignore
+/// laravel::db::migrations!(fn migrations = "database/migrations");
+///
 /// laravel::Application::configure()
-///     .with_migrations(laravel::db::migrations!("database/migrations"))
+///     .with_migrations(migrations())
 ///     .with_schema(laravel::db::schema!("database/schema"));
 /// ```
 ///

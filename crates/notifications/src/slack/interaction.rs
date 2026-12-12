@@ -148,6 +148,7 @@ impl Interaction {
         // The URL is a secret, so neither error holds the HTTP client's error, which names it...
         let response = CLIENT
             .post(url)
+            .redact_url()
             .json(body)
             .timeout(crate::config().slack.timeout)
             .send()
@@ -243,7 +244,7 @@ fn malformed() -> crate::Error {
     crate::abort_with(400, "the Slack interaction payload is malformed")
 }
 
-/// Check Slack's `v0` signature over the timestamp and the body...
+/// Check Slack's `v0` signature over the timestamp and the body.
 fn verify(secret: &str, headers: &HeaderMap, body: &[u8]) -> Result<()> {
     let unsigned = || crate::abort_with(401, "the request isn't signed by Slack");
     let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
@@ -268,7 +269,7 @@ fn verify(secret: &str, headers: &HeaderMap, body: &[u8]) -> Result<()> {
         .ok_or_else(unsigned)
 }
 
-/// The parts of a `block_actions` payload that actions use...
+/// The parts of a `block_actions` payload that actions use.
 #[derive(Deserialize)]
 struct Payload {
     #[serde(rename = "type")]
@@ -287,7 +288,7 @@ struct Id {
     team_id: Option<String>,
 }
 
-/// Where the element is: a message, for every element a [`Message`] holds...
+/// Where the element is: a message, for every element a [`Message`] holds.
 #[derive(Deserialize)]
 struct Container {
     channel_id: Option<String>,
@@ -312,7 +313,7 @@ struct Picked {
 
 impl Payload {
     /// The registered action behind the element that was used, with its encoded value, or an
-    /// error when the payload doesn't say which message holds the element...
+    /// error when the payload doesn't say which message holds the element.
     fn into_action(self) -> Result<Option<(&'static __Registration, String, Interaction)>> {
         if self.kind != "block_actions" {
             return Ok(None);
@@ -353,7 +354,7 @@ impl Payload {
     }
 }
 
-/// An action's name with its JSON, as a button or menu carries it...
+/// An action's name with its JSON, as a button or menu carries it.
 #[derive(Debug, Clone)]
 pub(super) struct Encoded {
     pub(super) name: &'static str,
@@ -381,7 +382,7 @@ impl Encoded {
     }
 
     /// An action ID that names the action and differs between elements in one block, which
-    /// Slack requires, as an FNV-1a hash of the element's kind and what it carries...
+    /// Slack requires, as an FNV-1a hash of the element's kind and what it carries.
     pub(super) fn id(name: &str, kind: &str, carried: &str) -> String {
         let hash = kind
             .bytes()
@@ -395,7 +396,7 @@ impl Encoded {
     }
 }
 
-/// The queued job that runs an action...
+/// The queued job that runs an action.
 #[doc(hidden)]
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(bound = "")]

@@ -56,10 +56,14 @@ impl Entries {
 
         self.writes_since_sweep += 1;
         if self.writes_since_sweep >= (self.values.len() + self.locks.len()).max(64) {
-            self.values.retain(|_, entry| entry.is_live(now));
-            self.locks.retain(|_, lock| lock.is_live(now));
-            self.writes_since_sweep = 0;
+            self.sweep(now);
         }
+    }
+
+    fn sweep(&mut self, now: SystemTime) {
+        self.values.retain(|_, entry| entry.is_live(now));
+        self.locks.retain(|_, lock| lock.is_live(now));
+        self.writes_since_sweep = 0;
     }
 
     fn held_lock(&mut self, name: &str, now: SystemTime) -> Option<&mut Entry> {
@@ -92,15 +96,7 @@ impl Store for MemoryStore {
     }
 
     async fn add(&self, key: &str, value: String, ttl: Duration) -> Result<bool> {
-        let now = crate::clock::system_now();
-        let mut entries = self.entries();
-        if entries.live(key, now).is_some() {
-            return Ok(false);
-        }
-
-        entries.insert(key, value, ttl, now);
-
-        Ok(true)
+        self.compare_and_swap(key, None, value, ttl).await
     }
 
     async fn increment(&self, key: &str, by: i64) -> Result<Option<i64>> {
@@ -192,9 +188,7 @@ impl Store for MemoryStore {
 
     async fn prune(&self) -> Result<bool> {
         let now = crate::clock::system_now();
-        let mut entries = self.entries();
-        entries.values.retain(|_, entry| entry.is_live(now));
-        entries.locks.retain(|_, lock| lock.is_live(now));
+        self.entries().sweep(now);
 
         Ok(true)
     }
@@ -238,7 +232,7 @@ impl Store for MemoryStore {
             return Ok(false);
         };
 
-        *lock = Entry::new(owner.to_owned(), ttl, now);
+        lock.expires_at = now.checked_add(ttl);
 
         Ok(true)
     }

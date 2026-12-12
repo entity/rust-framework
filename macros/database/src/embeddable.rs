@@ -134,7 +134,7 @@ pub(crate) fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
             const __NAMES: &'static [&'static str] = &[#(#names),*];
 
             fn __decode(
-                __laravel_row: &::laravel::db::AnyRow,
+                __laravel_row: &::laravel::db::Row,
                 __laravel_names: &'static [&'static str],
             ) -> ::laravel::Result<Self> {
                 ::core::result::Result::Ok(Self {

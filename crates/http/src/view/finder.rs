@@ -238,13 +238,16 @@ impl ViewFinder {
         let mut tried = Vec::new();
         for location in &locations {
             for (relative, extension) in &candidates {
-                let (path, embedded) = match location {
-                    Location::Directory(directory) => (directory.join(relative), None),
-                    Location::Embedded(files) => (files.path(relative), files.get(relative)),
-                };
-                let found = match location {
-                    Location::Directory(_) => path.is_file(),
-                    Location::Embedded(_) => embedded.is_some(),
+                let (path, embedded, found) = match location {
+                    Location::Directory(directory) => {
+                        let path = directory.join(relative);
+                        let found = path.is_file();
+                        (path, None, found)
+                    }
+                    Location::Embedded(files) => {
+                        let embedded = files.get(relative);
+                        (files.path(relative), embedded, embedded.is_some())
+                    }
                 };
 
                 if found {

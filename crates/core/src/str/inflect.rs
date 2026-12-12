@@ -12,7 +12,30 @@ fn inflect(value: &str, count: isize) -> String {
         return value.to_owned();
     }
 
-    format!("{stem}{}", pluralizer::pluralize(word, count, false))
+    if let Some(acronym) = word.strip_suffix('s')
+        && is_acronym(acronym)
+    {
+        return if count == 1 {
+            format!("{stem}{acronym}")
+        } else {
+            value.to_owned()
+        };
+    }
+
+    let changed = pluralizer::pluralize(word, count, false);
+    if count != 1
+        && is_acronym(word)
+        && value.chars().any(char::is_lowercase)
+        && changed.strip_suffix(['s', 'S']) == Some(word)
+    {
+        return format!("{stem}{word}s");
+    }
+
+    format!("{stem}{changed}")
+}
+
+fn is_acronym(word: &str) -> bool {
+    word.chars().count() >= 2 && word.chars().all(char::is_uppercase)
 }
 
 fn last_word(value: &str) -> usize {
@@ -22,14 +45,23 @@ fn last_word(value: &str) -> usize {
         .find(|(_, c)| !c.is_alphabetic())
         .map_or(0, |(index, c)| index + c.len_utf8());
     let word = &value[start..];
-    if !word.chars().any(char::is_lowercase) {
+    let Some((last_upper, c)) = word.char_indices().rev().find(|(_, c)| c.is_uppercase()) else {
         return start;
+    };
+
+    let tail = &word[last_upper + c.len_utf8()..];
+    if !tail.is_empty() && tail != "s" {
+        return start + last_upper;
     }
 
-    word.char_indices()
+    let run_start = word[..last_upper]
+        .char_indices()
         .rev()
-        .find(|(_, c)| c.is_uppercase())
-        .map_or(start, |(index, _)| start + index)
+        .take_while(|(_, c)| c.is_uppercase())
+        .last()
+        .map_or(last_upper, |(index, _)| index);
+
+    start + run_start
 }
 
 #[cfg(test)]
@@ -65,6 +97,22 @@ mod tests {
     #[case("CHILD", "CHILDREN")]
     #[case("VIDEO", "VIDEOS")]
     #[case("iPhone", "iPhones")]
+    #[case("APIs", "APIs")]
+    #[case("CPUs", "CPUs")]
+    #[case("IDs", "IDs")]
+    #[case("UserIDs", "UserIDs")]
+    #[case("UserID", "UserIDs")]
+    #[case("UserAPI", "UserAPIs")]
+    #[case("PhotoURL", "PhotoURLs")]
+    #[case("user_ID", "user_IDs")]
+    #[case("UserIDS", "UserIDS")]
+    #[case("UserSMS", "UserSMS")]
+    #[case("UserNEWS", "UserNEWS")]
+    #[case("UserBUS", "UserBUSES")]
+    #[case("user_CHILD", "user_CHILDREN")]
+    #[case("Is", "Are")]
+    #[case("UserIs", "UserAre")]
+    #[case("AP Is", "AP Are")]
     #[case("", "")]
     fn plurals_follow_english_rules(#[case] value: &str, #[case] expected: &str) {
         assert_eq!(plural(value), expected);
@@ -92,6 +140,16 @@ mod tests {
     #[case("BlogPosts", "BlogPost")]
     #[case("Children", "Child")]
     #[case("USERS", "USER")]
+    #[case("APIs", "API")]
+    #[case("CPUs", "CPU")]
+    #[case("SKUs", "SKU")]
+    #[case("IDs", "ID")]
+    #[case("URLs", "URL")]
+    #[case("UserIDs", "UserID")]
+    #[case("PhotoURLs", "PhotoURL")]
+    #[case("user_IDs", "user_ID")]
+    #[case("UserIDS", "UserID")]
+    #[case("user_CHILDREN", "user_CHILD")]
     fn singulars_follow_english_rules(#[case] value: &str, #[case] expected: &str) {
         assert_eq!(singular(value), expected);
     }

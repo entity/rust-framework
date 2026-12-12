@@ -6,7 +6,7 @@
 use super::lifecycle::Draft;
 use super::{Column, Field};
 use crate::Result;
-use crate::db::{AnyRow, IntoExpr, Value};
+use crate::db::{IntoExpr, Row, Value};
 
 /// A struct whose fields are columns of a model's table.
 ///
@@ -24,7 +24,7 @@ pub trait Embed: Clone + Send + Sync + Sized + 'static {
 
     /// Reads the struct from a row whose columns have the given `names`, in field order.
     #[doc(hidden)]
-    fn __decode(row: &AnyRow, names: &'static [&'static str]) -> Result<Self>;
+    fn __decode(row: &Row, names: &'static [&'static str]) -> Result<Self>;
 }
 
 /// The columns that one setter of a create or an update writes.

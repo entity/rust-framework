@@ -30,8 +30,8 @@ pub(crate) fn expand(mailable: DeriveInput) -> syn::Result<TokenStream> {
         }
 
         let key = ident.unraw().to_string();
-        // Spanned at the field, so a type that isn't `Serialize` is reported there; the borrow is
-        // needed for fields that aren't `Copy`.
+        // Spanned at the field, so a type that isn't `Serialize` is reported there...
+        // Borrowed, since a field may not be `Copy`...
         inserts.push(quote_spanned! {span=>
             #[allow(clippy::needless_borrows_for_generic_args)]
             __laravel_data.insert(#key, &self.#ident);

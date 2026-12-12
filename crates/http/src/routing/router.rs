@@ -1,12 +1,12 @@
 use std::any::TypeId;
 use std::fmt;
 use std::panic::Location;
+use std::sync::Arc;
 
-use super::handler::{Handler, HandlerId};
-use axum::Extension;
 use axum::routing::{MethodFilter, MethodRouter};
 use http::{Method, StatusCode};
 
+use super::handler::{Handler, HandlerId};
 use super::redirect;
 use super::resource::{Resource, ResourceRoutes};
 use super::table::{CurrentRoute, Group};
@@ -260,8 +260,9 @@ impl Router {
     #[track_caller]
     fn redirect_with(&mut self, from: &str, to: &str, status: StatusCode) -> &mut Route {
         let destination = to.to_owned();
-        let handler = move |Extension(route): Extension<CurrentRoute>| {
-            let destination = redirect::destination(&destination, route.params());
+        let handler = move |request: crate::http::Request| {
+            let params = request.current_route().map_or(&[][..], CurrentRoute::params);
+            let destination = redirect::destination(&destination, params);
             async move { Redirect::to(destination).status(status) }
         };
 
@@ -279,19 +280,20 @@ impl Router {
     /// In a group with a prefix, the fallback handles the URIs under that prefix, so a fallback in
     /// `src/routes/api.rs` handles `/api/...`. The longest matching prefix wins. A later fallback
     /// for the same domain and prefix replaces an earlier one, so the application's fallback takes
-    /// the place of a package's. A fallback accepts the same methods as [`any`](Self::any).
+    /// the place of a package's.
+    ///
+    /// A fallback handles `GET` and `HEAD` requests. Any other request that matches no route gets
+    /// a `404` without running the fallback or its middleware, so a form posted to a missing page
+    /// isn't refused for its CSRF token. The `404` is JSON when the fallback's group is `api`.
     ///
     /// Like other routes, a fallback can add middleware or opt out of it. A fallback has no URL of
     /// its own, so [`url::route`](crate::url::route) doesn't link to it.
     ///
     /// ```
-    /// use laravel::http::middleware::PreventRequestForgery;
     /// use laravel::routing::Router;
     ///
     /// fn routes(route: &mut Router) {
-    ///     route
-    ///         .fallback(|| async { laravel::abort(404) })
-    ///         .without_middleware::<PreventRequestForgery>();
+    ///     route.fallback(|| async { laravel::abort(404) });
     /// }
     /// ```
     #[track_caller]
@@ -300,8 +302,12 @@ impl Router {
         H: Handler<T>,
         T: 'static,
     {
-        // Use explicit methods because route layers can't wrap Axum's method fallback...
-        let fallback = self.route(ANY, "{fallback}", handler, Target::Fallback(HandlerId::of_type::<H>()));
+        let fallback = self.route(
+            &[Method::GET, Method::HEAD],
+            "{fallback}",
+            handler,
+            Target::Fallback(HandlerId::of_type::<H>()),
+        );
         self.fallbacks.push_mut(fallback)
     }
 
@@ -380,8 +386,10 @@ impl Router {
         H: Handler<T>,
         T: 'static,
     {
-        let handler =
-            method_filter(methods).map_or_else(MethodRouter::new, |filter| handler.into_method_router(filter));
+        let (handler, extractors) = method_filter(methods).map_or_else(
+            || (MethodRouter::new(), Arc::from([])),
+            |filter| handler.into_method_router(filter),
+        );
 
         Route {
             methods: methods.to_vec(),
@@ -395,6 +403,7 @@ impl Router {
             target,
             problem: None,
             handler,
+            extractors,
             location: Location::caller(),
         }
     }
@@ -546,6 +555,7 @@ pub struct Route {
     pub(crate) target: Target,
     pub(crate) problem: Option<String>,
     pub(crate) handler: MethodRouter,
+    pub(crate) extractors: Arc<[TypeId]>,
     pub(crate) location: &'static Location<'static>,
 }
 

@@ -245,7 +245,7 @@ async fn application(name: &str) -> (TempDir, Application) {
             "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL)",
             "CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL)",
         ] {
-            connection.query(db::sqlx::AssertSqlSafe(table)).statement().await?;
+            connection.query(db::AssertSqlSafe(table)).statement().await?;
         }
         let queries = Arc::clone(&laravel::resolve::<Queries>().await?.0);
         connection.listen(move |query| queries.lock().unwrap().push(query.sql.to_string()));
@@ -307,7 +307,7 @@ async fn failed_errors(app: &Application) -> Vec<String> {
 async fn statement(app: &Application, sql: &'static str) {
     app.scope(async || {
         db::default_connection()?
-            .query(db::sqlx::AssertSqlSafe(sql))
+            .query(db::AssertSqlSafe(sql))
             .statement()
             .await
     })
@@ -390,8 +390,8 @@ async fn model_fields_are_stored_as_keys_and_read_again_before_the_job_runs() {
     assert_eq!(
         reads,
         [
-            "select `users`.* from `users` where `users`.`id` in (?, ?)",
-            "select `posts`.* from `posts` where `posts`.`id` in (?, ?)",
+            "select `users`.`id`, `users`.`name`, `users`.`email` from `users` where `users`.`id` in (?, ?)",
+            "select `posts`.`id`, `posts`.`user_id`, `posts`.`title` from `posts` where `posts`.`id` in (?, ?)",
         ]
     );
 }
@@ -570,6 +570,94 @@ async fn model_events_queue_their_keys_and_updated_keeps_only_the_changed_column
     );
 }
 
+async fn seed_tenant(directory: &TempDir, app: &Application) {
+    let url = format!("sqlite://{}?mode=rwc", directory.join("tenant.sqlite").display());
+    app.scope(async || {
+        db::manager().add_connection("tenant", ConnectionConfig::new(url));
+        db::connection("tenant")?
+            .query("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL)")
+            .statement()
+            .await?;
+        db::using_connection("tenant", async {
+            for (name, email) in [
+                ("Tenant Taylor", "taylor@tenant.test"),
+                ("Tenant Abigail", "abigail@tenant.test"),
+            ] {
+                create!(User { name, email }).quietly().await?;
+            }
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn model_fields_are_read_again_from_the_connection_they_were_read_from() {
+    let (directory, app) = application("queue-models-connections").await;
+    let (taylor, _abigail, _posts) = seed(&app).await;
+    seed_tenant(&directory, &app).await;
+    app.scope(async || {
+        let author = User::query().connection("tenant").find_or_fail(1).await?;
+        let reader = db::using_connection("tenant", User::query().find_or_fail(2)).await?;
+        Announce {
+            author,
+            readers: vec![taylor, reader],
+        }
+        .dispatch()
+        .await
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(
+        queued(&app).await,
+        [json!({
+            "author": { "key": 1, "connection": "tenant" },
+            "readers": [1, { "key": 2, "connection": "tenant" }],
+        })]
+    );
+
+    work(&app).await.assert_successful();
+
+    assert_eq!(
+        records(&app).await,
+        [r#"Tenant Taylor announced to ["Taylor", "Tenant Abigail"]"#]
+    );
+}
+
+#[tokio::test]
+async fn queued_listeners_read_the_model_again_from_its_connection() {
+    let (directory, app) = application("queue-models-listener-connections").await;
+    seed(&app).await;
+    seed_tenant(&directory, &app).await;
+    app.scope(async || {
+        let mut user = User::query().connection("tenant").find_or_fail(1).await?;
+        update!(user {
+            email: "new@tenant.test"
+        })
+        .await?;
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .unwrap();
+
+    let queued = queued(&app).await;
+    assert_eq!(queued.len(), 2, "{queued:?}");
+    assert_eq!(
+        queued[0],
+        json!({ "model": { "key": 1, "connection": "tenant" }, "changes": ["email"] })
+    );
+
+    work(&app).await.assert_successful();
+
+    assert_eq!(
+        records(&app).await,
+        [r#"reverify Tenant Taylor <new@tenant.test>: true ["email"]"#]
+    );
+}
+
 #[tokio::test]
 async fn queued_listeners_whose_row_is_gone_are_deleted_unless_they_ask_to_fail() {
     let (_directory, app) = application("queue-models-listeners").await;
@@ -683,7 +771,7 @@ async fn queue_fakes_assert_against_the_models_as_dispatched() {
 
 async fn statement_in_scope(sql: &'static str) -> laravel::Result<()> {
     db::default_connection()?
-        .query(db::sqlx::AssertSqlSafe(sql))
+        .query(db::AssertSqlSafe(sql))
         .statement()
         .await
         .map(drop)

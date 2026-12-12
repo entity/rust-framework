@@ -1,10 +1,13 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use tokio::sync::{Notify, watch};
 
 #[derive(Debug)]
 pub struct Shutdown {
     stage: watch::Sender<Stage>,
+    /// Lock-free mirror of `stage` so hot paths (`is_cut_off`, `is_stopping`) avoid
+    /// subscribing to or locking the `watch` channel.
+    stage_flag: AtomicU8,
     background: Arc<BackgroundWork>,
 }
 
@@ -26,16 +29,18 @@ impl Drop for Background {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
 enum Stage {
-    Running,
-    Stopping,
-    CutOff,
+    Running = 0,
+    Stopping = 1,
+    CutOff = 2,
 }
 
 impl Default for Shutdown {
     fn default() -> Self {
         Self {
             stage: watch::Sender::new(Stage::Running),
+            stage_flag: AtomicU8::new(Stage::Running as u8),
             background: Arc::default(),
         }
     }
@@ -78,14 +83,20 @@ impl Shutdown {
     }
 
     pub fn begin(&self) {
+        self.stage_flag.fetch_max(Stage::Stopping as u8, Ordering::Release);
         self.stage.send_if_modified(|stage| advance(stage, Stage::Stopping));
     }
 
     pub fn is_stopping(&self) -> bool {
-        *self.stage.borrow() >= Stage::Stopping
+        self.stage_flag.load(Ordering::Acquire) >= Stage::Stopping as u8
+    }
+
+    pub fn is_cut_off(&self) -> bool {
+        self.stage_flag.load(Ordering::Acquire) >= Stage::CutOff as u8
     }
 
     pub fn cut_off(&self) {
+        self.stage_flag.fetch_max(Stage::CutOff as u8, Ordering::Release);
         self.stage.send_if_modified(|stage| advance(stage, Stage::CutOff));
     }
 

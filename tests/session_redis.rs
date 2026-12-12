@@ -133,7 +133,8 @@ async fn sessions_are_kept_on_the_session_connection_for_their_lifetime() -> lar
     app.get("/show")
         .with_cookies_from(&first)
         .await
-        .assert_json(json!({ "id": id, "name": null }));
+        .assert_json_path("name", json!(null))
+        .assert_json_path_where("id", |fresh: String| fresh != id);
 
     Ok(())
 }

@@ -340,7 +340,8 @@ impl Faker {
         self.between(now, end)
     }
 
-    /// Returns a time from `start` through `end`, in whole seconds.
+    /// Returns a time from `start` through `end`, in whole seconds. When no whole second falls
+    /// between them, it returns `start`.
     ///
     /// Accepts either [`Timestamp`] or [`ZonedDateTime`](crate::time::ZonedDateTime).
     ///
@@ -351,9 +352,13 @@ impl Faker {
         let start = start.into();
         let end = end.into();
         assert!(start <= end, "`between` requires `start` to be on or before `end`");
-        let second = self
-            .state
-            .with_rng(|rng| rng.random_range(start.as_second()..=end.as_second()));
+        // `as_second` truncates toward zero, so round a fractional start up and a fractional end down...
+        let first = start.as_second() + i64::from(start.subsec_nanosecond() > 0);
+        let last = end.as_second() - i64::from(end.subsec_nanosecond() < 0);
+        if first > last {
+            return start;
+        }
+        let second = self.state.with_rng(|rng| rng.random_range(first..=last));
         Timestamp::from_second(second).expect("a second between two times is a time")
     }
 
@@ -499,7 +504,7 @@ impl Faker {
         let ms = u64::try_from(crate::clock::system_timestamp().as_millisecond()).unwrap_or(0);
         self.state.with_rng(|rng| {
             let random = (u128::from(rng.next_u64()) << 16) | u128::from(rng.next_u32() & 0xffff);
-            Ulid::from_parts(ms, random)
+            Ulid::from(::ulid::Ulid::from_parts(ms, random))
         })
     }
 
@@ -688,26 +693,21 @@ fn bounds<T: FakeInteger>(range: &impl RangeBounds<T>) -> (i128, i128) {
 }
 
 /// An integer type that [`Faker::number`] returns.
-pub trait FakeInteger: Copy + private::Sealed {
-    #[doc(hidden)]
-    const MIN: i128;
-    #[doc(hidden)]
-    const MAX: i128;
-    #[doc(hidden)]
-    fn to_wide(self) -> i128;
-    #[doc(hidden)]
-    fn from_wide(value: i128) -> Self;
-}
+pub trait FakeInteger: Copy + private::Sealed {}
 
 mod private {
-    pub trait Sealed {}
+    pub trait Sealed {
+        const MIN: i128;
+        const MAX: i128;
+
+        fn to_wide(self) -> i128;
+        fn from_wide(value: i128) -> Self;
+    }
 }
 
 macro_rules! fake_integers {
     ($($integer:ty),*) => { $(
-        impl private::Sealed for $integer {}
-
-        impl FakeInteger for $integer {
+        impl private::Sealed for $integer {
             const MIN: i128 = <$integer>::MIN as i128;
             const MAX: i128 = <$integer>::MAX as i128;
 
@@ -719,6 +719,8 @@ macro_rules! fake_integers {
                 <$integer>::try_from(value).expect("the value is in the range of the type")
             }
         }
+
+        impl FakeInteger for $integer {}
     )* };
 }
 
@@ -832,6 +834,33 @@ mod tests {
             let value = fake.date_between(start_date, end_date);
             assert!(value >= start_date && value <= end_date);
         }
+    }
+
+    #[test]
+    fn times_between_fractional_seconds_stay_within_bounds() {
+        let mut fake = Faker {
+            state: Arc::new(FakerState::from_seed(7)),
+        };
+        let start = Timestamp::new(1_700_000_000, 500_000_000).unwrap();
+        let end = Timestamp::new(1_700_000_002, 250_000_000).unwrap();
+        for _ in 0..50 {
+            let value = fake.between(start, end);
+            assert!(value >= start && value <= end, "{value} is outside {start}..={end}");
+            assert_eq!(value.subsec_nanosecond(), 0);
+        }
+
+        let before_epoch = Timestamp::new(-3, -500_000_000).unwrap();
+        let end = Timestamp::new(-1, -250_000_000).unwrap();
+        for _ in 0..50 {
+            let value = fake.between(before_epoch, end);
+            assert!(
+                value >= before_epoch && value <= end,
+                "{value} is outside {before_epoch}..={end}"
+            );
+        }
+
+        let instant = Timestamp::new(1_700_000_000, 500_000_000).unwrap();
+        assert_eq!(fake.between(instant, instant), instant);
     }
 
     #[test]

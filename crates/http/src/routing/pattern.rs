@@ -211,8 +211,7 @@ pub(super) fn encode_text(text: &str) -> String {
     let mut encoded = String::with_capacity(text.len());
 
     for byte in text.bytes() {
-        if byte <= b' ' || byte >= 0x7F || matches!(byte, b'"' | b'#' | b'<' | b'>' | b'?' | b'^' | b'`' | b'{' | b'}')
-        {
+        if needs_encoding(byte) {
             let _ = write!(encoded, "%{byte:02X}");
         } else {
             encoded.push(byte as char);
@@ -220,4 +219,9 @@ pub(super) fn encode_text(text: &str) -> String {
     }
 
     encoded
+}
+
+/// Whether [`encode_text`] percent-encodes a byte.
+pub(super) const fn needs_encoding(byte: u8) -> bool {
+    byte <= b' ' || byte >= 0x7F || matches!(byte, b'"' | b'#' | b'<' | b'>' | b'?' | b'^' | b'`' | b'{' | b'}')
 }

@@ -59,7 +59,7 @@ impl Receives<Webhook> for User {
     }
 }
 
-// A channel as a package would write it: posts the message's JSON to the notifiable's URL. It
+// A channel as a package would write it: posts the message's JSON to the notifiable's URL. It...
 // shares the built-in mail channel's name, so notifications that pick both must still send both...
 #[derive(Clone, Copy)]
 struct Webhook;

@@ -46,15 +46,11 @@ pub struct Rule {
 /// `Rule::required_if("delivery", "ship")`. Booleans, numbers, strings, JSON values, lists, and
 /// `Option`s convert into it.
 #[derive(Clone, Debug)]
-pub struct RuleValue(Value);
+pub struct RuleValue(InputValue);
 
 impl RuleValue {
-    pub(super) fn into_json(self) -> Value {
-        self.0
-    }
-
     fn into_input(value: impl Into<Self>) -> InputValue {
-        InputValue::from(value.into().0)
+        value.into().0
     }
 }
 
@@ -62,16 +58,34 @@ macro_rules! rule_values {
     ($($type:ty),+ $(,)?) => { $(
         impl From<$type> for RuleValue {
             fn from(value: $type) -> Self {
-                Self(value.into())
+                Self(InputValue::from(Value::from(value)))
             }
         }
     )+ };
 }
 
 rule_values!(
-    (), bool, i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64,
+    (), bool, i8, i16, i32, i64, isize, u8, u16, u32, u64, usize, f32, f64,
     String, Value, serde_json::Number, serde_json::Map<String, Value>,
 );
+
+impl From<i128> for RuleValue {
+    fn from(value: i128) -> Self {
+        Self(InputValue::number(crate::http::input::InputNumber::from(value)))
+    }
+}
+
+impl From<u128> for RuleValue {
+    fn from(value: u128) -> Self {
+        Self(InputValue::number(crate::http::input::InputNumber::from(value)))
+    }
+}
+
+impl From<InputValue> for RuleValue {
+    fn from(value: InputValue) -> Self {
+        Self(value)
+    }
+}
 
 impl<T: Clone + Into<RuleValue>> From<&T> for RuleValue {
     fn from(value: &T) -> Self {
@@ -81,31 +95,35 @@ impl<T: Clone + Into<RuleValue>> From<&T> for RuleValue {
 
 impl From<&str> for RuleValue {
     fn from(value: &str) -> Self {
-        Self(value.into())
+        Self(InputValue::from(value))
     }
 }
 
 impl From<Cow<'_, str>> for RuleValue {
     fn from(value: Cow<'_, str>) -> Self {
-        Self(value.into())
+        Self(InputValue::from_owned_string(value.into_owned()))
     }
 }
 
 impl<T: Into<RuleValue>> From<Vec<T>> for RuleValue {
     fn from(values: Vec<T>) -> Self {
-        Self(Value::Array(values.into_iter().map(|value| value.into().0).collect()))
+        Self(InputValue::array(
+            values.into_iter().map(|value| value.into().0).collect(),
+        ))
     }
 }
 
 impl<T: Into<RuleValue>, const N: usize> From<[T; N]> for RuleValue {
     fn from(values: [T; N]) -> Self {
-        Self(Value::Array(values.into_iter().map(|value| value.into().0).collect()))
+        Self(InputValue::array(
+            values.into_iter().map(|value| value.into().0).collect(),
+        ))
     }
 }
 
 impl<T: Clone + Into<RuleValue>> From<&[T]> for RuleValue {
     fn from(values: &[T]) -> Self {
-        Self(Value::Array(
+        Self(InputValue::array(
             values.iter().map(|value| RuleValue::from(value).0).collect(),
         ))
     }
@@ -113,7 +131,7 @@ impl<T: Clone + Into<RuleValue>> From<&[T]> for RuleValue {
 
 impl<T: Into<RuleValue>> From<Option<T>> for RuleValue {
     fn from(value: Option<T>) -> Self {
-        Self(value.map_or(Value::Null, |value| value.into().0))
+        Self(value.map_or_else(InputValue::null, |value| value.into().0))
     }
 }
 
@@ -130,16 +148,16 @@ enum Kind {
     Accepted,
     Declined,
     Prohibits(Vec<String>),
-    RequiredIf(String, Value),
-    AcceptedIf(String, Value),
-    DeclinedIf(String, Value),
-    PresentIf(String, Value),
-    MissingIf(String, Value),
-    ProhibitedIf(String, Value),
-    RequiredUnless(String, Value),
-    PresentUnless(String, Value),
-    MissingUnless(String, Value),
-    ProhibitedUnless(String, Value),
+    RequiredIf(String, InputValue),
+    AcceptedIf(String, InputValue),
+    DeclinedIf(String, InputValue),
+    PresentIf(String, InputValue),
+    MissingIf(String, InputValue),
+    ProhibitedIf(String, InputValue),
+    RequiredUnless(String, InputValue),
+    PresentUnless(String, InputValue),
+    MissingUnless(String, InputValue),
+    ProhibitedUnless(String, InputValue),
     RequiredIfAccepted(String),
     RequiredIfDeclined(String),
     ProhibitedIfAccepted(String),
@@ -967,12 +985,6 @@ impl Rule {
         Self::new(Kind::Declined)
     }
 
-    /// A rule that queries the database, such as the `unique` and `exists` rules.
-    #[doc(hidden)]
-    pub fn __database(rule: impl DatabaseRule) -> Self {
-        Self::new(Kind::Database(Arc::new(rule)))
-    }
-
     /// Requires the logged-in user's password, such as on a form that changes it. Guests fail.
     ///
     /// The rule checks the session guard's user, so it reads the request. Validate input with this
@@ -1407,14 +1419,11 @@ impl Rule {
         if let Kind::StrongPassword(rule) = &self.kind {
             let failures = super::passwords::strength(&field, *rule).boxed().await?;
             if field.message_override.is_some() {
-                let mut iter = failures.into_iter();
-                if let Some(mut combined) = iter.next() {
-                    for extra in iter {
-                        combined.extend_replacements(extra);
-                    }
-                    return Ok(vec![field.message(&combined)]);
-                }
-                return Ok(Vec::new());
+                let combined = failures.into_iter().reduce(|mut combined, failure| {
+                    combined.extend_replacements(failure);
+                    combined
+                });
+                return Ok(combined.iter().map(|failure| field.message(failure)).collect());
             }
             return Ok(failures.iter().map(|failure| field.message(failure)).collect());
         }
@@ -1430,7 +1439,19 @@ impl Rule {
     }
 
     pub(super) fn stops_on_failure(&self) -> bool {
-        !matches!(self.kind, Kind::Custom(_)) && ValidationRule::implicit(self)
+        !matches!(self.kind, Kind::Custom(_)) && self.kind.implicit()
+    }
+}
+
+/// Framework-only [`Rule`] operations, unexported by `laravel`.
+pub trait RuleInternals {
+    /// Wraps a database rule, such as `unique` or `exists`.
+    fn database(rule: impl DatabaseRule) -> Self;
+}
+
+impl RuleInternals for Rule {
+    fn database(rule: impl DatabaseRule) -> Self {
+        Self::new(Kind::Database(Arc::new(rule)))
     }
 }
 
@@ -1815,8 +1836,8 @@ impl<T: ValidationRule + 'static> ErasedRule for T {
     }
 }
 
-impl std::fmt::Debug for CustomRule {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for CustomRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("CustomRule(..)")
     }
 }

@@ -1543,20 +1543,108 @@ async fn streams_retry_before_their_body() {
             client::sequence()
                 .push(client::failed_connection())
                 .push(503)
-                .push("one\ntwo\n"),
+                .push("one\ntwo\n\nlast"),
         );
 
-        let chunks: Vec<_> = client::get("https://example.com/feed")
+        let chunks: Vec<Bytes> = client::get("https://example.com/feed")
             .retry(3, 1.second())
             .stream()
             .await
             .unwrap()
             .chunks()
+            .map(Result::unwrap)
             .collect()
             .await;
-        let chunks: Vec<Bytes> = chunks.into_iter().map(Result::unwrap).collect();
-        assert_eq!(chunks, ["one\n", "two\n"], "faked bodies arrive a line at a time");
+        assert_eq!(
+            chunks,
+            ["one\n", "two\n", "\n", "last"],
+            "faked bodies arrive a line at a time"
+        );
         http.assert_sent_count(3);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn redact_url_omits_path_from_errors_and_debug_output() {
+    const SECRET: &str = "SECRET_TOKEN_9876";
+
+    let app = application();
+    app.scope(async || {
+        let pending = client::post(format!("https://hooks.example.com/services/{SECRET}")).redact_url();
+        let debug = format!("{pending:?}");
+        assert!(debug.contains("https://hooks.example.com"), "{debug}");
+        assert!(!debug.contains(SECRET), "{debug}");
+
+        let http = client::fake()
+            .with("hooks.example.com/services/*", "ok")
+            .with(
+                "hooks.example.com/fail/*",
+                client::response().status(403).body("denied"),
+            )
+            .with("hooks.example.com/bad-json/*", "not json")
+            .with("hooks.example.com/down/*", client::failed_connection())
+            .with("hooks.example.com/stream/*", "chunk\n");
+
+        let response = pending.await.unwrap();
+        assert_eq!(
+            http.sent()[0].url(),
+            format!("https://hooks.example.com/services/{SECRET}")
+        );
+        let response_debug = format!("{response:?}");
+        assert!(response_debug.contains("https://hooks.example.com"), "{response_debug}");
+        assert!(!response_debug.contains(SECRET), "{response_debug}");
+
+        let error = client::post(format!("https://hooks.example.com/fail/{SECRET}"))
+            .redact_url()
+            .ensure_successful()
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("https://hooks.example.com"), "{message}");
+        assert!(!message.contains(SECRET), "{message}");
+
+        let response = client::post(format!("https://hooks.example.com/bad-json/{SECRET}"))
+            .redact_url()
+            .await
+            .unwrap();
+        let error = response.json::<serde_json::Value>().unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("https://hooks.example.com"), "{message}");
+        assert!(!message.contains(SECRET), "{message}");
+
+        let error = client::post(format!("https://hooks.example.com/down/{SECRET}"))
+            .redact_url()
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("https://hooks.example.com"), "{message}");
+        assert!(!message.contains(SECRET), "{message}");
+
+        let streamed = client::post(format!("https://hooks.example.com/stream/{SECRET}"))
+            .redact_url()
+            .stream()
+            .await
+            .unwrap();
+        let streamed_debug = format!("{streamed:?}");
+        assert!(streamed_debug.contains("https://hooks.example.com"), "{streamed_debug}");
+        assert!(!streamed_debug.contains(SECRET), "{streamed_debug}");
+
+        for invalid in [
+            format!("ftp://hooks.example.com/services/{SECRET}"),
+            format!("hooks.example.com/services/{SECRET}"),
+            format!("https://[bad/services/{SECRET}"),
+        ] {
+            let error = client::post(invalid).redact_url().await.unwrap_err();
+            let message = error.to_string();
+            assert!(!message.contains(SECRET), "{message}");
+        }
+
+        let error = client::post("https://hooks.example.com/fail/public-path")
+            .ensure_successful()
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("https://hooks.example.com/fail/public-path"));
     })
     .await;
 }

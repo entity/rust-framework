@@ -10,7 +10,7 @@ use super::__query;
 use super::{AnyRelation, Column, Model};
 use crate::Result;
 use crate::db::{Builder, Condition, IntoExpr, col};
-use crate::routing::{__Parameter, RouteModel};
+use crate::routing::{__Parameter, Bound, RouteModel};
 use crate::str::Str;
 
 #[doc(hidden)]
@@ -63,10 +63,41 @@ pub enum __Side {
     Child,
 }
 
+/// A `#[model]`'s route binding metadata, so a scoped route can distinguish a bound parent model
+/// with no relationship from a plain parameter that happens to share a model's parameter name.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct __RouteBinding {
+    pub parameter: &'static str,
+    pub model: &'static str,
+    pub matches_extractor: fn(TypeId) -> bool,
+}
+
+inventory::collect!(__RouteBinding);
+
+/// Whether a handler's extractor `TypeId` binds `M` directly or through a standard wrapper.
+#[doc(hidden)]
+pub fn __matches_extractor<M: RouteModel>(id: TypeId) -> bool {
+    id == TypeId::of::<M>()
+        || id == TypeId::of::<Bound<M>>()
+        || id == TypeId::of::<Result<M>>()
+        || id == TypeId::of::<Result<Bound<M>>>()
+}
+
+/// The name of the `#[model]` that this route's handler binds to `parameter`, if any.
+fn bound_model(parameter: &str, extractors: &[TypeId]) -> Option<&'static str> {
+    inventory::iter::<__RouteBinding>
+        .into_iter()
+        .find(|binding| binding.parameter == parameter && extractors.iter().any(|&id| (binding.matches_extractor)(id)))
+        .map(|binding| binding.model)
+}
+
 /// Finds the `M` that `param` names by `condition`, among the rows that the model of the
 /// previous parameter owns.
 ///
-/// When there are no `parents`, or no relationship connects the two models, it finds any `M`.
+/// When there are no `parents`, or the route's handler doesn't bind a `#[model]` to the parent
+/// parameter, it finds any `M`. When the handler binds a `#[model]` to the parent parameter and no
+/// relationship connects the two models, it fails with a `500`.
 #[doc(hidden)]
 pub async fn __find_in_route<M: Model>(
     condition: Result<Condition>,
@@ -80,7 +111,18 @@ pub async fn __find_in_route<M: Model>(
                 .await?
                 .downcast::<Builder<M>>()
                 .expect("a route scope queries its child"),
-            None => __query::<M>(),
+            None => match bound_model(&parent.name, &param.extractors) {
+                Some(model) => {
+                    return Err(crate::error::fail(format!(
+                        "can't scope `{{{}}}` to `{{{}}}`: no relationship connects `{}` to `{model}`. Add one, or \
+                         call `without_scoped_bindings()` on the route",
+                        param.name,
+                        parent.name,
+                        M::META.name,
+                    )));
+                }
+                None => __query::<M>(),
+            },
         },
         None => __query::<M>(),
     };
@@ -131,8 +173,8 @@ fn scope(child: TypeId, param: &__Parameter, parent: &__Parameter) -> Result<Opt
             .find(|scope| scope.side == side && scope.field == field)
             .copied()
     };
-    // A filtered relationship next to an unfiltered one, such as `Team::admins` next to
-    // `Team::members`, holds some of its rows, so the unfiltered one owns the child.
+    // A filtered relationship next to an unfiltered one holds only a subset, so the unfiltered...
+    // one owns the child...
     let only = |side: __Side| {
         let sides: Vec<&__RouteScope> = between.iter().filter(|scope| scope.side == side).copied().collect();
         let unfiltered: Vec<&__RouteScope> = sides.iter().filter(|scope| !scope.filtered).copied().collect();

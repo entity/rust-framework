@@ -1,6 +1,6 @@
 use laravel::auth::{Authenticatable, UserProvider};
 use laravel::config::database::ConnectionConfig;
-use laravel::db::{self, col, sqlx::AssertSqlSafe};
+use laravel::db::{self, AssertSqlSafe, col};
 use laravel::hash::PasswordHash;
 use laravel::http::{Json, Request};
 use laravel::model::model;

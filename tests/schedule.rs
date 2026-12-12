@@ -65,8 +65,20 @@ async fn each_task_runs_in_a_span_inside_the_commands() {
     assert_eq!(
         lines.find("heartbeat")["spans"],
         serde_json::json!([
-            { "name": "command", "command": "schedule:run", "otel.name": "schedule:run" },
-            { "name": "scheduled_task", "task": "heartbeat", "otel.name": "heartbeat" },
+            {
+                "name": "command",
+                "command": "schedule:run",
+                "otel.name": "schedule:run",
+                "sentry.name": "schedule:run",
+                "sentry.op": "console.command",
+            },
+            {
+                "name": "scheduled_task",
+                "task": "heartbeat",
+                "otel.name": "heartbeat",
+                "sentry.name": "heartbeat",
+                "sentry.op": "schedule.task",
+            },
         ])
     );
 }
@@ -2007,7 +2019,7 @@ async fn scheduled_jobs_dispatch_with_queue_and_connection_overrides() {
         })
         .create();
 
-    at(&app, "2026-10-05T08:00:00Z"); // Monday 08:00 UTC
+    at(&app, "2026-10-05T08:00:00Z");
 
     let queue = app.scope(async || laravel::queue::fake()).await;
     app.command("schedule:run").await.assert_successful();
@@ -2021,8 +2033,8 @@ async fn scheduled_jobs_dispatch_with_queue_and_connection_overrides() {
     queue.assert_pushed_times::<ScheduledDigest>(2);
 }
 
-#[tokio::test]
-async fn misplaced_job_options_stop_startup() {
+#[test]
+fn misplaced_job_options_stop_startup() {
     let bad_queue = configure()
         .with_schedule(|schedule, _| {
             schedule.call(|| async {}).on_queue("emails").daily();

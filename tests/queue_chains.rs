@@ -568,7 +568,7 @@ mod database {
     async fn count(app: &Application, table: &str) -> i64 {
         app.scope(async || {
             db::default_connection()?
-                .query(db::sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+                .query(db::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
                 .scalar::<i64>()
                 .await
         })

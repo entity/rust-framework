@@ -79,8 +79,8 @@ impl SessionStore for DatabaseStore {
         write: Write,
     ) -> Result<()> {
         let sessions = self.sessions()?;
-        // A guest's ID is a literal NULL, which fits whatever type the column has. A bound NULL needs a type, and
-        // PostgreSQL rejects one that doesn't match the column...
+        // A guest's ID is a literal NULL, which fits whatever type the column has...
+        // A bound NULL needs a type, and PostgreSQL rejects one that doesn't match the column...
         let row = values! {
             user_id: identity.user_id().map(|user_id| db::expr(bindable(user_id))),
             ip_address: identity.ip_address().map(|ip| ip.to_string()),

@@ -145,7 +145,7 @@ pub(crate) use laravel_core::*;
 pub use crate::config::config;
 #[doc(inline)]
 pub use laravel_core::{
-    Error, ErrorContext, OrAbort, Result, abort, abort_if, abort_unless, abort_with, now, once, once_for, report,
+    Enum, Error, ErrorContext, OrAbort, Result, abort, abort_if, abort_unless, abort_with, now, once, once_for, report,
     resolve,
 };
 #[cfg(feature = "database")]
@@ -272,6 +272,18 @@ pub use laravel_rust_queue_macros::notification;
 /// its Serde name, so `rename`, `rename_all`, and `alias` apply. Validation rules such as `one_of`
 /// and `distinct` compare a variant by its Serde name, whichever alias the request sent. With the
 /// `database` feature, the enum also binds in queries and decodes from a text column.
+///
+/// The derive also implements the [`Enum`](trait@Enum) trait, whose `VARIANTS` lists every variant
+/// in declaration order, like PHP's `cases()`:
+///
+/// ```
+/// use laravel::prelude::*;
+///
+/// #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize, laravel::Enum)]
+/// enum Status { Pending, OnHold }
+///
+/// assert_eq!(Status::VARIANTS, [Status::Pending, Status::OnHold]);
+/// ```
 ///
 /// ```no_run
 /// # async fn example() -> laravel::Result<()> {

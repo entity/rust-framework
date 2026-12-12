@@ -8,6 +8,7 @@ use jiff::ZonedDateTimeArithmetic;
 use crate::error::Result;
 use crate::http::{Middleware, Next};
 use crate::http::{Request, Response};
+use crate::rate_limit::LimitInternals as _;
 use crate::rate_limit::{Bucket, Limit, Quota};
 
 /// Limits how many requests each client may make, such as 60 a minute.

@@ -18,6 +18,7 @@ use crate::foundation::shutdown::Background;
 use crate::foundation::telemetry::MAIL_TARGET;
 use crate::queue::{Attempt, Job, JobOptions, Placement, delivery};
 use crate::time::Moment;
+use crate::time::MomentInternals as _;
 
 /// The recipients and mailer of an email that is waiting for its mailable.
 ///
@@ -25,6 +26,7 @@ use crate::time::Moment;
 /// [`Mailable`] to [`send`](Self::send), [`queue`](Self::queue), or
 /// [`send_background`](Self::send_background).
 #[must_use = "an email is sent only by `send`, `queue`, or `send_background`"]
+#[derive(Debug)]
 pub struct PendingMail {
     mailer: Option<String>,
     envelope: Envelope,
@@ -220,15 +222,6 @@ impl PendingMail {
     }
 }
 
-impl fmt::Debug for PendingMail {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PendingMail")
-            .field("mailer", &self.mailer)
-            .field("envelope", &self.envelope)
-            .finish()
-    }
-}
-
 /// A mailable that is sent when you await it.
 ///
 /// [`PendingMail::send`] returns it and describes what awaiting it does.
@@ -387,13 +380,15 @@ pub(crate) fn queue_placement(context: &Context, placement: &Placement) -> Resul
     )
 }
 
-/// Build and render a mailable in a `mail.render` span...
+/// Build and render a mailable in a `mail.render` span.
 pub(super) fn render<M: Mailable>(context: &Context, mailable: &M, envelope: Envelope) -> Result<Email> {
     let id = crate::str::uuid7().to_string();
     let span = tracing::debug_span!(
         target: MAIL_TARGET,
         "mail",
         otel.name = "mail.render",
+        sentry.name = "mail.render",
+        sentry.op = "mail.render",
         otel.status_code = tracing::field::Empty,
         mail.mailable = type_name::<M>(),
         mail.message.id = %id,
@@ -435,3 +430,12 @@ impl Job for Deliver {
 }
 
 inventory::submit! { crate::queue::__Registration::new::<Deliver>() }
+
+/// Decrypt a queued email sealed by [`Deliver`], using the current key or a previous key.
+///
+/// # Errors
+///
+/// Fails when the payload can't be decrypted or deserialized.
+pub fn decrypt(payload: &str) -> Result<Email> {
+    Email::decrypt(payload)
+}

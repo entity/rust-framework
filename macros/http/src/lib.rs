@@ -3,7 +3,7 @@
 //! Use these macros through the `laravel` crate, which re-exports and documents them:
 //!
 //! - `#[laravel::auth::page]` and `laravel::auth::{Authenticatable, MustVerifyEmail, policy}`
-//! - `#[laravel::input]`
+//! - `#[laravel::input]` and `#[laravel::query]`
 //! - `#[laravel::http::middleware]`
 //! - `laravel::routing::{resource!, debug_handler}`
 

@@ -1,8 +1,50 @@
-use serde::Serialize;
-use sqlx::types::Json;
+//! JSON wrapper and collection binding helpers.
 
-use super::Value;
-use super::value::{EncodedJson, Nullable};
+use std::ops::{Deref, DerefMut};
+
+use serde::{Deserialize, Serialize};
+
+use super::value::{EncodedJson, JsonPayload, Nullable, Value};
+
+/// A wrapper that binds any serializable value as JSON and decodes a JSON column into any
+/// deserializable type.
+///
+/// `Json(None::<i64>)` binds JSON `null`, and `None::<Json<i64>>` binds SQL NULL.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Json<T>(pub T);
+
+impl<T> From<T> for Json<T> {
+    fn from(value: T) -> Self {
+        Self(value)
+    }
+}
+
+impl<T> Deref for Json<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> DerefMut for Json<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<T> AsRef<T> for Json<T> {
+    fn as_ref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> AsMut<T> for Json<T> {
+    fn as_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
 
 /// A type whose `Vec`, slice, or array binds as a JSON array.
 ///
@@ -32,7 +74,7 @@ elements!(
     serde_json::Value,
     crate::numeric::Decimal,
     uuid::Uuid,
-    ulid::Ulid,
+    crate::str::Ulid,
     std::net::IpAddr,
     std::net::Ipv4Addr,
     std::net::Ipv6Addr
@@ -85,19 +127,19 @@ impl Nullable for serde_json::Value {
 
 impl From<serde_json::Value> for Value<'_> {
     fn from(value: serde_json::Value) -> Self {
-        Self::Json(Some(EncodedJson(Ok(value))))
+        Self::Json(Some(EncodedJson(Ok(JsonPayload::Value(value)))))
     }
 }
 
 impl From<&serde_json::Value> for Value<'_> {
     fn from(value: &serde_json::Value) -> Self {
-        Self::Json(Some(EncodedJson(Ok(value.clone()))))
+        Self::Json(Some(EncodedJson(Ok(JsonPayload::Value(value.clone())))))
     }
 }
 
 impl From<&&serde_json::Value> for Value<'_> {
     fn from(value: &&serde_json::Value) -> Self {
-        Self::Json(Some(EncodedJson(Ok((*value).clone()))))
+        Self::Json(Some(EncodedJson(Ok(JsonPayload::Value((*value).clone())))))
     }
 }
 

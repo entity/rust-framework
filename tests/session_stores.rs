@@ -49,6 +49,9 @@ fn application(driver: Driver, sessions: &TempDir) -> Application {
                     gate.release.notified().await;
                     Ok::<_, laravel::Error>(request.session()?.id())
                 });
+                route.get("/id", |request: Request| async move {
+                    Ok::<_, laravel::Error>(request.session()?.id())
+                });
                 route.post(
                     "/logout",
                     |request: Request| async move { request.session()?.invalidate() },
@@ -83,4 +86,20 @@ async fn a_request_in_flight_during_logout_does_not_store_the_session_again(#[ca
         .with_cookies_from(&slow)
         .await
         .assert_json(json!({ "user": null }));
+}
+
+#[rstest]
+#[case::file(Driver::File)]
+#[case::memory(Driver::Memory)]
+#[tokio::test]
+async fn a_session_id_the_store_does_not_hold_is_replaced(#[case] driver: Driver) {
+    let sessions = TempDir::new("session-stores");
+    let app = application(driver, &sessions);
+
+    let chosen = "a".repeat(40);
+    assert_ne!(app.get("/id").cookie("laravel_session", &chosen).await.text(), chosen);
+
+    let guest = app.get("/id").await;
+    app.post("/login").with_cookies_from(&guest).await.assert_ok();
+    assert_ne!(app.get("/id").with_cookies_from(&guest).await.text(), guest.text());
 }

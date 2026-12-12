@@ -3,7 +3,7 @@
 use std::convert::Infallible;
 use std::sync::OnceLock;
 
-use http::{Method, header};
+use http::{HeaderMap, HeaderValue, Method, header};
 use tower::{Layer as _, ServiceExt};
 use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer, ExposeHeaders};
 
@@ -25,12 +25,174 @@ use crate::http::{Request, Response};
 /// origin, because browsers refuse `*` with credentials.
 #[derive(Debug, Default)]
 pub struct HandleCors {
-    layer: OnceLock<CorsLayer>,
+    prepared: OnceLock<PreparedCors>,
+}
+
+#[derive(Debug)]
+struct PreparedCors {
+    origin: OriginPolicy,
+    allow_credentials: Option<HeaderValue>,
+    expose_headers: Option<HeaderValue>,
+    vary: Option<HeaderValue>,
+    preflight: CorsLayer,
+}
+
+#[derive(Debug, Clone)]
+enum OriginPolicy {
+    Any,
+    Mirror,
+    List {
+        exact: Vec<HeaderValue>,
+        patterns: Vec<OriginPattern>,
+    },
+}
+
+impl OriginPolicy {
+    /// Browsers refuse a wildcard origin alongside credentials, so with credentials, an allowed
+    /// origin of "any" mirrors the request's origin.
+    fn new(config: &Cors) -> Self {
+        let origins = match &config.origins {
+            Allowed::Any if config.credentials => return Self::Mirror,
+            Allowed::Any => return Self::Any,
+            Allowed::Only(origins) => origins,
+        };
+
+        let (wildcards, exact): (Vec<_>, Vec<_>) = origins
+            .iter()
+            .cloned()
+            .partition(|origin| origin.as_bytes().contains(&b'*'));
+        let mut patterns = config.origin_patterns.clone();
+        patterns.extend(
+            wildcards
+                .iter()
+                .filter_map(|origin| origin.to_str().ok())
+                .map(wildcard_origin_pattern),
+        );
+        Self::List { exact, patterns }
+    }
+
+    fn allow_origin(&self, origin: Option<&HeaderValue>) -> Option<HeaderValue> {
+        match self {
+            Self::Any => Some(HeaderValue::from_static("*")),
+            Self::Mirror => origin.cloned(),
+            Self::List { exact, patterns } => {
+                let origin = origin?;
+                let allowed = exact.contains(origin)
+                    || origin
+                        .to_str()
+                        .is_ok_and(|value| patterns.iter().any(|pattern| pattern.matches(value)));
+                allowed.then(|| origin.clone())
+            }
+        }
+    }
+
+    fn to_layer(&self) -> AllowOrigin {
+        match self {
+            Self::Any => AllowOrigin::any(),
+            Self::Mirror => AllowOrigin::mirror_request(),
+            Self::List { exact, patterns } if patterns.is_empty() => AllowOrigin::list(exact.clone()),
+            Self::List { .. } => {
+                let policy = self.clone();
+                AllowOrigin::predicate(move |origin, _| policy.allow_origin(Some(origin)).is_some())
+            }
+        }
+    }
+}
+
+impl PreparedCors {
+    fn new(config: &Cors) -> Self {
+        let origin = OriginPolicy::new(config);
+
+        let vary_names = [
+            (!matches!(origin, OriginPolicy::Any)).then_some("origin"),
+            listed(&config.methods)
+                .is_none()
+                .then_some("access-control-request-method"),
+            listed(&config.headers)
+                .is_none()
+                .then_some("access-control-request-headers"),
+        ];
+        let vary_names: Vec<&str> = vary_names.into_iter().flatten().collect();
+        let vary = (!vary_names.is_empty())
+            .then(|| HeaderValue::from_str(&vary_names.join(", ")).expect("vary header names are ASCII"));
+
+        let allow_credentials = config.credentials.then_some(HeaderValue::from_static("true"));
+
+        let exposed: Vec<&str> = exposed_headers(config).map(http::HeaderName::as_str).collect();
+        let expose_headers =
+            (!exposed.is_empty()).then(|| HeaderValue::from_str(&exposed.join(", ")).expect("header names are ASCII"));
+
+        Self {
+            preflight: layer(config, &origin),
+            origin,
+            allow_credentials,
+            expose_headers,
+            vary,
+        }
+    }
+
+    fn apply_response_headers(&self, allow_origin: Option<HeaderValue>, headers: &mut HeaderMap) {
+        if let Some(vary) = &self.vary {
+            headers.append(header::VARY, vary.clone());
+        }
+        if let Some(credentials) = &self.allow_credentials {
+            headers.insert(header::ACCESS_CONTROL_ALLOW_CREDENTIALS, credentials.clone());
+        }
+        if let Some(expose) = &self.expose_headers {
+            headers.insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, expose.clone());
+        }
+        if let Some(origin) = allow_origin {
+            headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+        }
+    }
+}
+
+pub(crate) enum CorsSync {
+    Skip,
+    Apply(Option<HeaderValue>),
+    Preflight,
 }
 
 impl HandleCors {
-    fn layer(&self, config: &Cors) -> &CorsLayer {
-        self.layer.get_or_init(|| layer(config))
+    fn prepared(&self, config: &Cors) -> &PreparedCors {
+        self.prepared.get_or_init(|| PreparedCors::new(config))
+    }
+
+    pub(crate) fn check_http(&self, parts: &http::request::Parts) -> CorsSync {
+        use crate::context::Internals as _;
+
+        let check = |config: &Cors| {
+            let path = parts
+                .extensions
+                .get::<axum::extract::OriginalUri>()
+                .map_or(&parts.uri, |original| &original.0)
+                .path()
+                .trim_matches('/');
+            if !config
+                .paths
+                .iter()
+                .any(|pattern| crate::str::Str::resembles(path, pattern.trim_matches('/')))
+            {
+                return CorsSync::Skip;
+            }
+            if is_preflight(parts) {
+                return CorsSync::Preflight;
+            }
+            let prepared = self.prepared(config);
+            CorsSync::Apply(prepared.origin.allow_origin(parts.headers.get(header::ORIGIN)))
+        };
+
+        if let Some(sync) = crate::context::Context::with_current(|ctx| check(&ctx.config().cors)) {
+            return sync;
+        }
+        let shared = crate::config::config_of(&parts.extensions);
+        check(&shared.cors)
+    }
+
+    pub(crate) fn apply_after(&self, allow_origin: Option<HeaderValue>, headers: &mut HeaderMap) {
+        if let Some(prepared) = self.prepared.get() {
+            prepared.apply_response_headers(allow_origin, headers);
+        }
     }
 }
 
@@ -42,58 +204,48 @@ impl Middleware for HandleCors {
             return Ok(next.run(request).await);
         }
 
-        // The layer takes every `OPTIONS` for a preflight, so other requests pass through it as a `GET`...
-        let mut request = request.into_http();
-        let method = request.method().clone();
-        if !is_preflight(&request) {
-            *request.method_mut() = Method::GET;
+        let prepared = self.prepared(config);
+        if !is_preflight(request.parts()) {
+            let allow_origin = prepared.origin.allow_origin(request.headers().get(header::ORIGIN));
+            let mut response = next.run(request).await;
+            prepared.apply_response_headers(allow_origin, response.headers_mut());
+            return Ok(response);
         }
 
-        let mut next = Some(next);
-        let application = tower::service_fn(move |mut request: http::Request<_>| {
-            let next = next.take().expect("CORS calls the application at most once");
-            *request.method_mut() = method.clone();
-            async move { Ok::<_, Infallible>(next.run(Request::from_http(request)).await.into_http()) }
+        let request = request.into_http();
+        let application = tower::service_fn(|_request: http::Request<_>| async move {
+            #[expect(unreachable_code, reason = "CORS preflight never forwards to the inner service")]
+            Ok::<axum::response::Response, Infallible>(unreachable!(
+                "CORS preflight never forwards to the inner application"
+            ))
         });
-
-        let response = self.layer(config).layer(application).oneshot(request).await;
+        let response = prepared.preflight.layer(application).oneshot(request).await;
 
         Ok(Response::from_http(response.unwrap_or_else(|never| match never {})))
     }
 }
 
-fn is_preflight<B>(request: &http::Request<B>) -> bool {
-    request.method() == Method::OPTIONS && request.headers().contains_key(header::ACCESS_CONTROL_REQUEST_METHOD)
+fn is_preflight(parts: &http::request::Parts) -> bool {
+    parts.method == Method::OPTIONS && parts.headers.contains_key(header::ACCESS_CONTROL_REQUEST_METHOD)
 }
 
-/// The CORS layer for the configuration. When the configuration allows any method or header,
-/// either as "any" or by listing `*`, the layer mirrors the methods or headers that the request
-/// asks for. A wildcard never covers `Authorization`, so a request with a bearer token would
-/// otherwise fail its preflight.
-fn layer(config: &Cors) -> CorsLayer {
-    let origins = allowed_origins(config);
-    let methods = match &config.methods {
-        Allowed::Only(methods) if !has_wildcard(methods) => AllowMethods::list(methods.iter().cloned()),
-        _ => AllowMethods::mirror_request(),
-    };
-    let headers = match &config.headers {
-        Allowed::Only(headers) if !has_wildcard(headers) => AllowHeaders::list(headers.iter().cloned()),
-        _ => AllowHeaders::mirror_request(),
-    };
-    // With credentials, browsers read an exposed `*` as a literal header name, so drop it...
-    let exposed_headers = ExposeHeaders::list(
-        config
-            .exposed_headers
-            .iter()
-            .filter(|header| !(config.credentials && header.as_str() == "*"))
-            .cloned(),
-    );
+/// The CORS layer that answers preflight requests. When the configuration allows any method or
+/// header, either as "any" or by listing `*`, the layer mirrors the methods or headers that the
+/// request asks for. A wildcard never covers `Authorization`, so a request with a bearer token
+/// would otherwise fail its preflight.
+fn layer(config: &Cors, origin: &OriginPolicy) -> CorsLayer {
+    let methods = listed(&config.methods).map_or_else(AllowMethods::mirror_request, |methods| {
+        AllowMethods::list(methods.iter().cloned())
+    });
+    let headers = listed(&config.headers).map_or_else(AllowHeaders::mirror_request, |headers| {
+        AllowHeaders::list(headers.iter().cloned())
+    });
 
     let layer = CorsLayer::new()
-        .allow_origin(origins)
+        .allow_origin(origin.to_layer())
         .allow_methods(methods)
         .allow_headers(headers)
-        .expose_headers(exposed_headers)
+        .expose_headers(ExposeHeaders::list(exposed_headers(config).cloned()))
         .allow_credentials(config.credentials);
 
     match config.max_age {
@@ -102,39 +254,39 @@ fn layer(config: &Cors) -> CorsLayer {
     }
 }
 
-/// The origins the configuration allows. Browsers refuse a wildcard origin alongside credentials,
-/// so with credentials, an allowed origin of "any" mirrors the request's origin.
-fn allowed_origins(config: &Cors) -> AllowOrigin {
-    let origins = match &config.origins {
-        Allowed::Any if config.credentials => return AllowOrigin::mirror_request(),
-        Allowed::Any => return AllowOrigin::any(),
-        Allowed::Only(origins) => origins,
-    };
-
-    let (wildcards, exact): (Vec<_>, Vec<_>) = origins
-        .iter()
-        .cloned()
-        .partition(|origin| origin.as_bytes().contains(&b'*'));
-    let mut patterns = config.origin_patterns.clone();
-    patterns.extend(
-        wildcards
-            .iter()
-            .filter_map(|origin| origin.to_str().ok())
-            .map(OriginPattern::wildcard),
-    );
-
-    if patterns.is_empty() {
-        return AllowOrigin::list(exact);
+/// The values the configuration lists, or `None` when it allows any value, either as "any" or by
+/// listing `*`.
+fn listed<T: AsRef<str>>(allowed: &Allowed<T>) -> Option<&[T]> {
+    match allowed {
+        Allowed::Only(values) if !values.iter().any(|value| value.as_ref() == "*") => Some(values),
+        _ => None,
     }
-
-    AllowOrigin::predicate(move |origin, _| {
-        exact.contains(origin)
-            || origin
-                .to_str()
-                .is_ok_and(|origin| patterns.iter().any(|pattern| pattern.matches(origin)))
-    })
 }
 
-fn has_wildcard<T: AsRef<str>>(values: &[T]) -> bool {
-    values.iter().any(|value| value.as_ref() == "*")
+/// The headers to expose. With credentials, browsers read an exposed `*` as a literal header name,
+/// so it's left out.
+fn exposed_headers(config: &Cors) -> impl Iterator<Item = &http::HeaderName> {
+    config
+        .exposed_headers
+        .iter()
+        .filter(|header| !(config.credentials && header.as_str() == "*"))
+}
+
+fn wildcard_origin_pattern(origin: &str) -> OriginPattern {
+    let pattern = regex::escape(origin).replace(r"\*", ".*");
+    OriginPattern::new(&pattern)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wildcards_match_anything_else_exactly() {
+        let wildcard = wildcard_origin_pattern("https://*.example.com");
+
+        assert!(wildcard.matches("https://app.example.com"));
+        assert!(!wildcard.matches("https://appxexample.com"));
+        assert!(!wildcard.matches("https://app.example.com.attacker.dev"));
+    }
 }

@@ -81,9 +81,9 @@ impl TrustProxies {
         Ok(Self::Networks(networks))
     }
 
-    /// On Laravel Cloud, an application that doesn't say which proxies to trust trusts every
-    /// proxy, because it can't know the addresses of Laravel Cloud's load balancers.
-    #[doc(hidden)]
+    /// On Laravel Cloud, an application that doesn't say which proxies to trust trusts the proxy
+    /// that calls it, as `*` does, because it can't know the addresses of Laravel Cloud's load
+    /// balancers.
     #[must_use]
     pub fn on_laravel_cloud(self, laravel_cloud: bool) -> Self {
         match self {
@@ -92,7 +92,6 @@ impl TrustProxies {
         }
     }
 
-    #[doc(hidden)]
     pub fn apply<B>(&self, request: &mut http::Request<B>) {
         let peer = request
             .extensions()
@@ -115,15 +114,27 @@ impl TrustProxies {
             .filter_map(forwarded_address)
             .collect();
 
+        let proxy = |address: IpAddr| match self {
+            Self::All => Some(address) == peer,
+            _ => self.trust(address),
+        };
         let client = forwarded
             .iter()
             .rev()
-            .find(|address| !self.trust(**address))
+            .find(|address| !proxy(**address))
             .or_else(|| forwarded.first())
             .copied();
 
         if let Some(client) = client {
             request.extensions_mut().insert(TrustedClient(client));
+        }
+    }
+
+    fn trust(&self, ip: IpAddr) -> bool {
+        match self {
+            Self::Unset => false,
+            Self::All => true,
+            Self::Networks(networks) => networks.iter().any(|network| network.contains(&ip)),
         }
     }
 }
@@ -146,16 +157,6 @@ fn forwarded_address(entry: &str) -> Option<IpAddr> {
         .ok()?;
 
     Some(address.to_canonical())
-}
-
-impl TrustProxies {
-    fn trust(&self, ip: IpAddr) -> bool {
-        match self {
-            Self::Unset => false,
-            Self::All => true,
-            Self::Networks(networks) => networks.iter().any(|network| network.contains(&ip)),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -183,7 +184,7 @@ mod tests {
         TrustProxies::at(["10.0.0.0/8"]).apply(&mut untrusted);
 
         assert!(untrusted.headers().get("x-forwarded-proto").is_none());
-        assert!(untrusted.extensions().get::<TrustedClient>().is_none());
+        assert!(reported_client(&untrusted).is_none());
     }
 
     #[test]
@@ -200,10 +201,7 @@ mod tests {
         TrustProxies::at(["10.0.0.0/8"]).apply(&mut trusted);
 
         assert_eq!(trusted.headers()["x-forwarded-proto"], "https");
-        assert_eq!(
-            trusted.extensions().get::<TrustedClient>().unwrap().0.to_string(),
-            "203.0.113.7"
-        );
+        assert_eq!(reported_client(&trusted).as_deref(), Some("203.0.113.7"));
     }
 
     fn reported_client(request: &http::Request<Body>) -> Option<String> {
@@ -225,7 +223,8 @@ mod tests {
 
     #[rstest]
     #[case::any_proxy_one_hop(&["*"], "10.0.0.1", "203.0.113.7", "203.0.113.7")]
-    #[case::any_proxy_reports_the_furthest(&["*"], "10.0.0.1", "198.51.100.9, 203.0.113.7", "198.51.100.9")]
+    #[case::any_proxy_trusts_only_the_caller(&["*"], "10.0.0.1", "198.51.100.9, 203.0.113.7", "203.0.113.7")]
+    #[case::any_proxy_skips_the_caller(&["*"], "10.0.0.1", "198.51.100.9, 203.0.113.7, 10.0.0.1", "203.0.113.7")]
     #[case::trusted_hops_are_skipped(
         &["10.0.0.0/8"],
         "10.0.0.1",
@@ -247,8 +246,11 @@ mod tests {
     }
 
     #[test]
-    fn every_proxy_is_trusted_on_laravel_cloud() {
+    fn the_calling_proxy_is_trusted_on_laravel_cloud() {
         let mut request = request("10.0.0.1");
+        request
+            .headers_mut()
+            .insert("x-forwarded-for", "198.51.100.9, 203.0.113.7".parse().unwrap());
         TrustProxies::default().on_laravel_cloud(true).apply(&mut request);
 
         assert_eq!(reported_client(&request).as_deref(), Some("203.0.113.7"));

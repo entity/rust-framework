@@ -33,7 +33,7 @@ async fn server() -> (String, Arc<AtomicUsize>) {
     (serve(router).await, hits)
 }
 
-/// A route that answers its first request with `status` and a `Retry-After` header, and later ones with `done`...
+/// A route that answers its first request with `status` and a `Retry-After` header, and later ones with `done`.
 fn fails_once(status: StatusCode, retry_after: &'static str) -> MethodRouter {
     let failed = Arc::new(AtomicBool::new(false));
     get(move || {

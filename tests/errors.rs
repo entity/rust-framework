@@ -374,6 +374,45 @@ async fn invalid_input_of_your_own_is_unprocessable_too() {
 }
 
 #[tokio::test]
+async fn invalid_input_with_context_does_not_leak_developer_context_in_json() {
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("APP_DEBUG", "false")]))
+        .with_routing(|routing, _| {
+            routing.routes(|route: &mut Router| {
+                route.post("/users", |request: Request| async move {
+                    laravel::ErrorContext::context(request.parse::<NewUser>(), "creating user for tenant acme")?;
+                    Ok::<_, laravel::Error>("created")
+                });
+                route.post("/invite", || async {
+                    Err::<&str, _>(
+                        laravel::Error::from(InvalidInput::new().with("email", "That email is already invited."))
+                            .context("inviting member for tenant acme"),
+                    )
+                });
+            });
+        })
+        .create();
+
+    app.post("/users")
+        .json(json!({ "name": "Taylor" }))
+        .await
+        .assert_unprocessable()
+        .assert_exact_json(json!({
+            "message": "The email field is required.",
+            "errors": { "email": ["The email field is required."] },
+        }));
+
+    app.post("/invite")
+        .json(json!({}))
+        .await
+        .assert_unprocessable()
+        .assert_exact_json(json!({
+            "message": "That email is already invited.",
+            "errors": { "email": ["That email is already invited."] },
+        }));
+}
+
+#[tokio::test]
 async fn failures_are_reported() {
     let reported = Arc::default();
 
@@ -410,7 +449,13 @@ async fn failures_can_be_reported_without_failing_the_request() {
 
 #[test]
 fn reporting_outside_the_application_logs_the_error() {
+    let (lines, _guard) = crate::support::Lines::capture();
+
     laravel::report(std::io::Error::other("no application here"));
+
+    let report = lines.report();
+    assert_eq!(report["fields"]["message"], "no application here");
+    assert_eq!(report["fields"]["type"], type_name::<std::io::Error>());
 }
 
 #[tokio::test]
@@ -1499,4 +1544,699 @@ async fn a_reporter_that_panics_doesnt_stop_the_response() {
         .await
         .assert_ok()
         .assert_see("no recommendations today");
+}
+
+const CSP_NONCE: &str = "r4nd0m-n0nce";
+
+#[laravel::http::middleware]
+async fn with_csp_nonce(request: Request, next: laravel::http::Next) -> laravel::http::Response {
+    laravel::view::use_csp_nonce(CSP_NONCE);
+    next.run(request).await
+}
+
+#[laravel::http::middleware]
+async fn with_quoted_csp_nonce(request: Request, next: laravel::http::Next) -> laravel::http::Response {
+    laravel::view::use_csp_nonce(r#"a"b"#);
+    next.run(request).await
+}
+
+async fn panicking_handler() -> &'static str {
+    panic!("boom")
+}
+
+fn csp_app(debug: bool) -> Application {
+    Application::configure()
+        .replace_env(Env::from_iter([("APP_DEBUG", if debug { "true" } else { "false" })]))
+        .with_routing(|routing, _| {
+            routing.routes(|route: &mut Router| {
+                route
+                    .get("/failure", || async { Err::<(), _>(laravel::Error::msg("boom")) })
+                    .middleware(with_csp_nonce);
+                route.get("/panic", panicking_handler).middleware(with_csp_nonce);
+                route
+                    .get("/missing", || async { Err::<(), _>(laravel::abort(404)) })
+                    .middleware(with_csp_nonce);
+                route
+                    .get("/quoted", || async { Err::<(), _>(laravel::abort(404)) })
+                    .middleware(with_quoted_csp_nonce);
+                route.get("/plain", || async { Err::<(), _>(laravel::abort(404)) });
+            });
+        })
+        .create()
+}
+
+fn assert_inline_tags_carry_the_nonce(html: &str, expected: &str) {
+    let tags = html.matches("<style").count() + html.matches("<script").count();
+    let nonced = html.matches(&format!(r#"<style nonce="{expected}">"#)).count()
+        + html.matches(&format!(r#"<script nonce="{expected}">"#)).count();
+
+    assert!(tags > 0, "the page has no inline tags: {html}");
+    assert_eq!(nonced, tags, "every inline tag carries the nonce: {html}");
+}
+
+#[tokio::test]
+async fn the_debug_page_carries_the_requests_csp_nonce() {
+    let app = csp_app(true);
+
+    let failure = app.get("/failure").await.assert_internal_server_error().text();
+    assert_inline_tags_carry_the_nonce(&failure, CSP_NONCE);
+
+    let panic = app.get("/panic").await.assert_internal_server_error().text();
+    assert_inline_tags_carry_the_nonce(&panic, CSP_NONCE);
+}
+
+#[tokio::test]
+async fn status_pages_carry_the_requests_csp_nonce() {
+    let app = csp_app(false);
+
+    assert_inline_tags_carry_the_nonce(&app.get("/missing").await.assert_not_found().text(), CSP_NONCE);
+    assert_inline_tags_carry_the_nonce(
+        &app.get("/failure").await.assert_internal_server_error().text(),
+        CSP_NONCE,
+    );
+    assert_inline_tags_carry_the_nonce(
+        &app.get("/panic").await.assert_internal_server_error().text(),
+        CSP_NONCE,
+    );
+    assert_inline_tags_carry_the_nonce(&app.get("/quoted").await.assert_not_found().text(), "a&quot;b");
+}
+
+#[tokio::test]
+async fn global_csp_middleware_reaches_unmatched_404_pages() {
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("APP_DEBUG", "false")]))
+        .with_middleware(|middleware, _| {
+            middleware.append(with_csp_nonce);
+        })
+        .create();
+
+    let html = app.get("/does-not-exist").await.assert_not_found().text();
+    assert_inline_tags_carry_the_nonce(&html, CSP_NONCE);
+}
+
+#[tokio::test]
+async fn error_pages_have_no_nonce_without_one() {
+    csp_app(false)
+        .get("/plain")
+        .await
+        .assert_not_found()
+        .assert_see_html("<style>")
+        .assert_dont_see_html("nonce=");
+}
+
+#[derive(Debug, thiserror::Error, laravel::errors::Status)]
+#[error("unprocessable domain rule")]
+#[status(422)]
+struct DomainValidationError;
+
+#[tokio::test]
+async fn error_frames_fall_back_to_caller_location_without_debug_or_backtraces() {
+    let reported: Arc<Mutex<Vec<Vec<laravel::errors::Frame>>>> = Arc::default();
+    let captured = Arc::clone(&reported);
+
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("APP_DEBUG", "false")]))
+        .with_routing(|routing, _| {
+            routing.routes(|route: &mut Router| {
+                route.get("/fail", || async { Err::<&str, _>(laravel::Error::msg("boom")) });
+            });
+        })
+        .with_errors(move |errors, _| {
+            errors.report_all(move |error| {
+                captured.lock().unwrap().push(error.frames());
+            });
+        })
+        .create();
+
+    app.get("/fail")
+        .await
+        .assert_internal_server_error()
+        .assert_see("Server Error")
+        .assert_dont_see("boom");
+
+    let reported = reported.lock().unwrap();
+    assert_eq!(reported.len(), 1);
+    assert_eq!(
+        reported[0].len(),
+        1,
+        "only caller-location fallback without backtrace capture"
+    );
+    let frame = &reported[0][0];
+    assert!(frame.function.is_none());
+    assert!(
+        frame
+            .file
+            .as_deref()
+            .is_some_and(|file| file.ends_with("tests/errors.rs")),
+        "{frame:?}"
+    );
+    assert!(frame.line.is_some());
+    assert!(frame.in_app);
+}
+
+#[tokio::test]
+async fn capture_backtraces_captures_frames_for_server_errors_and_panics_outside_debug_mode() {
+    type Reported = Vec<(String, Vec<laravel::errors::Frame>)>;
+
+    let reported: Arc<Mutex<Reported>> = Arc::default();
+    let captured = Arc::clone(&reported);
+
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("APP_DEBUG", "false")]))
+        .with_routing(|routing, _| {
+            routing.routes(|route: &mut Router| {
+                route.get("/fail", || async {
+                    Err::<&str, _>(laravel::Error::msg("production outage"))
+                });
+                route.get("/panic", panicking_handler);
+            });
+        })
+        .with_errors(move |errors, _| {
+            errors.capture_backtraces(true).report_all(move |error| {
+                captured.lock().unwrap().push((error.to_string(), error.frames()));
+            });
+        })
+        .create();
+
+    app.get("/fail")
+        .await
+        .assert_internal_server_error()
+        .assert_see("Server Error")
+        .assert_dont_see("production outage");
+    app.get("/panic")
+        .await
+        .assert_internal_server_error()
+        .assert_see("Server Error")
+        .assert_dont_see("boom");
+
+    let reported = reported.lock().unwrap();
+    assert_eq!(reported.len(), 2);
+
+    let (fail_msg, fail_frames) = &reported[0];
+    assert_eq!(fail_msg, "production outage");
+    assert!(
+        fail_frames.len() > 1,
+        "expected full backtrace frames, got {fail_frames:?}"
+    );
+    assert!(
+        fail_frames[0]
+            .file
+            .as_deref()
+            .is_none_or(|file| !file.starts_with("backtrace-") && !file.ends_with("crates/core/src/error.rs")),
+        "leading capture frames should be trimmed: {:?}",
+        fail_frames[0]
+    );
+    assert!(
+        fail_frames.iter().any(|frame| {
+            frame.in_app
+                && frame.function.as_deref().is_some_and(|name| !has_symbol_hash(name))
+                && frame
+                    .file
+                    .as_deref()
+                    .is_some_and(|file| file.ends_with("tests/errors.rs"))
+        }),
+        "expected an in-app frame pointing to tests/errors.rs without a trailing rustc hash: {fail_frames:?}"
+    );
+    assert!(
+        fail_frames
+            .iter()
+            .filter_map(|frame| frame.function.as_deref())
+            .all(|name| !has_symbol_hash(name)),
+        "function names should strip rustc's trailing symbol hash: {fail_frames:?}"
+    );
+
+    let (panic_msg, panic_frames) = &reported[1];
+    assert!(panic_msg.contains("boom"), "{panic_msg}");
+    assert!(
+        panic_frames.len() > 1,
+        "expected full backtrace frames for panic, got {panic_frames:?}"
+    );
+    assert!(
+        panic_frames[0].in_app
+            && panic_frames[0]
+                .file
+                .as_deref()
+                .is_some_and(|file| file.ends_with("tests/errors.rs")),
+        "panic trace should start at the panicking handler, not panic-hook machinery: {:?}",
+        panic_frames[0]
+    );
+}
+
+fn has_symbol_hash(name: &str) -> bool {
+    name.rsplit_once("::h")
+        .is_some_and(|(_, hash)| hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("mapped client error")]
+struct MappedClientError;
+
+#[derive(Debug, thiserror::Error, laravel::errors::Status)]
+#[error("overridden to server error")]
+#[status(404)]
+struct OverriddenToServerError;
+
+#[derive(Debug, thiserror::Error)]
+#[error("ignored server error")]
+struct IgnoredServerError;
+
+#[tokio::test]
+async fn capture_backtraces_respects_status_mappings_and_dont_report() {
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("APP_DEBUG", "false")]))
+        .with_errors(|errors, _| {
+            errors
+                .capture_backtraces(true)
+                .status::<MappedClientError>(404)
+                .status::<OverriddenToServerError>(503)
+                .dont_report::<IgnoredServerError>();
+        })
+        .create();
+
+    app.scope(async || {
+        let not_found = laravel::abort(404);
+        let payment_required = laravel::Error::new(402, std::io::Error::other("card declined"));
+        let derived_client: laravel::Error = DomainValidationError.into();
+        let mapped_client: laravel::Error = MappedClientError.into();
+        let ignored_server: laravel::Error = IgnoredServerError.into();
+        let server_error = laravel::Error::msg("unexpected failure");
+        let overridden_server: laravel::Error = OverriddenToServerError.into();
+
+        for (label, error) in [
+            ("abort(404)", not_found),
+            ("Error::new(402)", payment_required),
+            ("#[status(422)]", derived_client),
+            ("errors.status(404)", mapped_client),
+            ("dont_report", ignored_server),
+        ] {
+            let frames = error.frames();
+            assert_eq!(
+                frames.len(),
+                1,
+                "{label} should skip backtrace capture and fall back to caller location: {frames:?}"
+            );
+            assert!(
+                frames[0].function.is_none(),
+                "{label} should not have a captured backtrace: {frames:?}"
+            );
+        }
+
+        for (label, error) in [
+            ("Error::msg", server_error),
+            ("errors.status(503) override", overridden_server),
+        ] {
+            let server_frames = error.frames();
+            assert!(
+                server_frames.len() > 1,
+                "{label} should capture a backtrace when capture_backtraces(true): {server_frames:?}"
+            );
+            assert_eq!(
+                error.frames(),
+                server_frames,
+                "{label} should return identical cached frames on repeated calls"
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn public_message_applies_safe_client_rules() {
+    let production = Application::configure()
+        .replace_env(Env::from_iter([("APP_DEBUG", "false")]))
+        .with_errors(|errors, _| {
+            errors.status::<PaymentFailed>(402);
+        })
+        .create();
+
+    production
+        .scope(async || {
+            let not_found = laravel::abort(404).context("loading invoice 42 for tenant acme");
+            assert_eq!(laravel::errors::public_message(&not_found), "Not Found");
+
+            let deleted = laravel::abort_with(404, "That post was deleted.").context("tenant acme");
+            assert_eq!(laravel::errors::public_message(&deleted), "That post was deleted.");
+
+            let mapped = laravel::Error::from(PaymentFailed).context("charging order 7");
+            assert_eq!(laravel::errors::public_message(&mapped), "The card was declined");
+
+            let invalid = laravel::Error::from(InvalidInput::new().with("email", "That email is already invited."))
+                .context("inviting member");
+            assert_eq!(
+                laravel::errors::public_message(&invalid),
+                "That email is already invited."
+            );
+
+            let failure = laravel::Error::from(std::io::Error::other("the disk is full")).context("saving upload");
+            assert_eq!(laravel::errors::public_message(&failure), "Server Error");
+
+            let maintenance =
+                laravel::abort_with(503, "We're upgrading. Back in a minute.").context("maintenance flag");
+            assert_eq!(
+                laravel::errors::public_message(&maintenance),
+                "We're upgrading. Back in a minute."
+            );
+        })
+        .await;
+
+    let debug = Application::configure()
+        .replace_env(Env::from_iter([("APP_DEBUG", "true")]))
+        .create();
+
+    debug
+        .scope(async || {
+            let failure = laravel::Error::from(std::io::Error::other("the disk is full"));
+            assert_eq!(laravel::errors::public_message(&failure), "the disk is full");
+        })
+        .await;
+}
+
+#[test]
+#[should_panic(expected = "laravel::errors::public_message()")]
+fn public_message_panics_outside_an_application() {
+    let _ = laravel::errors::public_message(&laravel::abort(404));
+}
+
+#[tokio::test]
+async fn errors_respond_can_format_all_json_errors_with_body_and_public_message() {
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("APP_DEBUG", "false")]))
+        .with_routing(|routing, _| {
+            routing.routes(|route: &mut Router| {
+                route.get("/api/ok", || async { laravel::http::Json(json!({ "ok": true })) });
+                route.get("/api/context", || async {
+                    Err::<(), _>(laravel::abort(404).context("loading invoice 42 for tenant acme"))
+                });
+                route.get("/api/limited", || async {
+                    Err::<(), _>(laravel::abort(429).with_header("retry-after", "60"))
+                });
+                route.post("/api/checkout", checkout);
+                route.post("/api/invite", invite);
+                route.get("/api/disk", disk);
+                route.get("/api/upgrading", || async {
+                    Err::<(), _>(laravel::abort_with(503, "We're upgrading. Back in a minute."))
+                });
+                route.get("/api/panic", || async {
+                    if true {
+                        panic!("secret panic detail");
+                    }
+                });
+            });
+        })
+        .with_errors(|errors, _| {
+            errors.status::<PaymentFailed>(402).respond(|response, error, request| {
+                if !request.expects_json() {
+                    return response;
+                }
+
+                let status = response.status();
+                let mut body = json!({
+                    "type": "about:blank",
+                    "title": status.canonical_reason().unwrap_or("Error"),
+                    "status": status.as_u16(),
+                    "detail": laravel::errors::public_message(error),
+                });
+
+                if let Some(invalid) = error.downcast_ref::<InvalidInput>() {
+                    body["errors"] = json!(invalid);
+                }
+
+                response
+                    .with_body(laravel::http::Json(body))
+                    .with_header("content-type", "application/problem+json")
+            });
+        })
+        .create();
+
+    app.get("/api/context")
+        .header("accept", "application/json")
+        .await
+        .assert_not_found()
+        .assert_header("content-type", "application/problem+json")
+        .assert_exact_json(json!({
+            "type": "about:blank",
+            "title": "Not Found",
+            "status": 404,
+            "detail": "Not Found",
+        }));
+
+    app.get("/api/limited")
+        .header("accept", "application/json")
+        .await
+        .assert_status(429)
+        .assert_header("retry-after", "60")
+        .assert_header("content-type", "application/problem+json")
+        .assert_exact_json(json!({
+            "type": "about:blank",
+            "title": "Too Many Requests",
+            "status": 429,
+            "detail": "Too Many Requests",
+        }));
+
+    app.post("/api/checkout")
+        .header("accept", "application/json")
+        .await
+        .assert_status(402)
+        .assert_error::<PaymentFailed>()
+        .assert_header("content-type", "application/problem+json")
+        .assert_exact_json(json!({
+            "type": "about:blank",
+            "title": "Payment Required",
+            "status": 402,
+            "detail": "The card was declined",
+        }));
+
+    app.post("/api/invite")
+        .header("accept", "application/json")
+        .await
+        .assert_unprocessable()
+        .assert_header("content-type", "application/problem+json")
+        .assert_exact_json(json!({
+            "type": "about:blank",
+            "title": "Unprocessable Entity",
+            "status": 422,
+            "detail": "That email is already invited.",
+            "errors": {
+                "email": ["That email is already invited."],
+            },
+        }));
+
+    app.get("/api/disk")
+        .header("accept", "application/json")
+        .await
+        .assert_server_error()
+        .assert_header("content-type", "application/problem+json")
+        .assert_exact_json(json!({
+            "type": "about:blank",
+            "title": "Internal Server Error",
+            "status": 500,
+            "detail": "Server Error",
+        }));
+
+    app.get("/api/upgrading")
+        .header("accept", "application/json")
+        .await
+        .assert_status(503)
+        .assert_header("content-type", "application/problem+json")
+        .assert_exact_json(json!({
+            "type": "about:blank",
+            "title": "Service Unavailable",
+            "status": 503,
+            "detail": "We're upgrading. Back in a minute.",
+        }));
+
+    app.get("/api/panic")
+        .header("accept", "application/json")
+        .await
+        .assert_server_error()
+        .assert_header("content-type", "application/problem+json")
+        .assert_exact_json(json!({
+            "type": "about:blank",
+            "title": "Internal Server Error",
+            "status": 500,
+            "detail": "Server Error",
+        }));
+
+    app.get("/api/no-such-route")
+        .header("accept", "application/json")
+        .await
+        .assert_not_found()
+        .assert_header("content-type", "application/problem+json")
+        .assert_exact_json(json!({
+            "type": "about:blank",
+            "title": "Not Found",
+            "status": 404,
+            "detail": "Not Found",
+        }));
+
+    app.post("/api/ok")
+        .header("accept", "application/json")
+        .await
+        .assert_status(405)
+        .assert_header("content-type", "application/problem+json")
+        .assert_exact_json(json!({
+            "type": "about:blank",
+            "title": "Method Not Allowed",
+            "status": 405,
+            "detail": "Method Not Allowed",
+        }));
+
+    app.get("/api/context")
+        .await
+        .assert_not_found()
+        .assert_header("content-type", "text/html; charset=utf-8");
+}
+
+struct FormatProblemJson;
+
+impl laravel::http::Middleware for FormatProblemJson {
+    async fn handle(&self, request: Request, next: laravel::http::Next) -> laravel::Result<laravel::http::Response> {
+        let response = next.run(request).await;
+
+        let Some(error) = response.error() else {
+            return Ok(response);
+        };
+
+        let status = response.status();
+        let detail = laravel::errors::public_message(error);
+        let mut body = json!({
+            "status": status.as_u16(),
+            "detail": detail,
+        });
+
+        if let Some(invalid) = error.downcast_ref::<InvalidInput>() {
+            body["errors"] = json!(invalid);
+        }
+
+        Ok(response
+            .with_body(laravel::http::Json(body))
+            .with_header("content-type", "application/problem+json"))
+    }
+}
+
+#[tokio::test]
+async fn response_error_identifies_rendered_errors_in_middleware() {
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("APP_DEBUG", "false")]))
+        .with_routing(|routing, _| {
+            routing.routes(|route: &mut Router| {
+                route.middleware(FormatProblemJson).group(|route| {
+                    route.get("/ok", || async { laravel::http::Json(json!({ "ok": true })) });
+                    route.get("/manual-404", || async {
+                        (StatusCode::NOT_FOUND, laravel::http::Json(json!({ "custom": true })))
+                    });
+                    route.get("/limited", || async {
+                        Err::<(), _>(laravel::abort(429).with_header("retry-after", "30"))
+                    });
+                    route.post("/invite", invite);
+                    route.get("/disk", disk);
+                });
+            });
+        })
+        .create();
+
+    app.get("/ok")
+        .header("accept", "application/json")
+        .await
+        .assert_ok()
+        .assert_header("content-type", "application/json")
+        .assert_exact_json(json!({ "ok": true }));
+
+    app.get("/manual-404")
+        .header("accept", "application/json")
+        .await
+        .assert_not_found()
+        .assert_header("content-type", "application/json")
+        .assert_exact_json(json!({ "custom": true }));
+
+    app.get("/limited")
+        .header("accept", "application/json")
+        .await
+        .assert_status(429)
+        .assert_header("retry-after", "30")
+        .assert_header("content-type", "application/problem+json")
+        .assert_exact_json(json!({
+            "status": 429,
+            "detail": "Too Many Requests",
+        }));
+
+    app.post("/invite")
+        .header("accept", "application/json")
+        .await
+        .assert_unprocessable()
+        .assert_header("content-type", "application/problem+json")
+        .assert_exact_json(json!({
+            "status": 422,
+            "detail": "That email is already invited.",
+            "errors": {
+                "email": ["That email is already invited."],
+            },
+        }));
+
+    app.get("/disk")
+        .header("accept", "application/json")
+        .await
+        .assert_server_error()
+        .assert_header("content-type", "application/problem+json")
+        .assert_exact_json(json!({
+            "status": 500,
+            "detail": "Server Error",
+        }));
+}
+
+struct FailingSerialize;
+
+impl serde::Serialize for FailingSerialize {
+    fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+        Err(serde::ser::Error::custom("cannot serialize"))
+    }
+}
+
+#[tokio::test]
+async fn response_with_body_replaces_body_headers_and_propagates_errors() {
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("APP_DEBUG", "false")]))
+        .with_routing(|routing, _| {
+            routing.routes(|route: &mut Router| {
+                route.get("/replaced", || async {
+                    laravel::http::Response::new("original")
+                        .with_status(418)
+                        .with_header("x-keep", "yes")
+                        .with_header("etag", "\"stale\"")
+                        .with_header("content-encoding", "gzip")
+                        .with_body(laravel::http::Json(json!({ "replaced": true })))
+                });
+                route.get("/bad-body", || async {
+                    laravel::http::Response::new("original")
+                        .with_status(404)
+                        .with_body(laravel::http::Json(FailingSerialize))
+                });
+                route.get("/bad-header-first", || async {
+                    laravel::http::Response::new("original")
+                        .with_header("x-bad", "line\nbreak")
+                        .with_body(laravel::http::Json(json!({ "ok": true })))
+                });
+            });
+        })
+        .create();
+
+    app.get("/replaced")
+        .header("accept", "application/json")
+        .await
+        .assert_status(418)
+        .assert_header("x-keep", "yes")
+        .assert_header("content-type", "application/json")
+        .assert_header_missing("etag")
+        .assert_header_missing("content-encoding")
+        .assert_exact_json(json!({ "replaced": true }));
+
+    app.get("/bad-body")
+        .header("accept", "application/json")
+        .await
+        .assert_server_error();
+
+    app.get("/bad-header-first")
+        .header("accept", "application/json")
+        .await
+        .assert_server_error();
 }

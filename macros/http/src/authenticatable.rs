@@ -143,17 +143,24 @@ pub(crate) fn expand(user: DeriveInput) -> syn::Result<TokenStream> {
     let id = fields.require(Role::Id)?;
     let password = fields.require(Role::Password)?;
     let remember_token = fields.require(Role::RememberToken)?;
+    let email = fields
+        .find(Role::Email)
+        .map(|field| field_name(field).unraw().to_string());
     // Only a marked field is the username, so a `username` handle beside `email` doesn't replace it...
     let username = fields
         .marked(Role::Username)
-        .or_else(|| fields.find(Role::Email))
-        .map(|field| field_name(field).unraw().to_string());
+        .map(|field| field_name(field).unraw().to_string())
+        .or_else(|| email.clone());
     let (login_field, username) = match username {
         Some(name) => (
             quote!(const LOGIN_FIELD: &'static str = #name;),
             quote!(::core::option::Option::Some(#name)),
         ),
         None => (quote!(), quote!(::core::option::Option::None)),
+    };
+    let email = match email {
+        Some(name) => quote!(::core::option::Option::Some(#name)),
+        None => quote!(::core::option::Option::None),
     };
 
     let id_type = &id.ty;
@@ -201,6 +208,7 @@ pub(crate) fn expand(user: DeriveInput) -> syn::Result<TokenStream> {
         #[automatically_derived]
         impl #impl_generics ::laravel::auth::__private::DerivedAuthenticatable for #name #type_generics #where_clause {
             const USERNAME: ::std::option::Option<&'static str> = #username;
+            const EMAIL: ::std::option::Option<&'static str> = #email;
 
             fn set_password(&mut self, __laravel_password: ::laravel::hash::PasswordHash) {
                 #set_password
@@ -216,6 +224,13 @@ pub(crate) fn expand(user: DeriveInput) -> syn::Result<TokenStream> {
 pub(crate) fn expand_must_verify_email(user: DeriveInput) -> syn::Result<TokenStream> {
     let name = &user.ident;
     let fields = UserFields::of(&user, "MustVerifyEmail")?;
+    if !user.generics.params.is_empty() {
+        return Err(syn::Error::new_spanned(
+            &user.generics,
+            "`MustVerifyEmail` registers the user type with the session guard, so it can't be derived for a \
+             generic struct",
+        ));
+    }
 
     let email = fields.require(Role::Email)?;
     let verified_at = fields.require(Role::EmailVerifiedAt)?;
@@ -231,13 +246,6 @@ pub(crate) fn expand_must_verify_email(user: DeriveInput) -> syn::Result<TokenSt
     let verify = quote_spanned!(verified_at.ty.span()=>
         ::laravel::auth::__private::EmailVerifiedField::verify(&mut __laravel_user.#verified_field)
     );
-    if !user.generics.params.is_empty() {
-        return Err(syn::Error::new_spanned(
-            &user.generics,
-            "`MustVerifyEmail` registers the user type with the session guard, so it can't be derived for a \
-             generic struct",
-        ));
-    }
 
     Ok(quote! {
         #[automatically_derived]

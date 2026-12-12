@@ -107,8 +107,8 @@ pub(crate) enum Lookup<V> {
     Missing(ScopeKey),
 }
 
-impl<V> std::fmt::Debug for Lookup<V> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<V> fmt::Debug for Lookup<V> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_struct("Lookup").finish_non_exhaustive()
     }
 }
@@ -156,7 +156,7 @@ pub(super) async fn values<'s>(
 
     let mut missing_externals = Vec::new();
     for (name, key) in externals {
-        match context.local::<crate::feature::Memos>().get(&name, &key) {
+        match context.local::<Memos>().get(&name, &key) {
             Some(json) => {
                 values.insert(name, json);
             }
@@ -166,11 +166,13 @@ pub(super) async fn values<'s>(
 
     if !missing.is_empty() || !missing_externals.is_empty() {
         let store = crate::resolve::<Store>().await?;
-        let names: Vec<&str> = missing
+        let mut names: Vec<&str> = missing
             .iter()
             .map(|(feature, _, _)| feature.name)
             .chain(missing_externals.iter().map(|(name, _)| name.as_str()))
             .collect();
+        names.sort_unstable();
+        names.dedup();
         let mut keys: Vec<ScopeKey> = missing
             .iter()
             .map(|(_, _, key)| key.clone())
@@ -225,7 +227,7 @@ pub(super) async fn load<'s, F: Feature>(scopes: impl IntoIterator<Item = &'s F:
 /// Decide the value without the store, from a fake, the `before` hook, the guest rule, or this
 /// context's memo, in that order.
 pub(super) fn lookup<F: Feature>(context: &Context, scope: Option<&F::Scope>) -> Lookup<F::Value> {
-    match context.part::<crate::feature::Fakes>().get(F::NAME) {
+    match context.part::<Fakes>().get(F::NAME) {
         Some(Fake::Value(json)) => {
             if let Some(value) = F::Value::from_json(&json) {
                 return Lookup::Decided(value);
@@ -328,11 +330,11 @@ pub(super) async fn write_json(name: &str, key: ScopeKey, value: Option<Json>) -
     match value {
         Some(json) => {
             store.set(name, &key, &json.to_string()).await?;
-            context.local::<crate::feature::Memos>().put(name.to_owned(), key, json);
+            context.local::<Memos>().put(name.to_owned(), key, json);
         }
         None => {
             store.forget(name, &key).await?;
-            context.local::<crate::feature::Memos>().forget(name, &key);
+            context.local::<Memos>().forget(name, &key);
         }
     }
 
@@ -347,7 +349,7 @@ pub(super) async fn write_everyone_json(name: &str, value: Option<Json>) -> Resu
         Some(json) => store.update_all(name, &json.to_string()).await?,
         None => store.purge(&[name]).await?,
     }
-    context.local::<crate::feature::Memos>().forget_feature(name);
+    context.local::<Memos>().forget_feature(name);
 
     Ok(())
 }

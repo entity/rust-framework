@@ -56,11 +56,13 @@ impl<T> From<T> for Json<T> {
 impl<T: Serialize> IntoResponse for Json<T> {
     fn into_response(self) -> Response {
         match serde_json::to_vec(&self.0) {
-            Ok(body) => (
-                [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
-                body,
-            )
-                .into_response(),
+            Ok(body) => {
+                let mut response = axum::response::Response::new(axum::body::Body::from(body));
+                response
+                    .headers_mut()
+                    .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                Response::from_http(response)
+            }
             Err(error) => Error::new(StatusCode::INTERNAL_SERVER_ERROR, error).into_response(),
         }
     }

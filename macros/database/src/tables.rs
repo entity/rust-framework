@@ -31,12 +31,14 @@ pub(crate) fn queue() -> TokenStream {
         tx.schema()
             .create("jobs", |table| {
                 table.id();
-                table.string("queue").index();
+                table.string("queue");
                 table.long_text("payload");
                 table.integer("attempts").default(0);
                 table.timestamp("reserved_at").nullable();
                 table.timestamp("available_at");
                 table.timestamp("created_at");
+
+                table.index(["queue", "id"]);
             })
             .await?;
 
@@ -86,7 +88,7 @@ pub(crate) fn session() -> TokenStream {
         tx.schema()
             .create("sessions", |table| {
                 table.string("id").primary();
-                table.big_integer("user_id").nullable().index();
+                table.foreign_id("user_id").nullable().index();
                 table.string("ip_address").length(45).nullable();
                 table.text("user_agent").nullable();
                 table.long_text("payload");
@@ -197,7 +199,7 @@ pub(crate) fn workflow() -> TokenStream {
 
 fn migration(body: TokenStream) -> TokenStream {
     quote! {
-        pub async fn migrate(tx: &mut ::laravel::db::AnyTransaction<'_>) -> ::laravel::Result<()> {
+        pub async fn migrate(tx: &mut ::laravel::db::Transaction<'_>) -> ::laravel::Result<()> {
             #body
         }
     }

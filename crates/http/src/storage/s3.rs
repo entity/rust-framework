@@ -58,7 +58,7 @@ impl S3 {
                 let mut config = aws_config::defaults(aws_config::BehaviorVersion::latest())
                     .http_client(
                         aws_smithy_http_client::Builder::new()
-                            .tls_provider(Provider::Rustls(CryptoMode::Ring))
+                            .tls_provider(Provider::Rustls(CryptoMode::AwsLc))
                             .build_https(),
                     )
                     .region(Region::new(self.config.region.clone()));

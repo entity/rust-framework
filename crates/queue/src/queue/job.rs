@@ -248,15 +248,23 @@ pub struct ParseIdError(
 
 /// The error for a job that ran longer than its `timeout` and was stopped.
 ///
-/// The attempt counts as a failure, so the worker retries the job while it has tries left.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+/// The attempt counts as a failure, so the worker retries the job while it has tries left. Its
+/// message names the job, so a report of the failure says which job ran too long.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub struct JobTimedOut {
+    job: String,
     after: Duration,
 }
 
 impl JobTimedOut {
-    pub(crate) const fn new(after: Duration) -> Self {
-        Self { after }
+    pub(crate) fn new(job: impl Into<String>, after: Duration) -> Self {
+        Self { job: job.into(), after }
+    }
+
+    /// The name of the job that ran too long, as the worker lists it.
+    #[must_use]
+    pub fn job(&self) -> &str {
+        &self.job
     }
 
     /// How long the attempt was allowed to run.
@@ -268,7 +276,7 @@ impl JobTimedOut {
 
 impl fmt::Display for JobTimedOut {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "the job ran longer than its timeout of {}", self.after())
+        write!(f, "`{}` ran longer than its timeout of {}", self.job, self.after())
     }
 }
 
@@ -283,17 +291,17 @@ impl fmt::Display for JobTimedOut {
 pub trait JobResult: sealed::Result {
     /// Convert the method's return value into a `Result`.
     #[doc(hidden)]
-    fn into_result(self) -> Result<()>;
+    fn __into_result(self) -> Result<()>;
 }
 
 impl JobResult for () {
-    fn into_result(self) -> Result<()> {
+    fn __into_result(self) -> Result<()> {
         Ok(())
     }
 }
 
 impl JobResult for Result<()> {
-    fn into_result(self) -> Result<()> {
+    fn __into_result(self) -> Result<()> {
         self
     }
 }
@@ -313,7 +321,7 @@ type Failed = for<'a> fn(Value, &'a Error, &'a Attempt) -> BoxFuture<'a, Result<
 #[derive(Debug)]
 pub struct __Registration {
     name: &'static str,
-    pub(crate) type_name: fn() -> &'static str,
+    type_name: fn() -> &'static str,
     options: fn() -> JobOptions,
     run: Run,
     failed: Failed,
@@ -330,9 +338,7 @@ impl __Registration {
             failed: failed::<J>,
         }
     }
-}
 
-impl __Registration {
     pub(crate) fn find(name: &str) -> Result<&'static Self> {
         registry().get(name).copied().ok_or_else(|| {
             crate::error::fail(format!(
@@ -404,7 +410,7 @@ fn failed<'a, J: Job>(
     })
 }
 
-pub(crate) async fn restore<J: Job>(data: Value) -> Result<J> {
+async fn restore<J: Job>(data: Value) -> Result<J> {
     J::__restore(data)
         .await
         .map_err(|error| super::queueable::restore_error("job", J::NAME, error))

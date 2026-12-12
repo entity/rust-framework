@@ -105,10 +105,11 @@ async fn decimal_fields_preserve_numeric_json_without_binary_float_conversion() 
             });
         })
         .create();
-    let input: Value =
-        serde_json::from_str(r#"{"amount":19.99,"discount":0.29,"parts":[0.1,12.00,1234567890.1234567890123456789]}"#)
-            .unwrap();
-    let response = app.post("/api/payment").json(input).await;
+    let response = app
+        .post("/api/payment")
+        .header("content-type", "application/json")
+        .body(r#"{"amount":19.99,"discount":0.29,"parts":[0.1,12.00,1234567890.1234567890123456789]}"#)
+        .await;
     response.assert_ok();
     assert_eq!(
         response.json(),
@@ -358,4 +359,174 @@ async fn invalid_parameters_and_values_use_rule_keys() {
         let failures = errors(rules, json!({"value": "text"})).await;
         assert_eq!(failures, json!({"value": [message]}));
     }
+}
+
+#[tokio::test]
+async fn serde_untagged_tagged_and_flatten_deserialize_numeric_fields_without_arbitrary_precision() {
+    #[derive(Debug, PartialEq, Deserialize, Serialize)]
+    #[serde(untagged)]
+    enum IdOrLabel {
+        Number(u64),
+        Text(String),
+    }
+
+    #[derive(Debug, PartialEq, Deserialize, Serialize)]
+    #[serde(tag = "type")]
+    enum Event {
+        Delta { index: u64 },
+    }
+
+    #[derive(Debug, PartialEq, Deserialize, Serialize)]
+    struct Pagination {
+        page: u64,
+        offset: i64,
+        weight: f64,
+    }
+
+    #[derive(Debug, PartialEq, Deserialize, Serialize)]
+    struct FlattenedRequest {
+        name: String,
+        #[serde(flatten)]
+        pagination: Pagination,
+    }
+
+    assert_eq!(
+        serde_json::from_str::<IdOrLabel>(r#""4096""#).unwrap(),
+        IdOrLabel::Text("4096".to_owned())
+    );
+    assert_eq!(
+        serde_json::from_str::<IdOrLabel>("4096").unwrap(),
+        IdOrLabel::Number(4096)
+    );
+    assert_eq!(
+        serde_json::from_str::<Event>(r#"{"type":"Delta","index":0}"#).unwrap(),
+        Event::Delta { index: 0 }
+    );
+    assert_eq!(
+        serde_json::from_str::<FlattenedRequest>(r#"{"name":"feed","page":2,"offset":-5,"weight":1.5}"#).unwrap(),
+        FlattenedRequest {
+            name: "feed".to_owned(),
+            pagination: Pagination {
+                page: 2,
+                offset: -5,
+                weight: 1.5,
+            },
+        }
+    );
+
+    #[derive(Debug, Deserialize, Serialize)]
+    struct Envelope {
+        id: IdOrLabel,
+        event: Event,
+        #[serde(flatten)]
+        pagination: Pagination,
+    }
+
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_routing(|routing, _| {
+            routing.api(|route: &mut Router| {
+                route.post(
+                    "/envelope",
+                    |laravel::axum::Json(body): laravel::axum::Json<Envelope>| async { Json(body) },
+                );
+            });
+        })
+        .create();
+
+    let response = app
+        .post("/api/envelope")
+        .header("content-type", "application/json")
+        .body(r#"{"id":"4096","event":{"type":"Delta","index":0},"page":3,"offset":-2,"weight":0.5}"#)
+        .await;
+    response.assert_ok();
+    assert_eq!(
+        response.json(),
+        json!({
+            "id": "4096",
+            "event": { "type": "Delta", "index": 0 },
+            "page": 3,
+            "offset": -2,
+            "weight": 0.5,
+        })
+    );
+}
+
+#[tokio::test]
+async fn decimal_exact_precision_survives_default_input_middleware_and_validation_rules() {
+    use laravel::numeric::Decimal;
+
+    #[derive(Debug, Deserialize, Serialize, Validate)]
+    #[validate(anyone)]
+    struct LedgerEntry {
+        note: Option<String>,
+        #[validate(required, decimal(10), min_value(0), confirmed)]
+        amount: Decimal,
+        #[validate(multiple_of(0.1))]
+        step: Decimal,
+        #[validate(required_if(counter, 170_141_183_460_469_231_731_687_303_715_884_105_727_i128))]
+        reason: Option<String>,
+        counter: i128,
+    }
+
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_routing(|routing, _| {
+            routing.api(|route: &mut Router| {
+                route.post("/ledger", |Valid(entry): Valid<LedgerEntry>| async { Json(entry) });
+                route.post("/raw-json", |request: Request| async move {
+                    let entry: LedgerEntry = request.json()?;
+                    Ok::<_, laravel::Error>(Json(entry))
+                });
+            });
+        })
+        .create();
+
+    let payload = r#"{
+        "note": "   ",
+        "amount": 12345678901234567890.1234567890,
+        "amount_confirmation": 12345678901234567890.1234567890,
+        "step": 0.1,
+        "counter": 170141183460469231731687303715884105727,
+        "reason": "  reconciled  "
+    }"#;
+
+    for path in ["/api/ledger", "/api/raw-json"] {
+        let response = app
+            .post(path)
+            .header("content-type", "application/json")
+            .body(payload)
+            .await;
+        response.assert_ok();
+        let body: LedgerEntry = serde_json::from_str(&response.text()).unwrap();
+        assert_eq!(body.note, None);
+        assert_eq!(body.amount.to_string(), "12345678901234567890.1234567890");
+        assert_eq!(body.step.to_string(), "0.1");
+        assert_eq!(body.reason.as_deref(), Some("reconciled"));
+        assert_eq!(body.counter, i128::MAX);
+    }
+
+    let missing_reason = r#"{
+        "amount": 12345678901234567890.1234567890,
+        "amount_confirmation": 12345678901234567890.1234567890,
+        "step": 0.1,
+        "counter": 170141183460469231731687303715884105727
+    }"#;
+    app.post("/api/ledger")
+        .header("content-type", "application/json")
+        .body(missing_reason)
+        .await
+        .assert_status(422);
+
+    let bad_confirm = r#"{
+        "amount": 12345678901234567890.1234567890,
+        "amount_confirmation": 12345678901234567890.1234567891,
+        "step": 0.1,
+        "counter": 0
+    }"#;
+    app.post("/api/ledger")
+        .header("content-type", "application/json")
+        .body(bad_confirm)
+        .await
+        .assert_status(422);
 }

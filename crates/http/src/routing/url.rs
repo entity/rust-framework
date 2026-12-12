@@ -144,7 +144,7 @@ macro_rules! display_route_param {
 display_route_param!(
     str, String, u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize
 );
-display_route_param!(uuid::Uuid, ulid::Ulid);
+display_route_param!(uuid::Uuid, crate::str::Ulid);
 
 impl<T: RouteParam + ?Sized> RouteParam for &T {
     fn to_route_param(&self) -> String {
@@ -181,20 +181,14 @@ pub struct Params<'a> {
 
 impl std::fmt::Debug for Params<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let positional: Vec<_> = self.positional.iter().map(|value| value.to_route_param()).collect();
         let named: Vec<_> = self
             .named
             .iter()
             .map(|(name, value)| (name, value.to_route_param()))
             .collect();
         f.debug_struct("Params")
-            .field(
-                "positional",
-                &self
-                    .positional
-                    .iter()
-                    .map(|value| value.to_route_param())
-                    .collect::<Vec<_>>(),
-            )
+            .field("positional", &positional)
             .field("named", &named)
             .finish()
     }

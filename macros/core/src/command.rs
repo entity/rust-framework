@@ -53,7 +53,7 @@ fn expand_impl(implementation: ItemImpl, long_running: bool, ticks: bool) -> syn
         .filter(|attribute| attribute.path().is_ident("cfg"));
 
     let output = syntax::output_span(signature);
-    let result = quote_spanned! {output=> ::laravel::console::CommandResult::into_result(__laravel_output)};
+    let result = quote_spanned! {output=> ::laravel::console::CommandResult::__into_result(__laravel_output)};
 
     Ok(quote! {
         #implementation
@@ -147,15 +147,6 @@ fn expand_function(options: Options, mut function: ItemFn) -> syn::Result<TokenS
 
     let name = function.sig.ident.clone();
     let module = format_ident!("__laravel_command_{name}");
-    let visibility = &function.vis;
-    let visibility = quote!(#visibility);
-
-    let documentation: Vec<TokenStream> = function
-        .attrs
-        .iter()
-        .filter(|attribute| attribute.path().is_ident("doc"))
-        .map(|attribute| quote!(#attribute))
-        .collect();
 
     let mut passed = Vec::new();
     let mut fields = Vec::new();
@@ -227,7 +218,7 @@ fn expand_function(options: Options, mut function: ItemFn) -> syn::Result<TokenS
         .collect();
 
     let output = syntax::output_span(&function.sig);
-    let result = quote_spanned! {output=> ::laravel::console::CommandResult::into_result(__laravel_output)};
+    let result = quote_spanned! {output=> ::laravel::console::CommandResult::__into_result(__laravel_output)};
 
     let command_name = options.name.iter().map(|name| quote!(name = #name));
     let rest = options.rest.iter();
@@ -238,6 +229,13 @@ fn expand_function(options: Options, mut function: ItemFn) -> syn::Result<TokenS
     function
         .attrs
         .push(syn::parse_quote!(#[allow(clippy::too_many_arguments)]));
+
+    let visibility = &function.vis;
+    let documentation: Vec<_> = function
+        .attrs
+        .iter()
+        .filter(|attribute| attribute.path().is_ident("doc"))
+        .collect();
 
     Ok(quote! {
         #function
@@ -254,8 +252,7 @@ fn expand_function(options: Options, mut function: ItemFn) -> syn::Result<TokenS
             #(#documentation)*
             #[derive(clap::Parser)]
             #[command(#(#command_name,)* #(#rest),*)]
-            // Clap would otherwise add an argument group named after the struct, which is the function's name and
-            // so clashes with an argument of the same name.
+            // Skip clap's struct-named argument group so it can't clash with a parameter of the same name...
             #[group(skip)]
             #[allow(non_camel_case_types)]
             pub struct #name {
@@ -268,7 +265,7 @@ fn expand_function(options: Options, mut function: ItemFn) -> syn::Result<TokenS
 
                 async fn handle(
                     self,
-                        __laravel_console: &mut ::laravel::console::Console,
+                    __laravel_console: &mut ::laravel::console::Console,
                 ) -> ::laravel::Result<u8> {
                     let __laravel_arguments = self;
                     #(#resolve)*

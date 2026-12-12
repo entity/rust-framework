@@ -17,10 +17,10 @@ name = "laravel"
 doc = false
 
 [features]
-database = ["dep:sqlx"]
-database-mysql = ["database", "sqlx/mysql"]
-database-postgres = ["database", "sqlx/postgres"]
-database-sqlite = ["database", "sqlx/sqlite"]
+database = []
+database-mysql = ["database"]
+database-postgres = ["database"]
+database-sqlite = ["database"]
 inertia = []
 opentelemetry = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:tracing-opentelemetry"]
 
@@ -58,7 +58,6 @@ rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-sqlx = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

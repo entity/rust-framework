@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::{Builder, JoinKind, Select};
 use crate::db::Value;
 use crate::db::identifier::TableName;
-use crate::db::sqlx::{SqlSafeStr, SqlStr};
+use crate::db::{SqlSafeStr, SqlStr};
 
 /// Name a column, such as `col("email")`, `col("users.email")`, or `col("users.*")`, or a path
 /// into a JSON column, such as `col("options->theme")` or `col("options->languages[0]")`.
@@ -452,15 +452,9 @@ impl Requalify<'_> {
         for selection in &mut query.columns {
             self.expr(&mut selection.expr);
         }
-        match &mut query.from.0 {
-            SourceKind::Subquery { query, .. } => self.select(Arc::make_mut(query)),
-            SourceKind::Union { queries, .. } => queries.iter_mut().for_each(|query| self.select(Arc::make_mut(query))),
-            SourceKind::Table { .. } | SourceKind::Raw(_) => {}
-        }
+        self.source(&mut query.from);
         for join in &mut query.joins {
-            if let SourceKind::Subquery { query, .. } = &mut join.source.0 {
-                self.select(Arc::make_mut(query));
-            }
+            self.source(&mut join.source);
             if let JoinKind::Inner(on) | JoinKind::Left(on) | JoinKind::Right(on) = &mut join.kind {
                 self.condition(on);
             }
@@ -469,6 +463,14 @@ impl Requalify<'_> {
         query.group_by.iter_mut().for_each(|expr| self.expr(expr));
         query.having.iter_mut().for_each(|condition| self.condition(condition));
         query.order_by.iter_mut().for_each(|order| self.expr(&mut order.expr));
+    }
+
+    fn source(&self, source: &mut Source) {
+        match &mut source.0 {
+            SourceKind::Subquery { query, .. } => self.select(Arc::make_mut(query)),
+            SourceKind::Union { queries, .. } => queries.iter_mut().for_each(|query| self.select(Arc::make_mut(query))),
+            SourceKind::Table { .. } | SourceKind::Raw(_) => {}
+        }
     }
 
     fn column(&self, column: &mut ColumnRef) {
@@ -615,6 +617,19 @@ pub(crate) enum Function {
     Day,
 }
 
+impl Function {
+    /// The SQL name of the function, and of the date part PostgreSQL extracts or casts to.
+    pub(super) const fn name(self) -> &'static str {
+        match self {
+            Self::Date => "date",
+            Self::Time => "time",
+            Self::Year => "year",
+            Self::Month => "month",
+            Self::Day => "day",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Aggregate {
     Count,
@@ -658,6 +673,11 @@ impl Expr {
     /// Whether this is a plain value, such as `0` or `"draft"`, rather than a column or SQL.
     pub(crate) const fn is_value(&self) -> bool {
         matches!(self.0, ExprKind::Value(_))
+    }
+
+    /// Whether this is SQL NULL, either untyped or as a null `Value`.
+    pub(crate) const fn is_null_value(&self) -> bool {
+        matches!(&self.0, ExprKind::Null) || matches!(&self.0, ExprKind::Value(value) if value.is_null())
     }
 
     /// Whether this runs a subquery.
@@ -719,8 +739,7 @@ impl Expr {
 
     fn compare(self, operator: Operator, other: impl IntoExpr) -> Condition {
         let other = other.into_expr();
-        let is_null =
-            matches!(&other.0, ExprKind::Null) || matches!(&other.0, ExprKind::Value(value) if value.is_null());
+        let is_null = other.is_null_value();
         match operator {
             Operator::Eq if is_null => self.is_null(),
             Operator::Ne if is_null => !self.is_null(),
@@ -2078,11 +2097,17 @@ impl Values {
 
     /// The value set for `column`, a plain column name.
     pub(crate) fn get(&self, column: &str) -> Option<&Expr> {
-        let column = Target::parse(column);
-        self.0
-            .iter()
-            .find(|(existing, _)| *existing == column)
-            .map(|(_, value)| value)
+        self.0.iter().find_map(|(existing, value)| match existing {
+            Target::Column(col) if col.qualifiers.is_empty() && col.named() == Some(column) => Some(value),
+            _ => None,
+        })
+    }
+
+    /// Set a plain `column` using `value` unless it's already set.
+    pub(crate) fn set_if_missing<E: IntoExpr>(&mut self, column: &str, value: impl FnOnce() -> E) {
+        if self.get(column).is_none() {
+            self.0.push((Target::parse(column), value().into_expr()));
+        }
     }
 
     pub(crate) fn conditions(&self) -> impl Iterator<Item = Condition> {

@@ -131,6 +131,7 @@ jobs:
             --test opentelemetry_exporter \
             --test tracing_policy \
             --test future_depth \
+            --test relation_cycles \
             --test model_users \
             --test feature_names \
             -- --include-ignored \
@@ -192,7 +193,7 @@ jobs:
       # The schema dump tests run each database's command-line client, and
       # pg_dump must be at least as new as the PostgreSQL 18 server.
       - name: Install database clients
-        run: sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y && sudo apt-get install -y postgresql-client-18 sqlite3 mysql-client
+        run: sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y && sudo apt-get install -y --no-upgrade postgresql-client-18 sqlite3 mysql-client
 
       - uses: Swatinem/rust-cache@v2
         with:

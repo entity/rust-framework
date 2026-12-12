@@ -20,6 +20,8 @@ pub mod crypt;
 pub mod db;
 pub mod embed;
 #[doc(hidden)]
+pub mod enums;
+#[doc(hidden)]
 pub mod error;
 #[doc(hidden)]
 pub mod errors;
@@ -58,6 +60,7 @@ pub use crate::clock::now;
 pub use crate::config::config;
 pub use crate::container::resolve;
 pub use crate::context::{once, once_for};
+pub use crate::enums::Enum;
 pub use crate::error::{Error, ErrorContext, OrAbort, Result, abort, abort_if, abort_unless, abort_with, report};
 
 /// The framework's version, which every crate of the framework shares.

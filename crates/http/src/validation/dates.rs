@@ -106,6 +106,31 @@ impl Temporal {
     }
 }
 
+fn fixed_precision(format: &str, precision: u8) -> Option<String> {
+    let mut fixed = String::with_capacity(format.len() + 2);
+    let digit = char::from(b'0' + precision);
+    let mut found = false;
+    let mut rest = format;
+    while let Some(index) = rest.find('%') {
+        fixed.push_str(&rest[..index]);
+        rest = &rest[index..];
+        if let Some(after) = rest.strip_prefix("%f") {
+            fixed.extend(['%', digit, 'f']);
+            (found, rest) = (true, after);
+        } else if let Some(after) = rest.strip_prefix("%.f") {
+            fixed.extend(['%', '.', digit, 'f']);
+            (found, rest) = (true, after);
+        } else {
+            // Copy `%` with the next character, so `%%f` stays a literal...
+            let length = rest[1..].chars().next().map_or(1, |next| 1 + next.len_utf8());
+            fixed.push_str(&rest[..length]);
+            rest = &rest[length..];
+        }
+    }
+    fixed.push_str(rest);
+    found.then_some(fixed)
+}
+
 pub(super) fn formatted(format: &str, text: &str) -> Result<(), jiff::Error> {
     let parsed = BrokenDownTime::parse(format, text)?;
     let has_date = parsed.year().is_some()
@@ -130,7 +155,12 @@ pub(super) fn formatted(format: &str, text: &str) -> Result<(), jiff::Error> {
     if has_date && parsed.offset().is_some() {
         parsed.to_timestamp()?;
     }
-    if normalized.to_string(format)? != text {
+    // A bare `%f` or `%.f` prints no trailing zeros, so `.120` must also be tried against a fixed precision...
+    if normalized.to_string(format)? != text
+        && !(1..=9)
+            .map_while(|precision| fixed_precision(format, precision))
+            .any(|format| normalized.to_string(&format).is_ok_and(|rendered| rendered == text))
+    {
         return Err(jiff::Error::from_args(format_args!(
             "input does not match the date format exactly"
         )));

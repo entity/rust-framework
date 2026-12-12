@@ -18,9 +18,12 @@ pub(super) type Sections = TypeMap;
 static DEFAULT_CONFIG: LazyLock<Arc<Config>> = LazyLock::new(Arc::default);
 
 /// Returns the configuration of the application handling a request, or a default
-/// configuration when the request's extensions don't hold one.
-pub fn config_of(extensions: &http::Extensions) -> &Arc<Config> {
-    extensions.get::<Arc<Config>>().unwrap_or(&DEFAULT_CONFIG)
+/// configuration when neither the request's extensions nor the active context hold one.
+pub fn config_of(extensions: &http::Extensions) -> Arc<Config> {
+    crate::context::from_request_or_context(extensions, |context| {
+        Arc::clone(crate::context::Internals::config(context))
+    })
+    .unwrap_or_else(|| Arc::clone(&DEFAULT_CONFIG))
 }
 
 /// A config section, taken as a handler argument.
@@ -72,7 +75,7 @@ where
     type Rejection = Error;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        Self::of(config_of(&parts.extensions))
+        Self::of(&config_of(&parts.extensions))
     }
 }
 

@@ -261,29 +261,29 @@ pub fn command_span(context: &Context) -> tracing::Span {
 pub trait CommandResult: sealed::Result {
     /// Normalize a handler's return value into a numeric exit status.
     #[doc(hidden)]
-    fn into_result(self) -> Result<u8>;
+    fn __into_result(self) -> Result<u8>;
 }
 
 impl CommandResult for () {
-    fn into_result(self) -> Result<u8> {
+    fn __into_result(self) -> Result<u8> {
         Ok(0)
     }
 }
 
 impl CommandResult for u8 {
-    fn into_result(self) -> Result<u8> {
+    fn __into_result(self) -> Result<u8> {
         Ok(self)
     }
 }
 
 impl CommandResult for Result<()> {
-    fn into_result(self) -> Result<u8> {
+    fn __into_result(self) -> Result<u8> {
         self.map(|()| 0)
     }
 }
 
 impl CommandResult for Result<u8> {
-    fn into_result(self) -> Result<u8> {
+    fn __into_result(self) -> Result<u8> {
         self
     }
 }
@@ -403,17 +403,14 @@ impl Commands {
         self
     }
 
-    fn listing(&self) -> clap::builder::StyledStr {
+    fn listing(&self, colors: Colors, heading: clap::builder::styling::Style) -> clap::builder::StyledStr {
         let mut commands: Vec<_> = self
             .registered
             .values()
             .map(|command| &command.definition)
             .filter(|command| !command.is_hide_set())
             .collect();
-        commands.sort_by_key(|command| {
-            let name = command.get_name();
-            (name.split_once(':').map_or("", |(namespace, _)| namespace), name)
-        });
+        commands.sort_by_key(|command| (namespace(command.get_name()), command.get_name()));
 
         let width = commands
             .iter()
@@ -422,14 +419,13 @@ impl Commands {
             .unwrap_or(0)
             // Line descriptions up with the global options above, whose widest is `-n, --no-interaction`...
             .max("-n, --no-interaction".len());
-        let heading = clap::builder::styling::Style::new().bold();
-        let literal = Tone::Accent.clap(Colors::stdout());
+        let literal = Tone::Accent.clap(colors);
         let mut listing = format!("{heading}Commands:{heading:#}\n");
         let mut previous_namespace = "";
 
         for command in commands {
             let name = command.get_name();
-            let namespace = name.split_once(':').map_or("", |(namespace, _)| namespace);
+            let namespace = namespace(name);
             if namespace != previous_namespace {
                 let _ = writeln!(listing, "\n{heading} {namespace}{heading:#}");
                 previous_namespace = namespace;
@@ -448,6 +444,11 @@ impl Commands {
 
         listing.into()
     }
+}
+
+/// A command's first namespace, such as `cache` for `cache:clear`, or nothing for a bare command.
+fn namespace(name: &str) -> &str {
+    name.split_once(':').map_or("", |(namespace, _)| namespace)
 }
 
 /// What Laravel's own crates validate and execute on [`Commands`].
@@ -497,7 +498,7 @@ impl CommandsInternals for Commands {
             .help_template(format!(
                 "{{name}} {{version}}\n\n{{usage-heading}} {{usage}}\n\n{heading}Options:{heading:#}\n{{options}}{{after-help}}"
             ))
-            .after_help(self.listing())
+            .after_help(self.listing(colors, heading))
             .disable_help_subcommand(true)
             .subcommand_required(true)
             .args(arguments::global_options())
@@ -524,7 +525,7 @@ impl CommandsInternals for Commands {
             }
         }
 
-        // Clap reports an invalid definition by panicking.
+        // Clap reports an invalid definition by panicking...
         for command in self.registered.values() {
             let name = command.definition.get_name();
             catch_quietly(|| command.definition.clone().debug_assert())
@@ -545,10 +546,10 @@ impl CommandsInternals for Commands {
                 Ok(matches)
             }
         });
+        let bin_name = root.get_bin_name().unwrap_or("app");
         let mut matches = match parsed {
             Ok(matches) => matches,
             Err(error) => {
-                let bin_name = root.get_bin_name().unwrap_or("app");
                 return Ok(arguments::render_parse_error(
                     error,
                     &definition,
@@ -567,7 +568,7 @@ impl CommandsInternals for Commands {
 
         let (name, matches) = matches.remove_subcommand().expect("a subcommand is required");
         let registered = &self.registered[&name];
-        let mut definition = definition.bin_name(root.get_bin_name().unwrap_or("app"));
+        let mut definition = definition.bin_name(bin_name);
         definition.build();
 
         let context = Context::expect("console command execution");
@@ -585,6 +586,8 @@ impl CommandsInternals for Commands {
                 "command",
                 command = %name,
                 otel.name = %name,
+                sentry.name = %name,
+                sentry.op = "console.command",
                 otel.status_code = tracing::field::Empty,
                 process.exit.code = tracing::field::Empty,
             );

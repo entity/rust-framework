@@ -38,16 +38,21 @@ use crate::http::{Middleware, Next, Request, Response};
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SecurityHeaders;
 
-impl Middleware for SecurityHeaders {
-    async fn handle(&self, request: Request, next: Next) -> Result<Response> {
-        let mut response = next.run(request).await;
-        let headers = response.headers_mut();
+impl SecurityHeaders {
+    pub(crate) fn apply(headers: &mut http::HeaderMap) {
         headers
             .entry(header::X_FRAME_OPTIONS)
             .or_insert(HeaderValue::from_static("SAMEORIGIN"));
         headers
             .entry(header::X_CONTENT_TYPE_OPTIONS)
             .or_insert(HeaderValue::from_static("nosniff"));
+    }
+}
+
+impl Middleware for SecurityHeaders {
+    async fn handle(&self, request: Request, next: Next) -> Result<Response> {
+        let mut response = next.run(request).await;
+        Self::apply(response.headers_mut());
 
         Ok(response)
     }

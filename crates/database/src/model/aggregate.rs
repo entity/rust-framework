@@ -9,13 +9,13 @@ use serde::de::DeserializeOwned;
 use super::ComparableTo;
 use super::loaded::Aggregates;
 use crate::Result;
-use crate::db::{AnyRow, Condition, Decode, Direction, Expr, IntoExpr, Order};
+use crate::db::{Condition, Decode, Direction, Expr, IntoExpr, Order, Row};
 use crate::numeric::Decimal;
 use crate::time::Timestamp;
 use crate::time::civil::{Date, DateTime, Time};
 
 /// The alias of the computed value in the query that `with_count` and its relatives run.
-const AGGREGATE: &str = "laravel_aggregate";
+pub(super) const AGGREGATE: &str = "laravel_aggregate";
 
 /// The number of a model's related rows, such as `User::posts.count()`, which a query computes
 /// for each row it reads.
@@ -232,9 +232,9 @@ pub enum Aggregate {
         /// The column's name, without its table.
         name: &'static str,
         column: Expr,
-        /// Decodes the value from a parent's grouped row, or from `None` when the parent has no
-        /// related rows.
-        decode: fn(Option<&AnyRow>) -> Result<serde_json::Value>,
+        /// Decodes the value from a parent's aggregate row under the given alias, or from `None`
+        /// when the parent has no related rows.
+        decode: fn(Option<&Row>, &str) -> Result<serde_json::Value>,
     },
 }
 
@@ -267,19 +267,42 @@ impl Aggregate {
         }
     }
 
-    /// Returns the value to select from each parent's related rows, under the alias
-    /// [`AGGREGATE`].
-    pub(super) fn select(&self) -> crate::db::Selection {
-        let value = match self {
-            Self::Count | Self::Exists => crate::db::col("*").count(),
+    /// Returns the aggregate expression computed over a parent's related rows.
+    pub(super) fn expr(&self) -> Expr {
+        match self {
+            Self::Count => crate::db::col("*").count(),
+            Self::Exists => crate::db::col("*").count().gt(0).into_expr(),
             Self::Column { function, column, .. } => match function {
                 Function::Sum => column.clone().sum(),
                 Function::Max => column.clone().max(),
                 Function::Min => column.clone().min(),
                 Function::Avg => column.clone().avg(),
             },
-        };
-        value.alias(AGGREGATE)
+        }
+    }
+
+    /// Returns the value to select from each parent's related rows, under the alias
+    /// [`AGGREGATE`].
+    pub(super) fn select(&self) -> crate::db::Selection {
+        self.expr().alias(AGGREGATE)
+    }
+
+    /// Returns the column and ordering direction for a `max` or `min` aggregate, or `None` for any
+    /// other aggregate.
+    pub(super) fn extreme_column(&self) -> Option<(&Expr, Direction)> {
+        match self {
+            Self::Column {
+                function: Function::Max,
+                column,
+                ..
+            } => Some((column, Direction::Desc)),
+            Self::Column {
+                function: Function::Min,
+                column,
+                ..
+            } => Some((column, Direction::Asc)),
+            _ => None,
+        }
     }
 
     /// Returns whether `aggregates` already hold the value that this aggregate computes.
@@ -291,16 +314,42 @@ impl Aggregate {
         }
     }
 
+    /// Returns whether `self` and `other` populate the same aggregate slot on a relation field.
+    pub(super) fn same_slot(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Count, Self::Count) | (Self::Exists, Self::Exists) => true,
+            (
+                Self::Column {
+                    function: a, name: an, ..
+                },
+                Self::Column {
+                    function: b, name: bn, ..
+                },
+            ) => a == b && an == bn,
+            _ => false,
+        }
+    }
+
+    /// Puts a known `exists` boolean directly into `aggregates`.
+    pub(super) fn put_exists(aggregates: &mut Aggregates, exists: bool) {
+        aggregates.exists = Some(exists);
+    }
+
     /// Puts the value computed for one parent into its relation field. The `row` is the parent's
-    /// grouped row, or `None` when the parent has no related rows.
-    pub(super) fn put(&self, aggregates: &mut Aggregates, row: Option<&AnyRow>) -> Result<()> {
-        let count = || -> Result<u64> { row.map_or(Ok(0), |row| row.try_get(AGGREGATE)) };
+    /// aggregate row, or `None` when the parent has no related rows.
+    pub(super) fn put(&self, aggregates: &mut Aggregates, row: Option<&Row>) -> Result<()> {
+        self.put_from(aggregates, row, AGGREGATE)
+    }
+
+    /// Like [`Self::put`], reading the computed column under `alias`.
+    pub(super) fn put_from(&self, aggregates: &mut Aggregates, row: Option<&Row>, alias: &str) -> Result<()> {
+        let count = || -> Result<u64> { row.map_or(Ok(0), |row| row.try_get(alias)) };
         match self {
             Self::Count => aggregates.count = Some(count()?),
-            Self::Exists => aggregates.exists = Some(count()? > 0),
+            Self::Exists => aggregates.exists = Some(row.map_or(Ok(false), |row| row.try_get(alias))?),
             Self::Column {
                 function, name, decode, ..
-            } => aggregates.set_value(*function, name, decode(row)?),
+            } => aggregates.set_value(*function, name, decode(row, alias)?),
         }
 
         Ok(())
@@ -308,18 +357,18 @@ impl Aggregate {
 }
 
 /// Decodes a sum. The sum is 0 when no row has a value, rather than SQL's NULL.
-fn decode_sum<S: Decode + Serialize + Default>(row: Option<&AnyRow>) -> Result<serde_json::Value> {
+fn decode_sum<S: Decode + Serialize + Default>(row: Option<&Row>, alias: &str) -> Result<serde_json::Value> {
     let sum = match row {
-        Some(row) => row.try_get::<Option<S>>(AGGREGATE)?.unwrap_or_default(),
+        Some(row) => row.try_get::<Option<S>>(alias)?.unwrap_or_default(),
         None => S::default(),
     };
     Ok(serde_json::to_value(sum)?)
 }
 
 /// Decodes a maximum, minimum, or average. The value is null when no row has a value.
-fn decode_value<V: Decode + Serialize>(row: Option<&AnyRow>) -> Result<serde_json::Value> {
+fn decode_value<V: Decode + Serialize>(row: Option<&Row>, alias: &str) -> Result<serde_json::Value> {
     let value = match row {
-        Some(row) => row.try_get::<Option<V>>(AGGREGATE)?,
+        Some(row) => row.try_get::<Option<V>>(alias)?,
         None => None,
     };
     Ok(serde_json::to_value(value)?)

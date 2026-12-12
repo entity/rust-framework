@@ -202,7 +202,7 @@ impl Arguments {
         ident: &syn::Ident,
         input: ParseStream<'_>,
         target: Target<'_>,
-    ) -> syn::Result<(TokenStream, Vec<Vec<syn::Ident>>)> {
+    ) -> syn::Result<TokenStream> {
         let rule = quote!(::laravel::validation::Rule);
         let usage = |span| syn::Error::new(span, self.usage(&ident.to_string()));
         let fix = |error: syn::Error| usage(error.span());
@@ -210,7 +210,6 @@ impl Arguments {
             .cursor()
             .group(proc_macro2::Delimiter::Parenthesis)
             .map_or_else(|| input.span(), |(_, group, _)| group.join());
-        let mut refs = Vec::new();
         let tokens = match (self, Shape::parse(input)?) {
             (Self::Bare, Shape::Bare) => quote!(#rule::#ident()),
             (Self::Bare, _) => return Err(usage(span)),
@@ -293,7 +292,6 @@ impl Arguments {
                     return Err(usage(span));
                 }
                 let resolved = reference(&other, target.fields)?;
-                refs.push(other);
                 quote!(#rule::#ident(#resolved))
             }
             (Self::References, Shape::Listed(content)) => {
@@ -311,7 +309,6 @@ impl Arguments {
                     .iter()
                     .map(|other| reference(other, target.fields))
                     .collect::<syn::Result<Vec<_>>>()?;
-                refs.extend(others);
                 quote!(#rule::#ident([#(#resolved),*]))
             }
             (Self::Choices, Shape::Listed(content)) => {
@@ -334,7 +331,6 @@ impl Arguments {
                     return Err(usage(span));
                 }
                 let resolved = reference(&other, target.fields)?;
-                refs.push(other);
                 quote!(#rule::#ident(#resolved, #value))
             }
             (Self::Values, Shape::Listed(content)) => {
@@ -381,8 +377,8 @@ impl Arguments {
                     return Err(usage(span));
                 }
                 let ty = target.ty;
-                // The constructors record their caller, so spanning them with the rule's name points
-                // database errors at the field's attribute rather than the derive.
+                // The constructors record their caller, so spanning them with the rule's name points...
+                // database errors at the field's attribute rather than the derive...
                 let at = ident.span();
                 let lookup = match (table, typed) {
                     (Some(table), _) => {
@@ -476,7 +472,7 @@ impl Arguments {
             },
             _ => return Err(usage(ident.span())),
         };
-        Ok((tokens, refs))
+        Ok(tokens)
     }
 }
 

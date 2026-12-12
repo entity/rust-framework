@@ -110,14 +110,16 @@ impl Pages {
         let mut problems = Vec::new();
         for (kind, page) in self.marked() {
             let uris: Vec<&str> = routes.uris_of(page.handler).collect();
-            let (parameters, example) = kind.parameters();
-            let missing = parameters
-                .iter()
-                .find(|name| !uris.iter().all(|uri| uri.contains(&format!("{{{name}}}"))));
-
             if uris.is_empty() {
                 problems.push(format!("{}, but no route uses it", page.describe(kind)));
-            } else if let Some(name) = missing {
+                continue;
+            }
+
+            let (parameters, example) = kind.parameters();
+            if let Some(name) = parameters
+                .iter()
+                .find(|name| uris.iter().any(|uri| !uri.contains(&format!("{{{name}}}"))))
+            {
                 problems.push(format!(
                     "{}, so its route needs the `{{{name}}}` parameter, as in `{example}`",
                     page.describe(kind)

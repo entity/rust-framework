@@ -385,7 +385,7 @@ impl SessionStore for MemoryStore {
     }
 }
 
-pub trait ErasedStore: Send + Sync {
+pub(super) trait ErasedStore: Send + Sync {
     fn read<'a>(&'a self, id: &'a str, lifetime: Duration) -> BoxFuture<'a, Result<Option<String>>>;
     fn write<'a>(
         &'a self,

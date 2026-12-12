@@ -1,4 +1,5 @@
 use std::future::{Future, IntoFuture};
+use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::panic::Location;
 use std::pin::Pin;
@@ -382,7 +383,7 @@ impl TestRequest {
     /// # }
     /// ```
     pub fn acting_as<U: crate::auth::Authenticatable>(mut self, user: &U) -> Self {
-        crate::auth::RequestUser::insert(&mut self.extensions, user.clone());
+        crate::auth::RequestUser::acting_as(&mut self.extensions, user.clone());
         self
     }
 
@@ -523,9 +524,9 @@ impl TestRequest {
         let mut body = Vec::new();
         for (name, value) in fields {
             let name = escape_name(&name);
-            body.extend_from_slice(
-                format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n")
-                    .as_bytes(),
+            let _ = write!(
+                body,
+                "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
             );
         }
         for (name, attachment) in std::mem::take(&mut self.attachments) {
@@ -540,16 +541,14 @@ impl TestRequest {
                         .unwrap_or_default();
                     panic!("{error}: {reason}\n\nat {}", self.location)
                 });
-            body.extend_from_slice(
-                format!(
-                    "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{file_name}\"\r\nContent-Type: {content_type}\r\n\r\n"
-                )
-                .as_bytes(),
+            let _ = write!(
+                body,
+                "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{file_name}\"\r\nContent-Type: {content_type}\r\n\r\n"
             );
             body.extend_from_slice(&contents);
             body.extend_from_slice(b"\r\n");
         }
-        body.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
+        let _ = write!(body, "--{BOUNDARY}--\r\n");
 
         self.body = body.into();
         self.headers.insert(
@@ -560,7 +559,10 @@ impl TestRequest {
 
     async fn send(mut self) -> TestResponse {
         if let Err(error) = self.application.boot().await {
-            panic!("the application failed to boot: {error}\n\nat {}", self.location);
+            panic!("{error}\n\nat {}", self.location);
+        }
+        if let Err(problems) = self.application.check_auth_pages() {
+            panic!("{problems}");
         }
 
         if !self.attachments.is_empty() {
@@ -627,10 +629,6 @@ impl TestRequest {
             request.extensions_mut().insert(SessionSeed(values));
         }
         request.extensions_mut().insert(self.plaintext_cookies());
-
-        if let Err(problems) = self.application.check_auth_pages() {
-            panic!("{problems}");
-        }
 
         let response = self
             .application

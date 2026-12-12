@@ -499,7 +499,7 @@ async fn missing_services_fail_the_job_naming_it() {
 #[cfg(feature = "database")]
 pub(crate) mod database {
     use laravel::config::database::ConnectionConfig;
-    use laravel::db::{self, AnyConnection};
+    use laravel::db::{self, Connection};
     use serde_json::Value;
 
     use super::*;
@@ -538,7 +538,7 @@ pub(crate) mod database {
         created_at: laravel::time::Timestamp,
     }
 
-    async fn rows(connection: &AnyConnection) -> Vec<Row> {
+    async fn rows(connection: &Connection) -> Vec<Row> {
         connection
             .query("SELECT queue, payload, attempts, reserved_at, available_at, created_at FROM jobs ORDER BY id")
             .select_as()
@@ -749,7 +749,7 @@ pub(crate) mod database {
     #[cfg(feature = "database-sqlite")]
     #[tokio::test]
     async fn dispatch_sync_in_a_transaction_sees_its_rows() {
-        // A file and a second pooled connection, so a job outside the transaction reads the
+        // A file and a second pooled connection, so a job outside the transaction reads the...
         // committed table instead of waiting for the transaction's connection...
         let directory = crate::support::TempDir::new("dispatch-sync-transaction");
         let url = format!("sqlite://{}?mode=rwc", directory.join("podcasts.sqlite").display());

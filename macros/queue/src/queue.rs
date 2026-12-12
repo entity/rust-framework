@@ -109,7 +109,7 @@ pub(crate) fn call(
     });
     let Arguments { resolve, values, .. } = arguments(&signature.ident, types, provided, &owner, misplaced)?;
     let result = quote_spanned! {syntax::output_span(signature)=>
-        ::laravel::queue::JobResult::into_result(__laravel_output)
+        ::laravel::queue::JobResult::__into_result(__laravel_output)
     };
 
     Ok(quote! {

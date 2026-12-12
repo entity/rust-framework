@@ -290,7 +290,7 @@ impl Client {
         let url = pending.url()?;
         let mut headers = pending.headers;
         headers.entry(header::USER_AGENT).or_insert_with(|| user_agent.clone());
-        let body = Outgoing::prepare(&pending.payload, &pending.attachments, &mut headers, base_path)?;
+        let body = Outgoing::prepare(pending.payload, pending.attachments, &mut headers, base_path)?;
 
         Ok(Prepared {
             head: Request {
@@ -304,6 +304,7 @@ impl Client {
             total_timeout: pending.total_timeout,
             streaming,
             ensure_successful: pending.ensure_successful,
+            redact_url: pending.redact_url,
             retry: pending.retry,
             retry_when: pending.retry_when,
             configure_transport: pending.configure_transport,

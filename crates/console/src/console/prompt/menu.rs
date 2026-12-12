@@ -137,7 +137,7 @@ impl<T> fmt::Debug for MultiselectPrompt<'_, T> {
 }
 
 impl<'a, T: Clone + Eq + Send + 'static> ChoicePrompt<'a, T> {
-    pub(crate) fn new(console: &'a mut Console, question: String, choices: Vec<Choice<T>>) -> Self {
+    pub(super) fn new(console: &'a mut Console, question: String, choices: Vec<Choice<T>>) -> Self {
         Self {
             state: PromptState::new(console, question),
             input: Single {
@@ -205,7 +205,7 @@ impl<T: AsRef<str>> ChoicePrompt<'_, T> {
 }
 
 impl<'a, T: Clone + Eq + Send + 'static> MultiselectPrompt<'a, T> {
-    pub(crate) fn new(console: &'a mut Console, question: String, choices: Vec<Choice<T>>) -> Self {
+    pub(super) fn new(console: &'a mut Console, question: String, choices: Vec<Choice<T>>) -> Self {
         Self {
             state: PromptState::new(console, question),
             input: Multiple(Menu::new(choices)),

@@ -278,8 +278,7 @@ impl Lock {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        // A commit the callback began can outlive it, so a release after the caller stops waiting
-        // waits for that commit...
+        // Wait for any commit the callback began before releasing on drop...
         #[cfg(feature = "database")]
         let (commits, callback) = crate::db::callbacks::Commits::track(async move { callback().await });
         #[cfg(not(feature = "database"))]
@@ -336,7 +335,7 @@ struct ReleaseOnDrop<'a> {
 impl ReleaseOnDrop<'_> {
     /// Try to take the lock. The guard is armed while the store answers, since the store can take
     /// the lock before the caller stops waiting for its answer, and stays armed only if it took it.
-    /// A lock the store refused isn't released, so a later attempt with this owner keeps the lock...
+    /// A lock the store refused isn't released, so a later attempt with this owner keeps the lock.
     async fn acquire(&mut self) -> Result<bool> {
         self.armed = true;
         let taken = self.lock.acquire().await?;

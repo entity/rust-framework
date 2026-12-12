@@ -414,6 +414,24 @@ async fn distinct_compares_original_json_values_strictly_and_ignores_object_key_
             .await
             .unwrap();
     }
+    #[derive(Deserialize, Validate)]
+    #[validate(anyone)]
+    struct DistinctItems {
+        #[validate(distinct)]
+        items: Vec<Box<serde_json::value::RawValue>>,
+    }
+
+    async fn validate_raw_items(items_json: &str) -> Result<DistinctItems, laravel::validation::ValidationError> {
+        let mut request = laravel::http::Request::from_http(
+            http::Request::post("/")
+                .header("content-type", "application/json")
+                .body(laravel::axum::body::Body::from(format!(r#"{{"items":{items_json}}}"#)))
+                .unwrap(),
+        );
+        request.load_input().await.unwrap();
+        request.validate().await
+    }
+
     for text in [r#"[1.0,1.00]"#, r#"[1.00,1e0]"#, r#"[{"n":0.00},{"n":-0.0}]"#] {
         let values: Value = serde_json::from_str(text).unwrap();
         assert!(
@@ -422,17 +440,14 @@ async fn distinct_compares_original_json_values_strictly_and_ignores_object_key_
                 .await
                 .is_err()
         );
+        assert!(validate_raw_items(text).await.is_err(), "{text}");
     }
     for text in [
         r#"[1,1.00]"#,
         r#"[0.0,1e-1000]"#,
         r#"[0.10000000000000001,0.10000000000000002]"#,
     ] {
-        let values: Value = serde_json::from_str(text).unwrap();
-        rules
-            .validate(json!({"items":values}).as_object().unwrap())
-            .await
-            .unwrap();
+        validate_raw_items(text).await.unwrap();
     }
     let input = json!({"items":(0..10_000).collect::<Vec<_>>()});
     rules.validate(input.as_object().unwrap()).await.unwrap();

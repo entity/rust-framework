@@ -599,8 +599,7 @@ async fn nested_bindings_scope_through_the_filter(app: Application) -> laravel::
     app.get("/reviewers/1/cards/3").await.assert_not_found();
     app.get("/reviewers/2/cards/3").await.assert_not_found();
 
-    // `Role::members` and its filtered `Role::admins` both connect the two, and the unfiltered one
-    // scopes the binding: Taylor is a member but not an admin of `support`.
+    // `Role::members` (unfiltered) beats `Role::admins` (filtered), so Taylor binds as a member...
     app.get("/roles/2/members/1")
         .await
         .assert_ok()

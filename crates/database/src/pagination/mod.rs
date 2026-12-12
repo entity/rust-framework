@@ -174,8 +174,10 @@ impl Urls {
     }
 
     fn url(&self, page: &str) -> String {
-        let mut url = self.path.clone();
-        let mut separator = if url.contains('?') { '&' } else { '?' };
+        let fragment_start = self.path.find('#').unwrap_or(self.path.len());
+        let (base, fragment) = self.path.split_at(fragment_start);
+        let mut url = base.to_owned();
+        let mut separator = if base.contains('?') { '&' } else { '?' };
         let parameters = self.query.iter().map(|(key, value)| (key.as_str(), value.as_str()));
         for (key, value) in parameters.chain([(self.name.as_str(), page)]) {
             url.push(separator);
@@ -184,6 +186,7 @@ impl Urls {
             url.extend(utf8_percent_encode(value, QUERY_COMPONENT));
             separator = '&';
         }
+        url.push_str(fragment);
 
         url
     }

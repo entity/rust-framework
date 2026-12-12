@@ -10,7 +10,6 @@ use crate::context::Internals;
 /// A context's values, both those its log lines carry and hidden ones.
 #[derive(Debug, Clone, Default)]
 pub struct Values {
-    #[doc(hidden)]
     pub logged: Map<String, Value>,
     pub(super) hidden: Map<String, Value>,
 }
@@ -186,7 +185,7 @@ impl Context {
     }
 
     pub(super) fn change_values<R>(&self, change: impl FnOnce(&mut Values) -> R) -> R {
-        let mut values = self.state.values.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut values = self.state.cold().values.lock().unwrap_or_else(PoisonError::into_inner);
 
         change(Arc::make_mut(&mut values))
     }

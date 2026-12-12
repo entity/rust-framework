@@ -164,8 +164,8 @@ impl Element {
         }
     }
 
-    /// Appends the element's tags to `out`. A schema appends nothing, because the renderer
-    /// renders schemas and reports their problems separately.
+    /// Appends the element's tags to `out`. Invalid schemas are collected separately by the
+    /// renderer.
     pub(crate) fn tags(&self, urls: &Urls<'_>, out: &mut Vec<Tag>) {
         let key = self.key();
 

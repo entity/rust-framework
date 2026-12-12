@@ -23,6 +23,7 @@ const LAYERS: &[(&str, &[&[&str]])] = &[
         "core",
         &[
             &["str"],
+            &["enums"],
             &["type_map"],
             &["embed"],
             &["numeric"],

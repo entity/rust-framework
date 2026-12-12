@@ -130,7 +130,7 @@ impl App {
         }
         drop(locked);
 
-        // Lock the shard first, as everything else does, then check the channel is still empty
+        // Lock the shard first, as everything else does, then check the channel is still empty...
         // and wasn't already forgotten and replaced...
         let mut shard = self.channels.lock(name);
         if shard.get(name).is_some_and(|current| Arc::ptr_eq(current, channel)) && lock(channel).is_empty() {
@@ -186,28 +186,29 @@ impl App {
     pub(super) fn info(&self, channels: &[String], info: &Info) -> Map<String, Value> {
         channels
             .iter()
-            .map(|name| {
-                let details = self
-                    .with(name, |channel| channel.info(info))
-                    .unwrap_or_else(|| vacant_info(info));
-
-                (name.clone(), Value::Object(details))
-            })
+            .map(|name| (name.clone(), self.channel_info(name, info)))
             .collect()
+    }
+
+    pub(super) fn channel_info(&self, name: &str, info: &Info) -> Value {
+        let details = self
+            .with(name, |channel| channel.info(info))
+            .unwrap_or_else(|| vacant_info(info));
+        Value::Object(details)
     }
 
     /// The details of each channel with subscribers whose name starts with `prefix`.
     pub(super) fn channels(&self, prefix: &str, info: &Info) -> Map<String, Value> {
-        let mut channels = Vec::new();
+        let mut channels = Map::new();
         self.channels.for_each(|name, channel| {
             let channel = lock(channel);
             if name.starts_with(prefix) && !channel.is_empty() {
-                channels.push((name.clone(), Value::Object(channel.info(info))));
+                channels.insert(name.clone(), Value::Object(channel.info(info)));
             }
         });
-        channels.sort_by(|(a, _), (b, _)| a.cmp(b));
+        channels.sort_keys();
 
-        channels.into_iter().collect()
+        channels
     }
 
     /// The user IDs subscribed to a presence channel.

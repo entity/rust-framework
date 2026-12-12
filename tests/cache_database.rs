@@ -5,7 +5,7 @@ use laravel::cache::{self, CacheManager, Repository};
 use laravel::config::Env;
 use laravel::config::cache::DatabaseStore;
 use laravel::config::database::ConnectionConfig;
-use laravel::db::{self, AnyConnection, DatabaseManager, Driver};
+use laravel::db::{self, Connection, DatabaseManager, Driver};
 use laravel::testing::MakesConsoleRequests;
 
 use crate::cache::eventually;
@@ -14,14 +14,14 @@ use crate::support::TempDir;
 const MINUTE: Duration = Duration::from_secs(60);
 const HOUR: Duration = Duration::from_secs(60 * 60);
 
-fn time(connection: &AnyConnection) -> &'static str {
+fn time(connection: &Connection) -> &'static str {
     match connection.driver() {
         Driver::MySql | Driver::MariaDb => "DATETIME(6)",
         _ => "TIMESTAMP(6)",
     }
 }
 
-fn create_table(connection: &AnyConnection, table: &str) -> String {
+fn create_table(connection: &Connection, table: &str) -> String {
     let (key, value) = match connection.driver() {
         Driver::MySql | Driver::MariaDb => ("`key` VARCHAR(255) NOT NULL PRIMARY KEY", "`value` MEDIUMTEXT NOT NULL"),
         _ => ("\"key\" VARCHAR(255) NOT NULL PRIMARY KEY", "\"value\" TEXT NOT NULL"),
@@ -33,7 +33,7 @@ fn create_table(connection: &AnyConnection, table: &str) -> String {
     )
 }
 
-fn create_lock_table(connection: &AnyConnection, table: &str) -> String {
+fn create_lock_table(connection: &Connection, table: &str) -> String {
     let key = match connection.driver() {
         Driver::MySql | Driver::MariaDb => "`key` VARCHAR(255) NOT NULL PRIMARY KEY",
         _ => "\"key\" VARCHAR(255) NOT NULL PRIMARY KEY",
@@ -45,7 +45,7 @@ fn create_lock_table(connection: &AnyConnection, table: &str) -> String {
     )
 }
 
-async fn recreate_tables(connection: &AnyConnection, tables: &[&str]) -> laravel::Result<()> {
+async fn recreate_tables(connection: &Connection, tables: &[&str]) -> laravel::Result<()> {
     for table in tables {
         let create = if table.ends_with("_locks") {
             create_lock_table(connection, table)
@@ -54,10 +54,10 @@ async fn recreate_tables(connection: &AnyConnection, tables: &[&str]) -> laravel
         };
 
         connection
-            .query(db::sqlx::AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
+            .query(db::AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
             .statement()
             .await?;
-        connection.query(db::sqlx::AssertSqlSafe(create)).statement().await?;
+        connection.query(db::AssertSqlSafe(create)).statement().await?;
     }
 
     Ok(())
@@ -103,7 +103,7 @@ fn sqlite(directory: &TempDir) -> ConnectionConfig {
     ))
 }
 
-async fn db_connection(app: &Application) -> laravel::Result<AnyConnection> {
+async fn db_connection(app: &Application) -> laravel::Result<Connection> {
     app.resolve::<DatabaseManager>().await.default_connection()
 }
 
@@ -114,7 +114,7 @@ async fn store(app: &Application, name: &str) -> laravel::Result<Repository> {
 async fn count_rows(app: &Application, table: &str) -> laravel::Result<i64> {
     let count = db_connection(app)
         .await?
-        .query(db::sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+        .query(db::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
         .scalar::<i64>()
         .await?;
 
@@ -130,7 +130,7 @@ async fn count_expired(app: &Application, table: &str) -> laravel::Result<i64> {
         "?"
     };
     let count = connection
-        .query(db::sqlx::AssertSqlSafe(format!(
+        .query(db::AssertSqlSafe(format!(
             "SELECT COUNT(*) FROM {table} WHERE expiration <= {placeholder}"
         )))
         .bind(now)
@@ -260,9 +260,10 @@ async fn transaction_lock_contract(app: &Application) -> laravel::Result<()> {
 
 /// A counter incremented inside a transaction sees the latest value, even when another connection
 /// changed it after the transaction's snapshot. A snapshot read would retry the increment forever.
-#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
+///
 /// MariaDB 11.6+ refuses a locking read of a row changed since the transaction's snapshot, so there
 /// the transaction retries, and its second attempt reads the changed row.
+#[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
 async fn transaction_increment_contract() -> laravel::Result<()> {
     let connection = db::default_connection()?;
     let mariadb = matches!(connection.driver(), Driver::MySql | Driver::MariaDb)
@@ -521,14 +522,14 @@ async fn servers_sharing_the_tables_prune_once_per_interval() -> laravel::Result
     };
 
     connection
-        .query(db::sqlx::AssertSqlSafe(format!(
+        .query(db::AssertSqlSafe(format!(
             "INSERT INTO laravel_cache VALUES ('laravel_cache_old', '1', '{}')",
             (start + Duration::from_secs(1)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
         )))
         .statement()
         .await?;
     connection
-        .query(db::sqlx::AssertSqlSafe(format!(
+        .query(db::AssertSqlSafe(format!(
             "INSERT INTO laravel_cache_locks VALUES ('laravel:cache:prune:laravel_cache', 'elsewhere', '{}')",
             (start + HOUR).strftime("%Y-%m-%dT%H:%M:%S+00:00")
         )))

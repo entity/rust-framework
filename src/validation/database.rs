@@ -4,11 +4,12 @@ use futures_util::future::BoxFuture;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use super::messages::Message;
-use super::{DatabaseRule, Field, InputValue, Rule};
+use super::messages::{Message, MessageInternals as _};
+use super::{DatabaseRule, Field, FieldInternals as _, InputValue, Rule, RuleInternals as _};
+use crate::db::AssertSqlSafe;
 use crate::db::identifier::{is_identifier_path, quote};
-use crate::db::sqlx::AssertSqlSafe;
 use crate::db::{self, Condition, Driver, Expr, IntoCondition, IntoExpr, col};
+use crate::error::ErrorInternals as _;
 use crate::http::Request;
 use crate::model::Model;
 use crate::routing::RouteModel;
@@ -338,9 +339,7 @@ impl Lookup {
         if let Some(raw) = field.value {
             return Some((self.bind)(raw));
         }
-        laravel_http::validation::__private::decoded_input_value(field)
-            .as_ref()
-            .map(self.bind)
+        field.decoded_input_value().as_ref().map(self.bind)
     }
 
     /// The conditions of the filters that read route parameters, for this request.
@@ -403,7 +402,7 @@ impl Lookup {
     }
 }
 
-/// A column cast to text, so an ID from the request matches integer, UUID, and text keys...
+/// A column cast to text, so an ID from the request matches integer, UUID, and text keys.
 fn text(driver: Driver, column: &str) -> Expr {
     let text = match driver {
         Driver::MySql | Driver::MariaDb => "char",
@@ -656,7 +655,7 @@ impl DatabaseRule for Exists {
 impl From<Unique> for Rule {
     fn from(mut rule: Unique) -> Self {
         let message = rule.lookup.message.take();
-        let rule = Self::__database(rule);
+        let rule = Self::database(rule);
         match message {
             Some(message) => rule.message(message),
             None => rule,
@@ -667,7 +666,7 @@ impl From<Unique> for Rule {
 impl From<Exists> for Rule {
     fn from(mut rule: Exists) -> Self {
         let message = rule.0.message.take();
-        let rule = Self::__database(rule);
+        let rule = Self::database(rule);
         match message {
             Some(message) => rule.message(message),
             None => rule,

@@ -10,12 +10,10 @@ mod jinja;
 pub mod reload;
 mod routes;
 
-use crate::session::SessionInternals as _;
 use std::borrow::Cow;
 use std::panic::Location;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::http::{IntoResponse, Response};
 #[cfg(feature = "minijinja")]
 pub use minijinja;
 use serde::Serialize;
@@ -30,14 +28,14 @@ pub use self::engine::{DataLayers, Engine, Template, TemplateError};
 pub use self::finder::{ViewError, ViewFile, ViewFinder, ViewSource};
 #[cfg(feature = "minijinja")]
 pub use self::jinja::MiniJinja;
-#[cfg(feature = "minijinja")]
-pub use self::jinja::json_value;
 use crate::config::Config;
 use crate::context::{Context, Internals};
+use crate::error::ErrorInternals as _;
 use crate::error::Result;
 pub use crate::http::html::Html;
 use crate::http::response_headers::PendingHeaders;
-use crate::session::Session;
+use crate::http::{IntoResponse, Response};
+use crate::session::{Session, SessionInternals as _};
 
 /// A view to render with some data, returned from a handler or rendered with
 /// [`View::render`].
@@ -85,7 +83,7 @@ pub fn view(name: impl Into<String>, data: impl IntoViewData) -> View {
 #[track_caller]
 pub fn exists(name: &str) -> bool {
     Context::expect("laravel::view::exists()")
-        .part::<crate::view::Views>()
+        .part::<Views>()
         .finder
         .find(name)
         .is_ok()
@@ -210,7 +208,7 @@ impl View {
         request: &Map<String, Value>,
         session: Option<&Session>,
     ) -> Result<Html> {
-        let views = context.part::<crate::view::Views>();
+        let views = context.part::<Views>();
         let data = self.data.values()?;
         let (file, engine) = views.find(&self.name)?;
 
@@ -559,6 +557,12 @@ pub fn use_csp_nonce(nonce: impl Into<String>) {
 pub fn csp_nonce() -> Option<String> {
     let context = Context::expect("laravel::view::csp_nonce()");
     nonce_in(&context)
+}
+
+/// The nonce set for the current request, or `None` outside the application, such as when an error
+/// page is rendered after the request's task ended.
+pub(crate) fn current_csp_nonce() -> Option<String> {
+    Context::current().and_then(|context| nonce_in(&context))
 }
 
 fn nonce_in(context: &Context) -> Option<String> {

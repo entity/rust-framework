@@ -323,8 +323,8 @@ async fn map_limits_concurrency_preserves_order_and_avoids_head_of_line_blocking
         let now = running.fetch_add(1, Ordering::SeqCst) + 1;
         peak.fetch_max(now, Ordering::SeqCst);
 
-        // Page 1 blocks until pages 2..=7 have all finished through the remaining 2 slots,
-        // proving there is no head-of-line blocking and results still return in input order.
+        // Page 1 blocks until pages 2..=7 have all finished through the remaining 2 slots...
+        // proving there is no head-of-line blocking and results still return in input order...
         if page == 1 {
             gate.notified().await;
         } else {

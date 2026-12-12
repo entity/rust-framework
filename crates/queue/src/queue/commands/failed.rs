@@ -108,7 +108,7 @@ impl Retry {
                     continue;
                 }
             };
-            failing |= !retry_and_report(&manager, &failed, &job, console).await;
+            failing |= !report_retry(job.id, &retry_job(&manager, &failed, &job).await, console);
         }
 
         Ok(u8::from(failing))
@@ -151,15 +151,6 @@ async fn retry_from_cloud(manager: &QueueManager, url: &str, console: &mut Conso
 pub(super) async fn retry_job(manager: &QueueManager, failed: &Failed, job: &FailedJob) -> Result<()> {
     requeue(manager, &job.connection, &job.queue, &job.payload).await?;
     failed.forget(job.id).await.map(drop)
-}
-
-pub(super) async fn retry_and_report(
-    manager: &QueueManager,
-    failed: &Failed,
-    job: &FailedJob,
-    console: &mut Console,
-) -> bool {
-    report_retry(job.id, &retry_job(manager, failed, job).await, console)
 }
 
 fn report_retry(id: impl std::fmt::Display, retried: &Result<()>, console: &mut Console) -> bool {

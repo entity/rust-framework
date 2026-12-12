@@ -28,6 +28,7 @@ use axum_core::extract::FromRequestParts;
 use http::request::Parts;
 
 use crate::context::{Context, Internals};
+use crate::error::ErrorInternals as _;
 use crate::error::{Error, Result};
 
 /// Registers a singleton service: an async function as the factory of the service it returns, or
@@ -340,18 +341,25 @@ where
     type Rejection = Error;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self> {
-        let Some(services) = parts.extensions.get::<Services>() else {
+        let context = Context::current();
+        let services = if let Some(services) = parts.extensions.get::<Services>() {
+            services.clone()
+        } else if let Some(context) = &context {
+            context.services().clone()
+        } else {
             return Err(unregistered(type_name::<T>(), ""));
         };
 
-        services
-            .resolve()
-            .await
-            .map(Inject)
-            .map_err(|error| match parts.extensions.get::<RouteLocation>() {
-                Some(RouteLocation(location)) if !services.is_registered(TypeId::of::<T>()) => error.at(location),
+        services.resolve().await.map(Inject).map_err(|error| {
+            let location = context
+                .as_ref()
+                .and_then(|context| context.request()?.route_location())
+                .or_else(|| parts.extensions.get::<RouteLocation>().map(|location| location.0));
+            match location {
+                Some(location) if !services.is_registered(TypeId::of::<T>()) => error.at(location),
                 _ => error,
-            })
+            }
+        })
     }
 }
 

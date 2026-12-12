@@ -14,15 +14,17 @@ use std::any::{Any, type_name};
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::future::BoxFuture;
+use jiff::ZonedDateTimeArithmetic;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use self::guard::ErasedRequestUser;
 pub use self::guard::{Auth, Authenticated, PendingAttempt, PendingLogin};
 #[doc(hidden)]
 pub use self::guard::{AuthCache, RequestUser};
+use self::guard::{ErasedGuestUser, ErasedRequestUser};
 #[doc(hidden)]
 pub use self::middleware::unauthenticated;
 pub use self::middleware::{Authenticate, AuthenticateVia, RedirectIfAuthenticated, RequireVerifiedEmail};
@@ -38,12 +40,14 @@ pub use self::verification::__VerifiedUser;
 pub use self::verification::verify_of;
 pub use self::verification::{MustVerifyEmail, has_verified_email};
 use crate::container::{Container, Services};
+use crate::context::Internals;
 use crate::crypt::{Encrypter, hmac};
 use crate::error::Result;
-use crate::hash::PasswordHash;
+use crate::hash::{self, Password, PasswordHash};
 use crate::http::Request;
 use crate::http::identity::Identify;
 use crate::routing::{HandlerId, RouteHandler};
+pub use crate::session::USER_ID_KEY;
 pub use laravel_core::auth::RememberToken;
 /// Derives [`Authenticatable`](trait@Authenticatable) from a user's `id`, `password`, and
 /// `remember_token` fields. The trait's docs describe the field types and `#[auth(..)]` markers.
@@ -363,6 +367,33 @@ pub trait UserProvider: Send + Sync + 'static {
     /// Fails when the user can't be looked up. A missing user is `Ok(None)`.
     fn find_for_login(&self, login: &str) -> impl Future<Output = Result<Option<Self::User>>> + Send;
 
+    /// Finds the user with this email address, for password resets.
+    ///
+    /// By default, calls [`find_for_login`](Self::find_for_login) when the user type logs in by
+    /// `email` ([`Authenticatable::LOGIN_FIELD`] is `"email"`), and fails otherwise so providers
+    /// whose users log in by another field (such as `#[auth(username)]`) don't look up emails in
+    /// the wrong column.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the user can't be looked up, or when `LOGIN_FIELD` isn't `"email"` and the
+    /// provider doesn't override this method. A missing user is `Ok(None)`.
+    fn find_by_email(&self, email: &str) -> impl Future<Output = Result<Option<Self::User>>> + Send {
+        async move {
+            if Self::User::LOGIN_FIELD != "email" {
+                return Err(crate::error::fail(format!(
+                    "`{}` logs in by `{}`, not `email`, so password resets can't reuse `find_for_login`: \
+                     implement `find_by_email` in `impl UserProvider for {}`",
+                    type_name::<Self::User>(),
+                    Self::User::LOGIN_FIELD,
+                    type_name::<Self>(),
+                )));
+            }
+
+            self.find_for_login(email).await
+        }
+    }
+
     /// Stores the user's new password hash.
     ///
     /// # Errors
@@ -405,7 +436,8 @@ pub trait UserProvider: Send + Sync + 'static {
     ///
     ///     async fn mark_email_as_verified(&self, user: &User) -> laravel::Result<()> {
     ///         let id = user.id;
-    ///         db::query!("UPDATE users SET email_verified_at = CURRENT_TIMESTAMP WHERE id = {id}").update().await?;
+    ///         let now = laravel::now();
+    ///         db::query!("UPDATE users SET email_verified_at = {now} WHERE id = {id}").update().await?;
     ///         Ok(())
     ///     }
     /// }
@@ -509,6 +541,7 @@ pub trait RequestGuard: Send + Sync + 'static {
 pub struct AuthConfig {
     guard: Option<Arc<dyn ErasedGuard>>,
     marks: pages::Marks,
+    remember_for: Option<Duration>,
 }
 
 /// Resolves a guard's provider from the container.
@@ -540,6 +573,33 @@ impl AuthConfig {
         self
     }
 
+    /// Sets how long the session guard's remember cookie lasts, such as `30.days()`. The default is
+    /// 400 days, the longest that browsers allow. Once the lifetime passes, the cookie expires and
+    /// the guard no longer accepts it, so a remembered user whose session has ended has to log in
+    /// again.
+    ///
+    /// ```no_run
+    /// use laravel::time::ToSpan;
+    ///
+    /// laravel::Application::configure().with_auth(|auth, _| {
+    ///     auth.remember_for(30.days());
+    /// });
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics when `lifetime` is shorter than one second.
+    #[track_caller]
+    pub fn remember_for(&mut self, lifetime: impl Into<ZonedDateTimeArithmetic>) -> &mut Self {
+        let lifetime = crate::clock::exact_duration(lifetime);
+        assert!(
+            lifetime.as_secs() > 0,
+            "the remember cookie's lifetime must be at least a second"
+        );
+        self.remember_for = Some(lifetime);
+        self
+    }
+
     /// Adds the handlers that [`#[laravel::auth::page(..)]`](macro@page) marks in another crate,
     /// such as a package. Laravel adds the application's `app` crate itself, and adding the same
     /// crate twice has no effect.
@@ -565,20 +625,31 @@ impl AuthConfig {
     pub fn __page<H: RouteHandler<T>, T>(&mut self, kind: __PageKind, handler: H, location: &'static str) {
         self.marks.mark(kind, HandlerId::of(handler), location);
     }
+}
 
-    /// Builds the registry, along with any problems with the verification pages. Fails with the
-    /// conflicts when two handlers are marked as the same page.
-    #[doc(hidden)]
-    pub fn finish(self) -> std::result::Result<(Registry, Vec<String>), Vec<String>> {
+/// Framework-only helpers on [`AuthConfig`].
+pub trait AuthConfigInternals {
+    /// Builds the registry, along with any problems with the verification pages.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the conflicts when two handlers are marked as the same page.
+    fn finish(self) -> std::result::Result<(Registry, Vec<String>), Vec<String>>;
+}
+
+impl AuthConfigInternals for AuthConfig {
+    fn finish(self) -> std::result::Result<(Registry, Vec<String>), Vec<String>> {
         if !self.marks.conflicts.is_empty() {
             return Err(self.marks.conflicts);
         }
+
         let verifies_emails = self.guard.as_ref().is_some_and(|guard| guard.verifies_emails());
         let problems = self.marks.pages.check_verification(verifies_emails);
 
         let registry = Registry {
             guard: self.guard,
             pages: self.marks.pages,
+            remember_for: self.remember_for.unwrap_or(guard::DEFAULT_REMEMBER_LIFETIME),
         };
 
         Ok((registry, problems))
@@ -590,6 +661,7 @@ impl fmt::Debug for AuthConfig {
         f.debug_struct("AuthConfig")
             .field("session", &self.guard.as_ref().map(|guard| guard.user_type()))
             .field("pages", &self.marks.pages)
+            .field("remember_for", &self.remember_for)
             .finish()
     }
 }
@@ -598,18 +670,17 @@ impl fmt::Debug for AuthConfig {
 pub struct Registry {
     guard: Option<Arc<dyn ErasedGuard>>,
     pub pages: Pages,
+    remember_for: Duration,
 }
 
-impl std::fmt::Debug for Registry {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for Registry {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_struct("Registry").finish_non_exhaustive()
     }
 }
 
 /// The session key under which the session guard stores its logged-in user.
 pub(crate) const SESSION_KEY: &str = "_auth.web";
-
-pub use crate::session::USER_ID_KEY;
 
 impl Registry {
     fn find<U: Authenticatable>(&self) -> Option<Arc<guard::Definition<U>>> {
@@ -632,6 +703,11 @@ impl Registry {
             .as_ref()
             .ok_or_else(|| crate::error::fail("there's no session guard: register one with `with_auth`"))
     }
+
+    fn session_guard(&self, request: &Request) -> Option<&Arc<dyn ErasedGuard>> {
+        request.extension::<crate::session::Session>()?;
+        self.guard.as_ref()
+    }
 }
 
 /// The request's user is the one a request guard authenticated, or else the session guard's.
@@ -643,10 +719,7 @@ impl Identify for Registry {
             if let Some(user) = request.extension::<ErasedRequestUser>() {
                 return Ok(Some(format!("{}:{}", user.user_type, user.id)));
             }
-            if request.extension::<crate::session::Session>().is_none() {
-                return Ok(None);
-            }
-            let Some(guard) = &self.guard else {
+            let Some(guard) = self.session_guard(request) else {
                 return Ok(None);
             };
 
@@ -656,17 +729,19 @@ impl Identify for Registry {
         })
     }
 
-    fn check_password<'a>(
-        &'a self,
-        request: &'a Request,
-        password: &'a crate::hash::Password,
-    ) -> BoxFuture<'a, Result<bool>> {
+    fn check_password<'a>(&'a self, request: &'a Request, password: &'a Password) -> BoxFuture<'a, Result<bool>> {
         Box::pin(async move {
             if let Some(user) = request.extension::<ErasedRequestUser>() {
                 return Ok(match &user.password {
-                    Some(hash) => crate::hash::check(password, hash).await,
+                    Some(stored) => hash::check(password, stored).await,
                     None => false,
                 });
+            }
+            if let Some(guard) = self.session_guard(request) {
+                return guard.check_password(request, password).await;
+            }
+            if request.extension::<ErasedGuestUser>().is_some() {
+                return Ok(false);
             }
 
             self.guard()?.check_password(request, password).await
@@ -706,11 +781,7 @@ pub(crate) trait ErasedGuard: Any + Send + Sync {
     fn user_id<'a>(&'a self, request: &'a Request) -> BoxFuture<'a, Result<Option<serde_json::Value>>>;
 
     /// Whether the password matches the request's user's, as [`Auth::check_password`] checks it.
-    fn check_password<'a>(
-        &'a self,
-        request: &'a Request,
-        password: &'a crate::hash::Password,
-    ) -> BoxFuture<'a, Result<bool>>;
+    fn check_password<'a>(&'a self, request: &'a Request, password: &'a Password) -> BoxFuture<'a, Result<bool>>;
 
     /// Whether the request's user has verified their email, or `None` for a guest. Users whose type
     /// doesn't derive [`MustVerifyEmail`] count as verified.
@@ -719,12 +790,13 @@ pub(crate) trait ErasedGuard: Any + Send + Sync {
 
 /// The ID of the request's user, as JSON, and the column that holds it, for code that doesn't know
 /// the user type, such as the `unique` validation rule. The user is the one that a request guard
-/// authenticated, or else the session guard's user. When a request guard's user has the session
+/// authenticated, or else the session guard's. When a request guard's user has the session
 /// guard's user type, its ID is in that type's ID column. Other users' IDs are in `id`.
 ///
 /// # Errors
 ///
-/// Fails when no session guard is registered or resolving the authenticated user fails.
+/// Fails when neither a session guard nor an optional request guard is available, or resolving the
+/// authenticated user fails.
 #[cfg(feature = "database")]
 pub async fn user_id(request: &Request) -> Result<Option<(serde_json::Value, &'static str)>> {
     let registry = services(&request.parts().extensions)?.resolve::<Registry>().await?;
@@ -736,6 +808,12 @@ pub async fn user_id(request: &Request) -> Result<Option<(serde_json::Value, &'s
         };
 
         return Ok(Some((user.id.clone(), column)));
+    }
+    if let Some(guard) = registry.session_guard(request) {
+        return Ok(guard.user_id(request).await?.map(|id| (id, guard.id_column())));
+    }
+    if request.extension::<ErasedGuestUser>().is_some() {
+        return Ok(None);
     }
 
     let guard = registry.guard()?;
@@ -758,10 +836,9 @@ pub async fn __authenticated(request: &Request) -> Result<bool> {
 ///
 /// # Errors
 ///
-/// Fails when the request extensions don't carry the application's services.
-pub fn services(extensions: &http::Extensions) -> Result<&Services> {
-    extensions
-        .get::<Services>()
+/// Fails when neither the request extensions nor the active context carry the application's services.
+pub fn services(extensions: &http::Extensions) -> Result<Services> {
+    crate::context::from_request_or_context(extensions, |context| context.services().clone())
         .ok_or_else(|| crate::error::fail("authentication needs the application's services"))
 }
 
@@ -785,6 +862,7 @@ fn provider<P: UserProvider>(services: Services) -> BoxFuture<'static, Result<Ar
 pub trait Provider<U: Authenticatable>: Send + Sync {
     fn find<'a>(&'a self, id: &'a U::Id) -> BoxFuture<'a, Result<Option<U>>>;
     fn find_for_login<'a>(&'a self, login: &'a str) -> BoxFuture<'a, Result<Option<U>>>;
+    fn find_by_email<'a>(&'a self, email: &'a str) -> BoxFuture<'a, Result<Option<U>>>;
     fn update_password<'a>(&'a self, user: &'a U, password: &'a PasswordHash) -> BoxFuture<'a, Result<()>>;
     fn update_remember_token<'a>(&'a self, user: &'a U, token: &'a str) -> BoxFuture<'a, Result<()>>;
     fn mark_email_as_verified<'a>(&'a self, user: &'a U) -> BoxFuture<'a, Result<()>>;
@@ -797,6 +875,10 @@ impl<P: UserProvider> Provider<P::User> for P {
 
     fn find_for_login<'a>(&'a self, login: &'a str) -> BoxFuture<'a, Result<Option<P::User>>> {
         Box::pin(UserProvider::find_for_login(self, login))
+    }
+
+    fn find_by_email<'a>(&'a self, email: &'a str) -> BoxFuture<'a, Result<Option<P::User>>> {
+        Box::pin(UserProvider::find_by_email(self, email))
     }
 
     fn update_password<'a>(&'a self, user: &'a P::User, password: &'a PasswordHash) -> BoxFuture<'a, Result<()>> {
@@ -826,6 +908,9 @@ pub mod __private {
     pub trait DerivedAuthenticatable {
         /// The field that a login form's username matches, such as `email`, if the user has one.
         const USERNAME: Option<&'static str>;
+
+        /// The field that holds the user's email address, if the user has one.
+        const EMAIL: Option<&'static str>;
 
         fn set_password(&mut self, password: PasswordHash);
 

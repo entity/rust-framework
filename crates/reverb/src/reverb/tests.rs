@@ -413,7 +413,7 @@ async fn members_churning_on_a_channel_keep_one_consistent_member_list() {
             }
             browser.send(subscribe).await;
 
-            // The member list this subscription received, then each join and leave after it, must
+            // The member list this subscription received, then each join and leave after it, must...
             // add up without a member arriving twice or leaving without having arrived...
             let mut subscriptions = 0;
             let mut members: std::collections::BTreeSet<u64> = loop {
@@ -461,7 +461,7 @@ async fn members_churning_on_a_channel_keep_one_consistent_member_list() {
         .await;
     assert_eq!(users["users"].as_array().unwrap().len(), 8);
 
-    // Every member is subscribed to the channel the application publishes to, rather than to one
+    // Every member is subscribed to the channel the application publishes to, rather than to one...
     // the server forgot as it emptied...
     let (status, _) = server
         .publish(json!({ "name": "Ping", "channel": "presence-churn", "data": "{}" }))
@@ -475,7 +475,7 @@ async fn members_churning_on_a_channel_keep_one_consistent_member_list() {
 #[tokio::test]
 async fn a_connection_that_stops_reading_doesnt_hold_up_the_others() {
     let server = Server::start(|_| {}).await;
-    // The stalled browser's socket takes only a few kilobytes, so the server's writes to it soon
+    // The stalled browser's socket takes only a few kilobytes, so the server's writes to it soon...
     // have to wait...
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
     socket.set_recv_buffer_size(4096).unwrap();

@@ -52,7 +52,9 @@ pub struct App {
     pub base_path: PathBuf,
     /// Whether the application runs on [Laravel Cloud](https://cloud.laravel.com), which sets
     /// `LARAVEL_CLOUD=1`. When it does, the application trusts Laravel Cloud's load balancers as
-    /// proxies, unless the application configures its own trusted proxies.
+    /// proxies, unless the application configures its own trusted proxies. It also trusts every
+    /// host that Laravel Cloud routes to it, unless the application configures its own trusted
+    /// hosts.
     #[env("LARAVEL_CLOUD", default = false)]
     pub laravel_cloud: bool,
 }

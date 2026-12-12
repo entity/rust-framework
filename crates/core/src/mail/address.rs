@@ -59,21 +59,20 @@ impl Address {
     pub fn name(&self) -> Option<&str> {
         self.name.as_deref()
     }
+}
 
-    /// The address with an international domain in its ASCII form, as `user@xn--bcher-kva.de`,
-    /// which providers and MIME headers accept.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn into_ascii(mut self) -> Self {
-        if let Some((local, domain)) = self.email.rsplit_once('@')
-            && let Ok(ascii) = idna::domain_to_ascii(domain)
-            && ascii != domain
-        {
-            self.email = format!("{local}@{ascii}");
-        }
-
-        self
+/// The address with an international domain in its ASCII form, as `user@xn--bcher-kva.de`,
+/// which providers and MIME headers accept.
+#[must_use]
+pub fn into_ascii(mut address: Address) -> Address {
+    if let Some((local, domain)) = address.email.rsplit_once('@')
+        && let Ok(ascii) = idna::domain_to_ascii(domain)
+        && ascii != domain
+    {
+        address.email = format!("{local}@{ascii}");
     }
+
+    address
 }
 
 /// Formats the address as a header value, such as `Taylor Otwell <taylor@laravel.com>`.

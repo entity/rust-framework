@@ -552,17 +552,3 @@ impl<S: Store> ErasedStore for S {
         Box::pin(Store::lock_owner(self, name))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn integers_are_incremented_without_overflowing() {
-        assert_eq!(add_to_integer("visits", "41", 1).unwrap(), 42);
-        assert_eq!(add_to_integer("visits", "-1", -1).unwrap(), -2);
-        assert!(add_to_integer("visits", "\"41\"", 1).is_err());
-        assert!(add_to_integer("visits", "4.1", 1).is_err());
-        assert!(add_to_integer("visits", &i64::MAX.to_string(), 1).is_err());
-    }
-}

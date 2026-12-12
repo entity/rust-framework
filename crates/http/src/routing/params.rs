@@ -6,6 +6,7 @@ use serde::de::DeserializeOwned;
 
 use super::CurrentRoute;
 use super::params_de::Parameters;
+use crate::error::ErrorInternals as _;
 use crate::error::{Error, abort};
 
 /// A handler argument that parses the route's domain and path parameters into `T`.
@@ -49,15 +50,13 @@ where
     type Rejection = Error;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        let route = parts
-            .extensions
-            .get::<CurrentRoute>()
-            .ok_or_else(|| crate::error::fail("`Params` can only be extracted for a route's handler"))?;
-
-        parse(route.params(), |error| {
-            format!("the route's parameters don't fit the handler's `Params`: {error}")
+        CurrentRoute::with_from_parts(parts, |route| {
+            parse(route.params(), |error| {
+                format!("the route's parameters don't fit the handler's `Params`: {error}")
+            })
+            .map(Self)
         })
-        .map(Self)
+        .ok_or_else(|| crate::error::fail("`Params` can only be extracted for a route's handler"))?
     }
 }
 

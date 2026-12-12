@@ -14,6 +14,7 @@ use laravel::db::{self, col};
 use laravel::http::client::{self, Request};
 use laravel::http::{Json, Request as HttpRequest};
 use laravel::model::{BelongsTo, create, model, update};
+use laravel::numeric::Decimal;
 use laravel::search::{self, Searchable};
 use laravel::str::Uuid;
 use laravel::testing::prelude::*;
@@ -78,6 +79,18 @@ pub struct Ticket {
 }
 
 impl Searchable for Ticket {}
+
+/// A model with a `Decimal` price, as the database guide recommends for money.
+#[model(searchable)]
+pub struct Product {
+    pub id: i64,
+    #[search]
+    pub name: String,
+    #[search(filterable, sortable)]
+    pub price: Decimal,
+}
+
+impl Searchable for Product {}
 
 /// A filter on a UUID key takes a `Uuid`, which every engine compares with the key its index keeps.
 async fn tickets_filter_on_their_keys() -> laravel::Result<()> {
@@ -154,6 +167,19 @@ struct ArticleSearch {
     published: Option<String>,
 }
 
+async fn create_articles() -> laravel::Result<()> {
+    db::default_connection()?
+        .schema()
+        .create("articles", |table| {
+            table.id();
+            table.string("title");
+            table.text("body");
+            table.boolean("published");
+            table.big_integer("rank");
+        })
+        .await
+}
+
 async fn app_on(connection: ConnectionConfig, search: SearchConfig) -> Application {
     let app = Application::configure()
         .replace_env(Env::default())
@@ -200,16 +226,7 @@ async fn app_on(connection: ConnectionConfig, search: SearchConfig) -> Applicati
                 table.string("name");
             })
             .await?;
-        connection
-            .schema()
-            .create("articles", |table| {
-                table.id();
-                table.string("title");
-                table.text("body");
-                table.boolean("published");
-                table.big_integer("rank");
-            })
-            .await?;
+        create_articles().await?;
         connection
             .schema()
             .create("tickets", |table| {
@@ -329,8 +346,8 @@ async fn meilisearch_writes_searches_and_derives_settings_from_the_marks() {
                 "meili.test/indexes/articles",
                 client::sequence().push(404).push(json!({ "uid": "articles" })),
             )
-            // A new index's settings, the answer to the update, then the settings after it, in
-            // Meilisearch's own order.
+            // A new index's settings, the answer to the update, then the settings after it, in...
+            // Meilisearch's own order...
             .with(
                 "meili.test/indexes/articles/settings",
                 client::sequence()
@@ -371,7 +388,7 @@ async fn meilisearch_writes_searches_and_derives_settings_from_the_marks() {
             .options(json!({ "matchingStrategy": "all" }))
             .get()
             .await?;
-        // The engine's order holds, and 99, whose row is gone, is dropped.
+        // The engine's order holds, and 99, whose row is gone, is dropped...
         assert_eq!(titles(&found), ["Go concurrency", "Rust for web developers"]);
         let page = Article::search("rust").paginate(2).await?;
         assert_eq!(page.total(), 3);
@@ -380,7 +397,6 @@ async fn meilisearch_writes_searches_and_derives_settings_from_the_marks() {
             .await
             .assert_successful()
             .assert_error_output_contains("Index `articles` synced.");
-        // Running it again sends the settings again.
         app.command("search:index Article")
             .await
             .assert_successful()
@@ -491,7 +507,7 @@ async fn meilisearch_sets_up_its_own_embedder_once() {
                         "embedders": {},
                     }))
                     .push(json!({ "taskUid": 2 }))
-                    // Meilisearch masks the key and adds the defaults Laravel leaves out.
+                    // Meilisearch masks the key and adds the defaults Laravel leaves out...
                     .push(json!({
                         "searchableAttributes": ["title", "body"],
                         "filterableAttributes": ["id", "published", "rank"],
@@ -511,7 +527,6 @@ async fn meilisearch_sets_up_its_own_embedder_once() {
             .with("meili.test/tasks/2", json!({ "uid": 2, "status": "succeeded" }))
             .prevent_stray_requests();
 
-        // Each run sends the settings.
         app.command("search:index Article")
             .await
             .assert_successful()
@@ -631,9 +646,19 @@ async fn meilisearch_quotes_text_and_returns_the_raw_response() {
              `filterable` to the `#[search(..)]` of `Article`'s `title` field"
         );
 
-        // Meilisearch keeps the key sortable, so ordering by it needs no mark.
+        // Meilisearch keeps the key sortable, so ordering by it needs no mark...
         Article::search("rust").order_by(Article::id.desc()).raw().await?;
         assert_eq!(http.sent()[1].json::<Value>()?["sort"], json!(["id:desc"]));
+
+        Article::search("rust")
+            .filter(col("rank").is_null())
+            .filter(col("published").is_not_null())
+            .raw()
+            .await?;
+        assert_eq!(
+            http.sent()[2].json::<Value>()?["filter"],
+            json!("rank IS NULL AND published IS NOT NULL")
+        );
         Ok::<_, laravel::Error>(())
     })
     .await
@@ -667,6 +692,62 @@ async fn a_failed_search_points_at_the_line_that_ran_it() {
                 "{error}"
             );
         }
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_decimal_field_is_indexed_filtered_and_sorted_as_a_number() {
+    let directory = crate::support::TempDir::new("search-decimal");
+    let app = app(&directory, typesense()).await;
+    app.scope(async || {
+        db::default_connection()?
+            .schema()
+            .create("products", |table| {
+                table.id();
+                table.string("name");
+                table.decimal("price", 8, 2);
+            })
+            .await?;
+        let http = client::fake()
+            .with(
+                "typesense.test:8108/collections/products/documents/import*",
+                client::sequence()
+                    .push(404)
+                    .push(client::response().body("{\"success\":true}\n")),
+            )
+            .with(
+                "typesense.test:8108/collections/products/documents/search*",
+                json!({ "hits": [{ "document": { "id": "1" } }], "found": 1 }),
+            )
+            .with("*", json!({}))
+            .prevent_stray_requests();
+
+        create!(Product {
+            name: "Desk lamp",
+            price: "19.99".parse::<Decimal>()?
+        })
+        .await?;
+        let found = Product::search("lamp")
+            .filter(Product::price.le(Decimal::from(25)))
+            .order_by(Product::price.asc())
+            .keys()
+            .await?;
+        assert_eq!(found, [1]);
+
+        let sent = http.sent();
+        let fields = &sent[1].json::<Value>()?["fields"];
+        assert_eq!(
+            fields[1],
+            json!({ "name": "price", "type": "float", "facet": true, "optional": false, "sort": true })
+        );
+        let line: Value = serde_json::from_slice(sent[2].body().strip_suffix(b"\n").unwrap())?;
+        assert_eq!(line, json!({ "id": "1", "name": "Desk lamp", "price": 19.99 }));
+        let search = query(&sent[3]);
+        assert_eq!(search["filter_by"], "price:<=25.0");
+        assert_eq!(search["sort_by"], "price:asc");
         Ok::<_, laravel::Error>(())
     })
     .await
@@ -767,7 +848,7 @@ async fn typesense_creates_the_collection_on_the_first_write_and_reads_text_keys
         );
         assert_eq!(http.sent().len(), 4, "the refused search sent nothing");
 
-        // Blank terms match every document, which Typesense asks for with `*`.
+        // Blank terms match every document, which Typesense asks for with `*`...
         Article::search(" ").keys().await?;
         assert_eq!(query(&http.sent()[4])["q"], "*");
         Ok::<_, laravel::Error>(())
@@ -775,7 +856,7 @@ async fn typesense_creates_the_collection_on_the_first_write_and_reads_text_keys
     .await
     .unwrap();
 
-    // Flushing deletes the documents and keeps the collection and its fields.
+    // Flushing deletes the documents and keeps the collection and its fields...
     let http = app
         .scope(async || {
             client::fake()
@@ -825,7 +906,7 @@ async fn turbopuffer_ranks_by_weighted_bm25_and_orders_only_a_search_without_ter
             .await?;
         assert_eq!(titles(page.items()), ["Rust for web developers", "Go concurrency"]);
         assert_eq!(page.total(), 2);
-        // Only a page reads the total, so `keys` sends no count query.
+        // Only a page reads the total, so `keys` sends no count query...
         assert_eq!(Article::search("rust").keys().await?, [1, 2]);
         let error = Article::search("rust").order_by(Article::rank.asc()).get().await.unwrap_err();
         assert_eq!(
@@ -833,8 +914,8 @@ async fn turbopuffer_ranks_by_weighted_bm25_and_orders_only_a_search_without_ter
             "Turbopuffer can't order a search of `Article` with terms: it ranks it by its text's BM25 score or by \
              one attribute, not both; remove `order_by`, or search without terms"
         );
-        // A search without terms ranks by one attribute, the key by default, and counts every row
-        // that passes the filters.
+        // A search without terms ranks by one attribute, the key by default, and counts every row...
+        // that passes the filters...
         Article::search(" ").order_by(Article::rank.desc()).paginate(2).await?;
         Article::search("").keys().await?;
         let error = Article::search("")
@@ -911,9 +992,9 @@ async fn search_index_creates_missing_indexes_and_sends_the_settings() {
     let typesense = app(&directory, typesense()).await;
     typesense
         .scope(async || {
-            // `rank` lost its `sort`, `published` is missing, and `legacy` is a field no mark
-            // names any more. The documents already in the collection lack `published`, so it's
-            // added as optional.
+            // `rank` lost its `sort`, `published` is missing, and `legacy` is a field no mark...
+            // names any more. The documents already in the collection lack `published`, so it's...
+            // added as optional...
             let fields = json!([
                 { "name": "title", "type": "string", "facet": false, "optional": false, "sort": false },
                 { "name": "body", "type": "string", "facet": false, "optional": false, "sort": false },
@@ -1171,7 +1252,7 @@ mod meaning {
         .await;
         app.scope(async || {
             let rules = json!(["words", "typo", "proximity", "attributeRank", "sort", "wordPosition", "exactness"]);
-            // A new index's ranking rules, and the task of an update.
+            // A new index's ranking rules, and the task of an update...
             let settings = |rules: Value| {
                 move |request: &Request| match request.method().as_str() {
                     "GET" => json!({ "rankingRules": rules }),
@@ -1179,8 +1260,8 @@ mod meaning {
                 }
             };
             let http = client::fake()
-                // Meilisearch answers every search of the memos with its own order, and a
-                // filtered one with the desserts.
+                // Meilisearch answers every search of the memos with its own order, and a...
+                // filtered one with the desserts...
                 .with("meili.test/indexes/memos/search", |request: &Request| {
                     if request.json::<Value>().unwrap().get("filter").is_some() {
                         json!({ "hits": [{ "id": 3 }, { "id": 2 }] })
@@ -1201,8 +1282,8 @@ mod meaning {
                 .prevent_stray_requests();
 
             seed_memos().await?;
-            // Meilisearch reads a userProvided embedder's vectors from `_vectors`, and a memo without
-            // text has a `null` one.
+            // Meilisearch reads a userProvided embedder's vectors from `_vectors`, and a memo without...
+            // text has a `null` one...
             let upserts = sent_to(&http, "POST /indexes/memos/documents");
             assert_eq!(
                 upserts[0].json::<Value>()?,
@@ -1216,8 +1297,8 @@ mod meaning {
             );
             assert_eq!(upserts[4].json::<Value>()?[0]["_vectors"], json!({ "embedding": null }));
 
-            // A semantic search keeps Meilisearch's order, and sends a ranking score threshold
-            // only when the search sets one.
+            // A semantic search keeps Meilisearch's order, and sends a ranking score threshold...
+            // only when the search sets one...
             let found = Memo::search("pasta").semantic().limit(10).get().await?;
             assert_eq!(
                 memo_titles(&found),
@@ -1235,7 +1316,7 @@ mod meaning {
                 })
             );
 
-            // A hybrid search is one search whose semantic ratio is the semantic weight's share.
+            // A hybrid search is one search whose semantic ratio is the semantic weight's share...
             let fused = Memo::search("pasta")
                 .hybrid()
                 .weights(1.0, 3.0)
@@ -1256,13 +1337,12 @@ mod meaning {
                 })
             );
 
-            // `raw` is Meilisearch's one answer.
             assert_eq!(
                 Memo::search("pasta").hybrid().raw().await?["hits"],
                 json!([{ "id": 1 }, { "id": 3 }, { "id": 2 }])
             );
 
-            // Articles declare no embeddings, so Meilisearch embeds the terms with its own embedder.
+            // Articles declare no embeddings, so Meilisearch embeds the terms with its own embedder...
             let found = Article::search("rust").semantic().min_similarity(0.5).limit(10).get().await?;
             assert_eq!(titles(&found), ["Go concurrency", "Rust for web developers"]);
             assert_eq!(
@@ -1289,7 +1369,7 @@ mod meaning {
                     "embedders": { "embedding": { "source": "userProvided", "dimensions": 4 } },
                 })
             );
-            // `MEILISEARCH_EMBEDDER` names an embedder that the index's settings already have.
+            // `MEILISEARCH_EMBEDDER` names an embedder that the index's settings already have...
             let articles = sent_to(&http, "PATCH /indexes/articles/settings")[0].json::<Value>()?;
             assert_eq!(articles["embedders"], Value::Null, "{articles}");
             Ok::<_, laravel::Error>(())
@@ -1304,11 +1384,8 @@ mod meaning {
         let app = app(
             "search_typesense_meaning",
             EngineConfig::Typesense(TypesenseEngine {
-                host: "typesense.test".into(),
-                port: 8108,
-                protocol: "http".into(),
-                api_key: Some("xyz".into()),
                 embedding_model: Some("ts/all-MiniLM-L12-v2".into()),
+                ..typesense_settings()
             }),
         )
         .await;
@@ -1345,7 +1422,7 @@ mod meaning {
                 .prevent_stray_requests();
 
             seed_memos().await?;
-            // Typesense rejects a `null` vector, so the memo without text has no `embedding` field.
+            // Typesense rejects a `null` vector, so the memo without text has no `embedding` field...
             let lines: Vec<Value> = sent_to(&http, "POST /collections/memos/documents/import")
                 .iter()
                 .map(|request| serde_json::from_slice(request.body().strip_suffix(b"\n").unwrap()).unwrap())
@@ -1355,13 +1432,12 @@ mod meaning {
                 lines[4],
                 json!({ "id": "5", "title": " ", "body": "", "category": "dinner" })
             );
-            // An upsert without a vector keeps the old one in Typesense's vector index, so the
-            // memo is deleted before it's imported.
+            // An upsert without a vector keeps the old one in Typesense's vector index, so the...
+            // memo is deleted before it's imported...
             let deletes = sent_to(&http, "DELETE /collections/memos/documents");
             assert_eq!(deletes.len(), 1);
             assert_eq!(query(&deletes[0]), BTreeMap::from([("filter_by".into(), "id:=[`5`]".into())]));
 
-            // Laravel keeps Typesense's order.
             let found = Memo::search("pasta").semantic().limit(10).get().await?;
             assert_eq!(memo_titles(&found), ["How I make carbonara", "Spaghetti for dessert"]);
             let fused = Memo::search("pasta")
@@ -1372,14 +1448,14 @@ mod meaning {
                 .keys()
                 .await?;
             assert_eq!(fused, [1, 3]);
-            // Articles declare no embeddings, so Typesense embeds them and the terms with
-            // `TYPESENSE_EMBEDDING_MODEL`.
+            // Articles declare no embeddings, so Typesense embeds them and the terms with...
+            // `TYPESENSE_EMBEDDING_MODEL`...
             let found = Article::search("rust").semantic().limit(10).get().await?;
             assert_eq!(titles(&found), ["Go concurrency", "Rust for web developers"]);
             Article::search("rust").hybrid().limit(10).get().await?;
 
-            // Each search is one page of one multi-search. A hybrid search's `vector_query` holds
-            // the semantic weight's share as `alpha`, and Typesense fuses the rankings itself.
+            // Each search is one page of one multi-search. A hybrid search's `vector_query` holds...
+            // the semantic weight's share as `alpha`, and Typesense fuses the rankings itself...
             let searches: Vec<Value> = sent_to(&http, "POST /multi_search")
                 .iter()
                 .map(|request| request.json::<Value>().unwrap()["searches"].clone())
@@ -1476,10 +1552,8 @@ mod meaning {
         let app = app(
             "search_turbopuffer_meaning",
             EngineConfig::Turbopuffer(TurbopufferEngine {
-                api_key: Some("tpuf".into()),
-                region: "gcp-us-central1".into(),
-                base_url: None,
                 embedding_model: Some("openai/text-embedding-3-small".into()),
+                ..turbopuffer_settings()
             }),
         )
         .await;
@@ -1500,7 +1574,7 @@ mod meaning {
                             if body.get("aggregate_by").is_some() {
                                 json!({ "aggregations": { "count": 4 } })
                             } else if body.get("queries").is_some() {
-                                // Reciprocal rank fusion answers with one list.
+                                // Reciprocal rank fusion answers with one list...
                                 json!({ "results": [{ "rows": [{ "id": 3 }, { "id": 2 }] }] })
                             } else {
                                 json!({ "rows": neighbors })
@@ -1524,8 +1598,8 @@ mod meaning {
 
         app.scope(async || {
             seed_memos().await?;
-            // Every row of a namespace with a vector attribute needs a vector, so the memo without
-            // text gets a zero vector, which ranks last by meaning.
+            // Every row of a namespace with a vector attribute needs a vector, so the memo without...
+            // text gets a zero vector, which ranks last by meaning...
             let schema = json!({
                 "id": "uint",
                 "title": { "type": "string", "full_text_search": true, "filterable": false },
@@ -1563,7 +1637,6 @@ mod meaning {
                 })
             );
 
-            // Laravel keeps Turbopuffer's order.
             let found = Memo::search("pasta").semantic().limit(10).get().await?;
             assert_eq!(
                 memo_titles(&found),
@@ -1607,7 +1680,7 @@ mod meaning {
                 ]
             );
 
-            // Turbopuffer has no similarity cutoff, so `min_similarity` fails before a request.
+            // Turbopuffer has no similarity cutoff, so `min_similarity` fails before a request...
             let message = "Turbopuffer has no similarity cutoff, so a search of namespace `memos` can't use \
                            `min_similarity`; remove `min_similarity`, or use another engine";
             let error = Memo::search("pasta").semantic().min_similarity(0.75).get().await.unwrap_err();
@@ -1616,8 +1689,8 @@ mod meaning {
             assert_eq!(error.to_string(), message);
             assert_eq!(sent_to(&http, "POST /v2/namespaces/memos/query").len(), queries.len());
 
-            // Articles declare no embeddings, so Turbopuffer embeds their text fields, joined, and
-            // the terms with `TURBOPUFFER_EMBEDDING_MODEL`.
+            // Articles declare no embeddings, so Turbopuffer embeds their text fields, joined, and...
+            // the terms with `TURBOPUFFER_EMBEDDING_MODEL`...
             create!(Article {
                 title: "Turbopuffer notes",
                 body: "Namespaces",
@@ -1635,7 +1708,7 @@ mod meaning {
                 json!({ "type": "string", "embed": "openai/text-embedding-3-small", "filterable": false })
             );
             assert_eq!(write["distance_metric"], "cosine_distance");
-            // Turbopuffer refuses an empty `embedding_input`, so a post without text sends a space.
+            // Turbopuffer refuses an empty `embedding_input`, so a post without text sends a space...
             create!(Article {
                 title: "",
                 body: " ",
@@ -1656,7 +1729,7 @@ mod meaning {
         .await
         .unwrap();
 
-        // A text page past the first 10,000 matches is empty, sends only the count, and keeps it.
+        // A text page past the first 10,000 matches is empty, sends only the count, and keeps it...
         let before = http.sent().len();
         let page = app.get("/api/articles?q=rust&page=11").await.assert_ok().json();
         assert_eq!(
@@ -1692,16 +1765,7 @@ async fn a_failed_sync_is_reported_and_the_write_succeeds() {
         })
         .create();
     app.scope(async || {
-        db::default_connection()?
-            .schema()
-            .create("articles", |table| {
-                table.id();
-                table.string("title");
-                table.text("body");
-                table.boolean("published");
-                table.big_integer("rank");
-            })
-            .await?;
+        create_articles().await?;
         let http = client::fake().with("*", 503).prevent_stray_requests();
 
         let mut article = create!(Article {
@@ -1834,7 +1898,7 @@ async fn deleting_an_index_no_model_uses() {
             ..SearchConfig::default()
         };
         let app = app_with(&directory, search).await;
-        // `old_posts` exists, and every other index is missing.
+        // `old_posts` exists, and every other index is missing...
         let http = app
             .scope(async || {
                 client::fake()
@@ -1852,8 +1916,8 @@ async fn deleting_an_index_no_model_uses() {
         let deleted = format!("DELETE {route}");
         assert!(http.sent().iter().map(path).any(|sent| sent == deleted));
 
-        // A missing index succeeds too, whether a model uses its name or not, so the command runs
-        // again, but it doesn't claim a deletion.
+        // A missing index succeeds too, whether a model uses its name or not, so the command runs...
+        // again, but it doesn't claim a deletion...
         app.command("search:delete-index Article")
             .await
             .assert_successful()
@@ -1885,7 +1949,7 @@ async fn the_discard_engine_keeps_and_finds_nothing() {
     .await
     .unwrap();
 
-    // It keeps no indexes, so the commands that manage them say so rather than claim success.
+    // It keeps no indexes, so the commands that manage them say so rather than claim success...
     for command in [
         "search:import Article",
         "search:flush Article",
@@ -1992,20 +2056,7 @@ mod custom {
                 });
             })
             .create();
-        app.scope(async || {
-            db::default_connection()?
-                .schema()
-                .create("articles", |table| {
-                    table.id();
-                    table.string("title");
-                    table.text("body");
-                    table.boolean("published");
-                    table.big_integer("rank");
-                })
-                .await
-        })
-        .await
-        .unwrap();
+        app.scope(create_articles).await.unwrap();
 
         app
     }
@@ -2089,8 +2140,8 @@ mod custom {
             .assert_failed()
             .assert_error_output_contains("no searchable model is called `demo_`; the searchable models are `");
 
-        // An index no model uses, such as one a rename left behind, is deleted by its name, which
-        // gets the prefix unless it already has it.
+        // An index no model uses, such as one a rename left behind, is deleted by its name, which...
+        // gets the prefix unless it already has it...
         for name in ["old_articles", "demo_old_articles"] {
             app.command(&format!("search:delete-index {name}"))
                 .await
@@ -2133,7 +2184,7 @@ mod live {
 
     /// A prefix no other run shares, so a run only touches the indexes it creates.
     fn prefix() -> String {
-        format!("omega_rust_test_{}_", ulid::Ulid::new().to_string().to_lowercase())
+        format!("omega_rust_test_{}_", ulid::Ulid::generate().to_string().to_lowercase())
     }
 
     fn var(name: &str) -> String {
@@ -2150,11 +2201,6 @@ mod live {
             },
         )
         .await
-    }
-
-    /// Run `body`, then delete the `articles` index this run created, then report `body`'s failure.
-    async fn with_cleanup(app: &Application, body: impl Future<Output = laravel::Result<()>>) {
-        cleaning(app, &["Article"], body).await;
     }
 
     /// Run `body`, then delete the indexes of `models` that this run created, then report
@@ -2205,8 +2251,8 @@ mod live {
         app.command("search:import Article").await.assert_successful();
         eventually(vec![1, 2, 3], async || sorted(Article::search("rust")).await).await?;
 
-        // `title` weighs 3, so the posts with `rust` in their title rank above the one with it in
-        // its body.
+        // `title` weighs 3, so the posts with `rust` in their title rank above the one with it in...
+        // its body...
         let ranked = keys(Article::search("rust")).await?;
         assert_eq!(ranked.last(), Some(&2), "{ranked:?}");
         assert_eq!(
@@ -2222,7 +2268,7 @@ mod live {
             .await?,
             [1, 3]
         );
-        // As in SQL, `is_in` an empty list matches nothing, and `is_not_in` one matches everything.
+        // As in SQL, `is_in` an empty list matches nothing, and `is_not_in` one matches everything...
         let none = Vec::<i64>::new;
         assert_eq!(
             sorted(Article::search("rust").filter(Article::rank.is_in(none()))).await?,
@@ -2258,11 +2304,11 @@ mod live {
         let page = Article::search("rust").paginate(2).await?;
         assert_eq!((page.items().len(), page.total()), (2, 3));
         assert!(Article::search("kubernetes").get().await?.is_empty());
-        // A search without terms finds every indexed post, and counts them.
+        // A search without terms finds every indexed post, and counts them...
         assert_eq!(sorted(Article::search("")).await?, [1, 2, 3]);
         let everything = Article::search("").paginate(2).await?;
         assert_eq!((everything.items().len(), everything.total()), (2, 3));
-        // Every engine matches the last word as a prefix, and counts the rows it finds.
+        // Every engine matches the last word as a prefix, and counts the rows it finds...
         assert_eq!(keys(Article::search("concurr")).await?, [2]);
         assert_eq!(Article::search("concurr").paginate(10).await?.total(), 1);
 
@@ -2327,7 +2373,7 @@ mod live {
         cleaning(&app, &["Article", "Ticket"], async {
             exercise(&app, true).await?;
             tickets(&app).await?;
-            // `options` reaches the request, and `raw` returns Meilisearch's whole response.
+            // `options` reaches the request, and `raw` returns Meilisearch's whole response...
             app.command("search:import Article").await.assert_successful();
             eventually(vec![1, 2], async || sorted(Article::search("rust")).await).await?;
             let raw = Article::search("rust")
@@ -2341,8 +2387,8 @@ mod live {
             );
             assert!(raw["hits"][0]["_rankingScore"].is_number(), "{raw}");
 
-            // Posts that tie on the order come newest key first, as on the `database` engine,
-            // though the older one matches `rust` in its title.
+            // Posts that tie on the order come newest key first, as on the `database` engine,...
+            // though the older one matches `rust` in its title...
             let mut second = Article::find(2).await?.expect("the second post exists");
             update!(second { rank: 30 }).await?;
             let tied = || Article::search("rust").order_by(Article::rank.asc());
@@ -2371,8 +2417,8 @@ mod live {
                 let page = app.get(url).await.assert_ok().json();
                 (page["total"].clone(), page["data"].as_array().map(Vec::len))
             };
-            // The seeded posts and the 1,001 archived ones are 1,004, and two of the seeded ones
-            // are published, so the last of the 1,003 published posts is past the first 1,000.
+            // The seeded posts and the 1,001 archived ones are 1,004, and two of the seeded ones...
+            // are published, so the last of the 1,003 published posts is past the first 1,000...
             let thousandth = "/api/articles/one?published=1&order=1&page=1000";
             eventually(Some(1), async || Ok(page(thousandth).await.1)).await?;
             let last = "/api/articles/one?published=1&order=1&page=1003";
@@ -2406,7 +2452,7 @@ mod live {
         cleaning(&app, &["Article", "Ticket"], async {
             exercise(&app, true).await?;
             tickets(&app).await?;
-            // Running it again on a collection that exists changes nothing.
+            // Running it again on a collection that exists changes nothing...
             app.command("search:index Article").await.assert_successful();
             Ok(())
         })
@@ -2455,7 +2501,7 @@ mod live {
             app.command("search:index Memo").await.assert_successful();
             crate::search_semantic::seed_memos().await?;
 
-            // Without `min_similarity`, each engine ranks every memo by similarity.
+            // Without `min_similarity`, each engine ranks every memo by similarity...
             let pasta = || Memo::search("pasta");
             eventually(
                 names([
@@ -2471,8 +2517,8 @@ mod live {
                 memo_titles(pasta().semantic().filter(Memo::category.eq("dessert"))).await
             })
             .await?;
-            // The spaghetti's text says pasta, and the carbonara means it most, so they lead each
-            // engine's merge, in the engine's own order.
+            // The spaghetti's text says pasta, and the carbonara means it most, so they lead each...
+            // engine's merge, in the engine's own order...
             let mut found = memo_titles(pasta().hybrid()).await?;
             eprintln!("the hybrid search for pasta found {found:?}");
             found.truncate(2);
@@ -2484,8 +2530,8 @@ mod live {
                 (json!(4), json!("Spaghetti for dessert"))
             );
 
-            // The twin embeds as the spaghetti does, `[2, 2, 0, 1]`, so the two tie in the engine's
-            // own order.
+            // The twin embeds as the spaghetti does, `[2, 2, 0, 1]`, so the two tie in the engine's...
+            // own order...
             create!(Memo {
                 title: "Spaghetti dessert again",
                 body: "Pasta with chocolate.",
@@ -2507,9 +2553,9 @@ mod live {
             )
             .await?;
 
-            // The carbonara means pasta most, until its text is blanked. It then has no embedding,
-            // and a search without terms still lists it. Meilisearch and Turbopuffer rank it last
-            // by meaning, and Typesense leaves it out.
+            // The carbonara means pasta most, until its text is blanked. It then has no embedding,...
+            // and a search without terms still lists it. Meilisearch and Turbopuffer rank it last...
+            // by meaning, and Typesense leaves it out...
             let mut carbonara = Memo::query()
                 .filter(Memo::title.eq("How I make carbonara"))
                 .first()
@@ -2572,7 +2618,7 @@ mod live {
     async fn search_articles_natively(engine: EngineConfig, prefix: &str, prepare: impl AsyncFnOnce(&Application)) {
         let directory = crate::support::TempDir::new("search-live-native");
         let app = live_app(&directory, engine, prefix).await;
-        with_cleanup(&app, async {
+        cleaning(&app, &["Article"], async {
             app.command("search:index Article").await.assert_successful();
             prepare(&app).await;
             for (title, body, published, rank) in [
@@ -2605,8 +2651,8 @@ mod live {
                 Ok((count, found))
             })
             .await?;
-            // Hello World neither says carbonara nor means it, so it comes last. Each engine merges
-            // the two rankings itself, so the order of the other three is its own.
+            // Hello World neither says carbonara nor means it, so it comes last. Each engine merges...
+            // the two rankings itself, so the order of the other three is its own...
             let found = Article::search("carbonara").hybrid().get().await?;
             eprintln!("the hybrid search for carbonara found {:?}", titles(&found));
             let mut found = titles(&found);
@@ -2677,7 +2723,7 @@ mod live {
             model: "BAAI/bge-small-en-v1.5".into(),
         }));
         search_articles_natively(engine, &prefix(), async |app: &Application| {
-            // The embedder is already set up, so Meilisearch doesn't embed the index again.
+            // The embedder is already set up, so Meilisearch doesn't embed the index again...
             app.command("search:index Article")
                 .await
                 .assert_successful()

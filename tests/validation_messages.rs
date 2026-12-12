@@ -533,17 +533,31 @@ async fn child_condition_labels_and_nested_positions_use_the_declaring_scope() {
 
 #[tokio::test]
 async fn builtin_messages_display_typed_values_like_classic() {
-    let rules = Rules::new()
-        .field("mode", [Rule::decimal(2)])
-        .field("threshold", [Rule::gt("mode")])
-        .field("name", [Rule::required_if("mode", 1.0)])
-        .field("address", [Rule::required_unless("mode", Value::Null)])
-        .field(
-            "roles",
-            [Rule::doesnt_contain([Value::Null, json!(["admin"]), json!(true)])],
-        );
-    let input = serde_json::from_str::<Value>(r#"{"mode":1.00,"threshold":1,"roles":[null]}"#).unwrap();
-    let errors = rules.validate(input.as_object().unwrap()).await.unwrap_err();
+    #[derive(Debug, Deserialize, Validate)]
+    #[validate(anyone)]
+    struct TypedDisplay {
+        #[validate(decimal(2))]
+        mode: f64,
+        #[validate(gt(mode))]
+        threshold: i64,
+        #[validate(required_if(mode, 1.0))]
+        name: Option<String>,
+        #[validate(required_unless(mode, Value::Null))]
+        address: Option<String>,
+        #[validate(doesnt_contain(Value::Null, json!(["admin"]), true))]
+        roles: Vec<Value>,
+    }
+
+    let mut request = laravel::http::Request::from_http(
+        http::Request::post("/")
+            .header("content-type", "application/json")
+            .body(laravel::axum::body::Body::from(
+                r#"{"mode":1.00,"threshold":1,"roles":[null]}"#,
+            ))
+            .unwrap(),
+    );
+    request.load_input().await.unwrap();
+    let errors = request.validate::<TypedDisplay>().await.unwrap_err();
     assert_eq!(
         serde_json::to_value(errors.invalid()).unwrap(),
         json!({
@@ -561,11 +575,9 @@ async fn builtin_messages_display_typed_values_like_classic() {
         ("0.0001", "0.0001"),
         ("0.00001", "1.0E-5"),
         ("1.234567890123456", "1.2345678901235"),
-        ("-0", "0"),
         ("-0.0", "-0"),
         ("9223372036854775807", "9223372036854775807"),
         ("18446744073709551615", "1.844674407371E+19"),
-        ("1e999", "INF"),
         (r#""1.00""#, "1.00"),
         ("false", "false"),
         ("{}", "array"),
@@ -581,6 +593,31 @@ async fn builtin_messages_display_typed_values_like_classic() {
             [format!(
                 "The values field must not contain any of the following: {display}."
             )],
+            "{raw}"
+        );
+    }
+
+    #[derive(Debug, Deserialize, Validate)]
+    #[validate(anyone)]
+    struct RawNumberDisplay {
+        other: Box<serde_json::value::RawValue>,
+        #[validate(gt(other))]
+        value: i64,
+    }
+    for (raw, display) in [("-0", "0"), ("1e999", "INF")] {
+        let mut request = laravel::http::Request::from_http(
+            http::Request::post("/")
+                .header("content-type", "application/json")
+                .body(laravel::axum::body::Body::from(format!(
+                    r#"{{"other":{raw},"value":0}}"#
+                )))
+                .unwrap(),
+        );
+        request.load_input().await.unwrap();
+        let errors = request.validate::<RawNumberDisplay>().await.unwrap_err();
+        assert_eq!(
+            errors.invalid().errors()["value"],
+            [format!("The value field must be greater than {display}.")],
             "{raw}"
         );
     }

@@ -1,16 +1,14 @@
-use crate::console::ConsoleInternals as _;
 use std::collections::BTreeMap;
 
 use comfy_table::Cell;
 use jiff::{SignedDuration, Timestamp};
 
 use super::advance::{self, now};
-use super::store::{Entry, Filter, RunRecord};
-use super::store::{EntryStatus, Kind};
+use super::store::{Entry, EntryStatus, Filter, Kind, RunRecord};
 use super::{Manager, RunId, Status};
 use crate::Result;
 use crate::console::theme::{Tone, elapsed, type_label};
-use crate::console::{Commands, Console, clap};
+use crate::console::{Commands, Console, ConsoleInternals as _, clap};
 use crate::context::{Context, Internals};
 
 pub fn register(commands: &mut Commands) {
@@ -323,6 +321,7 @@ struct Cancel {
 impl Cancel {
     async fn handle(self, console: &mut Console) -> Result<u8> {
         let context = Context::expect("a workflow command");
+        let store = store()?;
         let mut failing = false;
         let ids = if self.ids.is_empty() {
             if self.select.is_empty() {
@@ -337,13 +336,7 @@ impl Cancel {
                     "a run that has completed, failed, or been cancelled can't be cancelled",
                 ));
             }
-            let ids: Vec<RunId> = store()?
-                .list(self.select.filter())
-                .await?
-                .into_iter()
-                .filter(|run| !run.status.has_ended())
-                .map(|run| run.id)
-                .collect();
+            let ids = select_unfinished(&*store, self.select.filter()).await?;
             if ids.is_empty() {
                 console.info("No unfinished workflow runs found.");
                 return Ok(0);
@@ -383,7 +376,7 @@ impl Cancel {
                 continue;
             }
             failing = true;
-            if store()?.find(id).await?.is_some() {
+            if store.find(id).await?.is_some() {
                 console.error(format!("workflow run `{id}` has already ended"));
             } else {
                 console.error(missing(&id.to_string()));
@@ -392,6 +385,27 @@ impl Cancel {
 
         Ok(u8::from(failing))
     }
+}
+
+async fn select_unfinished(store: &dyn super::ErasedStore, filter: Filter) -> Result<Vec<RunId>> {
+    let statuses = match filter.status {
+        Some(status) => vec![status],
+        None => vec![Status::Pending, Status::Running, Status::Waiting],
+    };
+    let mut runs = Vec::new();
+    for status in statuses {
+        runs.extend(
+            store
+                .list(Filter {
+                    status: Some(status),
+                    ..filter.clone()
+                })
+                .await?,
+        );
+    }
+    runs.sort_by_key(|run| std::cmp::Reverse(run.id));
+
+    Ok(runs.into_iter().take(filter.limit).map(|run| run.id).collect())
 }
 
 /// Wake overdue workflow runs.

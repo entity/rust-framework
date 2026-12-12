@@ -333,7 +333,7 @@ mod sqs {
             .behavior_version(BehaviorVersion::latest())
             .http_client(
                 aws_smithy_http_client::Builder::new()
-                    .tls_provider(Provider::Rustls(CryptoMode::Ring))
+                    .tls_provider(Provider::Rustls(CryptoMode::AwsLc))
                     .build_https(),
             )
             .region(Region::new("us-east-1"))
@@ -679,7 +679,7 @@ mod sqs {
             "the job due in an hour waits for another 15 minutes"
         );
 
-        app.command("queue:clear").await.assert_successful();
+        app.command("queue:clear --force").await.assert_successful();
         assert_eq!(
             count(&client, &url, QueueAttributeName::ApproximateNumberOfMessagesDelayed).await,
             0

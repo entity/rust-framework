@@ -18,7 +18,7 @@ fn a_feature_enables_itself_in_every_internal_crate_that_has_it() {
         for (feature, enables) in &package.features {
             for (rename, dependency) in &package.internal {
                 let forwarded = format!("{rename}/{feature}");
-                // An optional crate takes the feature with `rename?/feature`, which doesn't enable the crate itself.
+                // An optional crate takes the feature with `rename?/feature`, which doesn't enable the crate itself...
                 let optional = format!("{rename}?/{feature}");
                 if workspace.packages[dependency].features.contains_key(feature)
                     && !enables.contains(&forwarded)
@@ -283,20 +283,20 @@ fn packages_depend_only_on_the_packages_the_graph_lists() {
 /// function beside the type. A member that a macro's output names starts with `__` and isn't
 /// counted.
 const FRAMEWORK_ONLY_MEMBERS: &[(&str, usize)] = &[
-    ("cache", 4),
+    ("cache", 0),
     ("client", 5),
-    ("console", 7),
-    ("core", 20),
-    ("database", 31),
-    ("events", 6),
-    ("feature", 3),
-    ("http", 27),
-    ("notifications", 4),
-    ("queue", 16),
+    ("console", 4),
+    ("core", 3),
+    ("database", 11),
+    ("events", 0),
+    ("feature", 0),
+    ("http", 17),
+    ("notifications", 0),
+    ("queue", 3),
     ("redis", 0),
-    ("schedule", 1),
+    ("schedule", 0),
     ("search", 0),
-    ("workflow", 3),
+    ("workflow", 0),
 ];
 
 #[test]
@@ -348,7 +348,7 @@ fn framework_only_members(directory: &Path) -> Vec<String> {
         let source = std::fs::read_to_string(&path).expect("a source file");
         let lines: Vec<&str> = source.lines().collect();
         for (index, line) in lines.iter().enumerate() {
-            // A member is indented. An item of the crate isn't, and the facade decides who sees it.
+            // A member is indented. An item of the crate isn't, and the facade decides who sees it...
             if line.trim() != "#[doc(hidden)]" || !line.starts_with(' ') {
                 continue;
             }

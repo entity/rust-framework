@@ -26,10 +26,17 @@ use super::database::drop_all;
 use super::schema_dump::{SchemaDumps, SchemaFile};
 use super::{Migrations, Migrator};
 use crate::Result;
+#[cfg(feature = "database-mysql")]
+use crate::config::database::MySqlOptions;
+#[cfg(feature = "database-postgres")]
+use crate::config::database::PostgresOptions;
 use crate::config::database::Source;
+#[cfg(feature = "database-sqlite")]
+use crate::config::database::SqliteOptions;
+use crate::db::driver::{DatabaseError, DriverOptions};
 use crate::db::pools::Mode;
 use crate::db::seeders::{self, __Seeder};
-use crate::db::{AnyConnection, Backend, DatabaseManager, Entry};
+use crate::db::{Connection, DatabaseManager, Entry};
 
 /// Registered by [`ApplicationBuilder::refresh_database`], so the database provider refreshes the
 /// database when the application boots.
@@ -109,13 +116,20 @@ pub async fn refresh(
     });
     let entries: Vec<_> = {
         let registry = manager.registry.lock().unwrap_or_else(PoisonError::into_inner);
-        registry.connections.values().cloned().collect()
+        registry
+            .connections
+            .values()
+            .filter_map(|item| match item {
+                crate::db::Registered::Ready(entry) => Some(Arc::clone(entry)),
+                crate::db::Registered::Unsupported { .. } => None,
+            })
+            .collect()
     };
     for entry in entries {
         entry.connect_with(refresh.mode(&entry.name));
     }
 
-    let connection = AnyConnection::new(Arc::clone(&entry))?;
+    let connection = Connection::new(Arc::clone(&entry));
     let Some(slot) = &refresh.slot else {
         build(&connection, &target).await?;
         manager.add_seeded(run_seed(seed).await?);
@@ -127,7 +141,7 @@ pub async fn refresh(
         return Ok(());
     }
 
-    // Rebuild outside the test's transaction, once the claim's has rolled back.
+    // Rebuild outside the test's transaction, once the claim's has rolled back...
     let unpinned = Mode::Test {
         database: Some(Arc::clone(&slot.source)),
         pinned: false,
@@ -154,7 +168,7 @@ struct Build<'a> {
 }
 
 /// Load the schema dump into a new database, then run the pending migrations.
-async fn build(connection: &AnyConnection, build: &Build<'_>) -> Result<()> {
+async fn build(connection: &Connection, build: &Build<'_>) -> Result<()> {
     let migrator = Migrator {
         connection: connection.clone(),
         migrations: build.migrations,
@@ -205,7 +219,7 @@ fn fnv1a(bytes: impl IntoIterator<Item = u8>) -> u64 {
 /// fingerprint row. Returns `None` without a matching row, or when the database reports that it or
 /// the table doesn't exist, so the slot needs rebuilding. Errors reaching the server, such as a
 /// timeout, are the test's to report.
-async fn claim(connection: &AnyConnection, fingerprint: &str) -> Result<Option<BTreeSet<String>>> {
+async fn claim(connection: &Connection, fingerprint: &str) -> Result<Option<BTreeSet<String>>> {
     let seeded = crate::db::query!(
         connection,
         "SELECT seeded FROM refreshed_database WHERE fingerprint = {fingerprint}"
@@ -217,8 +231,8 @@ async fn claim(connection: &AnyConnection, fingerprint: &str) -> Result<Option<B
         Ok(None) => return Ok(None),
         Err(error)
             if error
-                .downcast_ref::<sqlx::Error>()
-                .is_some_and(|error| error.as_database_error().is_some()) =>
+                .downcast_ref::<DatabaseError>()
+                .is_some_and(|error| error.as_server_error().is_some()) =>
         {
             return Ok(None);
         }
@@ -248,7 +262,7 @@ async fn claim(connection: &AnyConnection, fingerprint: &str) -> Result<Option<B
 )]
 async fn rebuild(
     manager: &DatabaseManager,
-    connection: &AnyConnection,
+    connection: &Connection,
     build: &Build<'_>,
     fingerprint: &str,
     seed: Option<&__Seeder>,
@@ -282,7 +296,15 @@ async fn rebuild(
 /// A database that one test uses at a time, held by a lock on a file in the temporary directory.
 struct Slot {
     source: Arc<Source>,
-    _lock: File,
+    lock: File,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        // Explicit `LOCK_UN` releases the `flock` even while a sibling thread's `fork()` holds a...
+        // duplicate descriptor before `execve()`...
+        let _ = self.lock.unlock();
+    }
 }
 
 impl Slot {
@@ -310,7 +332,7 @@ impl Slot {
                 Ok(()) => {
                     return Ok(Some(Self {
                         source: Arc::new(database.slot(&suffix)),
-                        _lock: file,
+                        lock: file,
                     }));
                 }
                 Err(TryLockError::WouldBlock) => {}
@@ -324,11 +346,11 @@ impl Slot {
 /// The database a connection's slots are numbered copies of.
 enum Database {
     #[cfg(feature = "database-postgres")]
-    Postgres(sqlx::postgres::PgConnectOptions, String),
+    Postgres(PostgresOptions, String),
     #[cfg(feature = "database-mysql")]
-    MySql(sqlx::mysql::MySqlConnectOptions, String),
+    MySql(MySqlOptions, bool, String),
     #[cfg(feature = "database-sqlite")]
-    Sqlite(sqlx::sqlite::SqliteConnectOptions, std::path::PathBuf),
+    Sqlite(SqliteOptions, std::path::PathBuf),
 }
 
 impl Database {
@@ -336,31 +358,30 @@ impl Database {
     /// move tests to another server.
     fn of(entry: &Entry) -> Result<Self> {
         let source = &entry.config.source;
+        #[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
         let unnamed = || {
             crate::error::fail(format!(
                 "database connection `{}` doesn't name a database to test with",
                 entry.name
             ))
         };
-        #[cfg(feature = "database-postgres")]
-        if sqlx::Postgres::accepts(source) {
-            let options = sqlx::Postgres::options(source, &entry.base_path, None)?;
-            let name = options.get_database().ok_or_else(unnamed)?.to_owned();
-            return Ok(Self::Postgres(options, name));
+        match DriverOptions::resolve(source, &entry.base_path, None)? {
+            #[cfg(feature = "database-postgres")]
+            DriverOptions::Postgres(options) => {
+                let name = options.database.clone().ok_or_else(unnamed)?;
+                Ok(Self::Postgres(options, name))
+            }
+            #[cfg(feature = "database-mysql")]
+            DriverOptions::MySql { options, mariadb } => {
+                let name = options.database.clone().ok_or_else(unnamed)?;
+                Ok(Self::MySql(options, mariadb, name))
+            }
+            #[cfg(feature = "database-sqlite")]
+            DriverOptions::Sqlite(options) => {
+                let path = options.filename.clone();
+                Ok(Self::Sqlite(options, path))
+            }
         }
-        #[cfg(feature = "database-mysql")]
-        if sqlx::MySql::accepts(source) {
-            let options = sqlx::MySql::options(source, &entry.base_path, None)?;
-            let name = options.get_database().ok_or_else(unnamed)?.to_owned();
-            return Ok(Self::MySql(options, name));
-        }
-        #[cfg(feature = "database-sqlite")]
-        if sqlx::Sqlite::accepts(source) {
-            let options = sqlx::Sqlite::options(source, &entry.base_path, None)?;
-            let path = options.get_filename().to_owned();
-            return Ok(Self::Sqlite(options, path));
-        }
-        Err(unnamed())
     }
 
     /// The name of the slots' lock files, unique to the driver and the database's name or path.
@@ -369,7 +390,7 @@ impl Database {
             #[cfg(feature = "database-postgres")]
             Self::Postgres(_, name) => format!("postgres:{name}"),
             #[cfg(feature = "database-mysql")]
-            Self::MySql(_, name) => format!("mysql:{name}"),
+            Self::MySql(_, _, name) => format!("mysql:{name}"),
             #[cfg(feature = "database-sqlite")]
             Self::Sqlite(_, path) => format!("sqlite:{}", path.display()),
         };
@@ -385,24 +406,20 @@ impl Database {
             Some(seed) => format!("{unit}{seed}_"),
             None => unit.to_owned(),
         };
-        // A file name has no such limit.
         let name: Option<usize> = match self {
             #[cfg(feature = "database-postgres")]
             Self::Postgres(_, name) => Some(name.len()),
             #[cfg(feature = "database-mysql")]
-            Self::MySql(_, name) => Some(name.len()),
+            Self::MySql(_, _, name) => Some(name.len()),
             #[cfg(feature = "database-sqlite")]
             Self::Sqlite(..) => None,
         };
-        // PostgreSQL truncates longer names, and MySQL refuses them. Leave room for an underscore and
-        // up to four digits of the slot's number.
         let Some(room) = name.map(|name| 63_usize.saturating_sub(name + 1 + 4)) else {
             return prefix;
         };
         if prefix.len() <= room {
             return prefix;
         }
-        // Keep what fits of the seeder's name for people looking for its copies, then a hash.
         let hash = format!("{:016x}_", fnv1a(prefix.bytes()));
         let mut kept = room.saturating_sub(hash.len());
         while !prefix.is_char_boundary(kept) {
@@ -416,9 +433,16 @@ impl Database {
     fn slot(&self, suffix: &str) -> Source {
         match self {
             #[cfg(feature = "database-postgres")]
-            Self::Postgres(options, name) => Source::Postgres(options.clone().database(&format!("{name}_{suffix}"))),
+            Self::Postgres(options, name) => Source::Postgres(options.clone().database(format!("{name}_{suffix}"))),
             #[cfg(feature = "database-mysql")]
-            Self::MySql(options, name) => Source::MySql(options.clone().database(&format!("{name}_{suffix}"))),
+            Self::MySql(options, mariadb, name) => {
+                let opts = options.clone().database(format!("{name}_{suffix}"));
+                if *mariadb {
+                    Source::MariaDb(opts)
+                } else {
+                    Source::MySql(opts)
+                }
+            }
             #[cfg(feature = "database-sqlite")]
             Self::Sqlite(options, path) => {
                 let stem = path.file_stem().unwrap_or_default().to_string_lossy();
@@ -440,12 +464,76 @@ impl Database {
 /// Whether the connection is to an in-memory SQLite database, which each pool has its own of.
 fn is_in_memory(entry: &Entry) -> bool {
     #[cfg(feature = "database-sqlite")]
-    if sqlx::Sqlite::accepts(&entry.config.source) {
-        use sqlx::ConnectOptions;
-
-        return sqlx::Sqlite::options(&entry.config.source, &entry.base_path, None)
-            .is_ok_and(|options| options.to_url_lossy().as_str().contains("mode=memory"));
+    if let Ok(DriverOptions::Sqlite(options)) = DriverOptions::resolve(&entry.config.source, &entry.base_path, None) {
+        return options.in_memory || options.filename == std::path::Path::new(":memory:");
     }
     let _ = entry;
     false
+}
+
+#[cfg(all(test, unix, feature = "database-sqlite"))]
+mod tests {
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+    use crate::config::database::{ConnectionConfig, Database as DatabaseConfig};
+
+    #[test]
+    fn releasing_a_slot_unlocks_it_while_another_thread_spawns_subprocesses() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("laravel-slot-unlock-{}.sqlite", std::process::id()));
+        let mut config = DatabaseConfig {
+            default: "primary".into(),
+            ..DatabaseConfig::default()
+        };
+        config.add_connection("primary", ConnectionConfig::new(format!("sqlite://{}", path.display())));
+        let manager = DatabaseManager::new(&config, std::env::temp_dir());
+        let entry = manager.entry("primary")?;
+        let expected = path.with_file_name(format!("laravel-slot-unlock-{}_unit_1.sqlite", std::process::id()));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_spawner = Arc::clone(&stop);
+        let spawner = std::thread::spawn(move || {
+            while !stop_spawner.load(Ordering::Relaxed) {
+                let mut child = Command::new("true")
+                    .env("LARAVEL_SLOT_TEST", "1")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("`true` should spawn");
+                let _ = child.wait();
+            }
+        });
+
+        let mut outcome = Ok(());
+        for iteration in 0..5_000 {
+            let slot = Slot::lease(&entry, true, None)?.expect("file-backed SQLite uses a slot");
+            let Source::Sqlite(options) = &*slot.source else {
+                unreachable!("SQLite slot produces a SQLite source");
+            };
+            if options.filename != expected {
+                outcome = Err(format!(
+                    "iteration {iteration} leased {} instead of {}",
+                    options.filename.display(),
+                    expected.display()
+                ));
+                break;
+            }
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        spawner.join().expect("spawner thread should finish");
+
+        let lock_dir = std::env::temp_dir().join("laravel-rust-test-databases");
+        let key = Database::of(&entry)?.key();
+        let _ = std::fs::remove_file(lock_dir.join(format!("{key}-unit_1.lock")));
+        let _ = std::fs::remove_file(lock_dir.join(format!("{key}-unit_2.lock")));
+
+        if let Err(message) = outcome {
+            panic!("{message}");
+        }
+        Ok(())
+    }
 }

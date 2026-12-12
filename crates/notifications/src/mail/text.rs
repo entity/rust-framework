@@ -142,7 +142,7 @@ fn skip_contents<'a>(html: &'a str, name: &str) -> &'a str {
         .unwrap_or("")
 }
 
-const BLOCKS: [&str; 22] = [
+const BLOCKS: [&str; 26] = [
     "address",
     "article",
     "aside",
@@ -162,9 +162,13 @@ const BLOCKS: [&str; 22] = [
     "nav",
     "p",
     "section",
+    "table",
     "tbody",
     "td",
+    "tfoot",
     "th",
+    "thead",
+    "tr",
 ];
 
 /// Writes elements as text: finished blocks, and the inline text of the block being written.
@@ -228,11 +232,6 @@ impl Writer {
                 }
             }
             "table" if element.attribute("role") != Some("presentation") => self.table(element),
-            "table" | "tr" | "thead" | "tfoot" => {
-                self.flush();
-                self.children(&element.children);
-                self.flush();
-            }
             name if BLOCKS.contains(&name) => {
                 self.flush();
                 self.children(&element.children);

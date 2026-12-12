@@ -1,4 +1,3 @@
-use crate::console::ConsoleInternals as _;
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -17,8 +16,7 @@ use super::expression::Expression;
 use super::{Action, Call, Filter, FilterResult, Hook, TaskInfo, TaskOutput, TaskResult, callback};
 use crate::Result;
 use crate::config::Config;
-use crate::console::Invoke;
-use crate::console::{Commands, CommandsInternals as _, Console};
+use crate::console::{Commands, CommandsInternals as _, Console, ConsoleInternals as _, Invoke};
 use crate::container::{Callback, CallbackResult, Requirement};
 use crate::context::{Context, Internals};
 use crate::errors::panic;
@@ -523,10 +521,7 @@ impl Task {
         let key = format!("{}:{}", self.mutex_name(), minute.as_second().div_euclid(60));
 
         // Keep the claim after completion so late invocations cannot win the same minute...
-        cache_store(store)?
-            .lock(&key, Duration::from_secs(3_600))
-            .acquire()
-            .await
+        cache_store(store)?.lock(&key, Duration::from_hours(1)).acquire().await
     }
 
     pub(super) fn overlap_lock(&self, store: Option<&str>) -> Result<Option<crate::cache::Lock>> {
@@ -706,10 +701,13 @@ impl Task {
             file.write_all(stdout.as_bytes()).await?;
             file.write_all(stderr.as_bytes()).await?;
             file.flush().await?;
-        } else if crate::config().app.laravel_cloud {
-            // Laravel Cloud's Logs page shows what a task writes...
-            let socket = crate::foundation::cloud::Socket::new(&crate::config().cloud.socket);
-            let _ = socket.send(format!("{stdout}{stderr}").as_bytes());
+        } else {
+            let config = crate::config();
+            if config.app.laravel_cloud {
+                // Laravel Cloud's Logs page shows what a task writes...
+                let socket = crate::foundation::cloud::Socket::new(&config.cloud.socket);
+                let _ = socket.send(format!("{stdout}{stderr}").as_bytes());
+            }
         }
 
         Ok(Some(i32::from(code)))
@@ -782,8 +780,8 @@ async fn output_file(path: &Path, mode: OutputMode) -> Result<tokio::fs::File> {
 #[derive(Debug)]
 struct ProcessExited(Option<i32>);
 
-impl std::fmt::Display for ProcessExited {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for ProcessExited {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.0 {
             Some(code) => write!(f, "the process exited with status {code}"),
             None => f.write_str("the process exited with a signal"),

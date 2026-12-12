@@ -6,17 +6,12 @@ use futures_util::TryStreamExt;
 use laravel::Application;
 use laravel::config::Env;
 use laravel::config::database::{ConnectionConfig, Database};
-use laravel::db::{
-    self, Connection, DatabaseManager, Driver, QueryError,
-    sqlx::{self, Row, Sqlite},
-};
+use laravel::db::{self, AssertSqlSafe, Connection, DatabaseError, DatabaseManager, Driver, QueryError};
 
-fn connection() -> laravel::Result<Connection<Sqlite>> {
+fn connection() -> laravel::Result<Connection> {
     let mut config = ConnectionConfig::new("sqlite::memory:").initialize("PRAGMA foreign_keys = ON");
     config.max_connections = 1;
-    DatabaseManager::new(&Database::default(), "/tmp")
-        .connect(config)?
-        .typed()
+    DatabaseManager::new(&Database::default(), "/tmp").connect(config)
 }
 
 #[tokio::test]
@@ -42,21 +37,21 @@ async fn captured_queries_borrow_values_and_connections_and_expand_lists_safely(
     .select()
     .await?;
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].try_get::<i64, _>(0)?, id);
+    assert_eq!(rows[0].try_get::<i64>(0)?, id);
     assert_eq!(email, "é' OR 1=1 -- {untrusted}");
     assert_eq!(ids, [29, 17]);
     let literals = db::query!(connection, "SELECT '{{literal}}', 'it''s quoted' /* {{comment}} */")
         .select_one()
         .await?
         .unwrap();
-    assert_eq!(literals.try_get::<String, _>(0)?, "{literal}");
-    assert_eq!(literals.try_get::<String, _>(1)?, "it's quoted");
+    assert_eq!(literals.try_get::<String>(0)?, "{literal}");
+    assert_eq!(literals.try_get::<String>(1)?, "it's quoted");
     let ids: Vec<i64> = Vec::new();
     let error = db::query!(connection, "DELETE FROM users WHERE id NOT IN ({...ids})")
         .delete()
         .await
         .unwrap_err();
-    let Some(sqlx::Error::Encode(source)) = error.downcast_ref::<sqlx::Error>() else {
+    let Some(DatabaseError::Encode(source)) = error.downcast_ref::<DatabaseError>() else {
         panic!("expected a binding error, got {error:?}");
     };
     assert!(source.to_string().contains("at least one value"));
@@ -146,10 +141,8 @@ async fn captured_transaction_queries_preserve_the_transaction_and_evaluate_the_
 #[tokio::test]
 async fn captured_queries_expose_driver_placeholders_and_redacted_bindings_to_guards() -> laravel::Result<()> {
     macro_rules! check_driver {
-        ($driver:ty, $url:literal, $dialect:expr, $sql:literal) => {{
-            let connection = DatabaseManager::new(&Database::default(), "/tmp")
-                .connect(ConnectionConfig::new($url))?
-                .typed::<$driver>()?;
+        ($url:literal, $dialect:expr, $sql:literal) => {{
+            let connection = DatabaseManager::new(&Database::default(), "/tmp").connect(ConnectionConfig::new($url))?;
             let observed = Arc::new(AtomicUsize::new(0));
             connection.before_executing({
                 let observed = Arc::clone(&observed);
@@ -173,28 +166,17 @@ async fn captured_queries_expose_driver_placeholders_and_redacted_bindings_to_gu
         }};
     }
 
-    check_driver!(Sqlite, "sqlite::memory:", Driver::Sqlite, "SELECT ? IN (?, ?), ?");
+    check_driver!("sqlite::memory:", Driver::Sqlite, "SELECT ? IN (?, ?), ?");
     #[cfg(feature = "database-postgres")]
     check_driver!(
-        sqlx::Postgres,
         "postgres://localhost/unused",
         Driver::Postgres,
         "SELECT $1 IN ($2, $3), $4"
     );
     #[cfg(feature = "database-mysql")]
-    check_driver!(
-        sqlx::MySql,
-        "mysql://localhost/unused",
-        Driver::MySql,
-        "SELECT ? IN (?, ?), ?"
-    );
+    check_driver!("mysql://localhost/unused", Driver::MySql, "SELECT ? IN (?, ?), ?");
     #[cfg(feature = "database-mysql")]
-    check_driver!(
-        sqlx::MySql,
-        "mariadb://localhost/unused",
-        Driver::MariaDb,
-        "SELECT ? IN (?, ?), ?"
-    );
+    check_driver!("mariadb://localhost/unused", Driver::MariaDb, "SELECT ? IN (?, ?), ?");
 
     Ok(())
 }
@@ -217,9 +199,9 @@ async fn scalars_and_result_groups_preserve_empty_null_and_multiple_completion_s
         .select_result_sets()
         .await?;
     assert_eq!(sets.len(), 3);
-    assert_eq!(sets[0].rows[0].try_get::<i64, _>(0)?, 7);
+    assert_eq!(sets[0].rows[0].try_get::<i64>(0)?, 7);
     assert!(sets[1].rows.is_empty());
-    assert_eq!(sets[2].rows[0].try_get::<i64, _>(0)?, 19);
+    assert_eq!(sets[2].rows[0].try_get::<i64>(0)?, 19);
     assert_eq!(connection.driver_name(), "SQLite");
     assert!(!connection.server_version().await?.is_empty());
     Ok(())
@@ -245,7 +227,7 @@ async fn query_errors_preserve_native_classification_and_binding_privacy() -> la
         .insert()
         .await
         .expect_err("duplicate key fails");
-    assert!(error.is::<sqlx::Error>());
+    assert!(error.is::<DatabaseError>());
     assert!(db::is_unique_violation(&error));
     assert!(!db::is_foreign_key_violation(&error));
     assert!(!db::is_check_violation(&error));
@@ -280,7 +262,7 @@ async fn query_errors_preserve_native_classification_and_binding_privacy() -> la
         error.to_string(),
         "UNIQUE constraint failed: users.id (Connection: on-demand, Driver: SQLite, SQL: INSERT INTO users VALUES (?, ?))"
     );
-    assert_eq!(error.type_name(), std::any::type_name::<laravel::db::sqlx::Error>());
+    assert_eq!(error.type_name(), std::any::type_name::<laravel::db::DatabaseError>());
     let info = &error
         .downcast_ref::<QueryError>()
         .expect("query context remains inspectable")
@@ -347,7 +329,7 @@ async fn each_streams_sequentially_stops_on_errors_and_releases_its_connection()
             let values = Arc::clone(&values);
             async move {
                 tokio::task::yield_now().await;
-                values.lock().unwrap().push(row.try_get::<i64, _>(0)?);
+                values.lock().unwrap().push(row.try_get::<i64>(0)?);
                 Ok(())
             }
         })
@@ -360,7 +342,7 @@ async fn each_streams_sequentially_stops_on_errors_and_releases_its_connection()
         .each(|row| {
             let values = Arc::clone(&values);
             async move {
-                let value = row.try_get::<i64, _>(0)?;
+                let value = row.try_get::<i64>(0)?;
                 values.lock().unwrap().push(value);
                 if value == 31 {
                     return Err(laravel::abort_with(403, "callback rejected row"));
@@ -379,13 +361,13 @@ async fn each_streams_sequentially_stops_on_errors_and_releases_its_connection()
         .each(|row| {
             let values = Arc::clone(&values);
             async move {
-                values.lock().unwrap().push(row.try_get::<i64, _>(0)?);
+                values.lock().unwrap().push(row.try_get::<i64>(0)?);
                 Ok(())
             }
         })
         .await
         .expect_err("query failure is propagated after the preceding row");
-    assert!(error.is::<sqlx::Error>());
+    assert!(error.is::<DatabaseError>());
     assert_eq!(*values.lock().unwrap(), [23]);
 
     connection
@@ -400,7 +382,7 @@ async fn each_streams_sequentially_stops_on_errors_and_releases_its_connection()
         transaction.query("SELECT 71").each(|row| {
             rows += 1;
             async move {
-                assert_eq!(row.try_get::<i64, _>(0)?, 71);
+                assert_eq!(row.try_get::<i64>(0)?, 71);
                 Ok(())
             }
         }),
@@ -440,12 +422,12 @@ async fn cursors_restore_context_and_release_leases_on_drop_and_error() -> larav
         .scope(async || connection.query("SELECT ? UNION ALL SELECT 31").bind(17_i64).cursor())
         .await;
     assert!(laravel::context::Context::current().is_none());
-    assert_eq!(cursor.try_next().await?.unwrap().try_get::<i64, _>(0)?, 17);
+    assert_eq!(cursor.try_next().await?.unwrap().try_get::<i64>(0)?, 17);
     drop(cursor);
     app.scope(async || {
         let mut broken = connection.query("SELECT missing_column").cursor();
         let error = broken.try_next().await.expect_err("bad query fails");
-        assert!(error.is::<sqlx::Error>());
+        assert!(error.is::<DatabaseError>());
         assert!(broken.try_next().await?.is_none());
         assert_eq!(connection.query("SELECT 41").scalar::<i64>().await?, Some(41));
         Ok::<_, laravel::Error>(())
@@ -461,7 +443,7 @@ async fn escaped_literals_round_trip_and_reject_values_sql_cannot_represent() ->
     let literal = connection.escape(text)?;
     assert_eq!(
         connection
-            .query(sqlx::AssertSqlSafe(format!("SELECT {}", literal.as_str())))
+            .query(AssertSqlSafe(format!("SELECT {}", literal.as_str())))
             .scalar::<String>()
             .await?,
         Some(text.into())
@@ -470,7 +452,7 @@ async fn escaped_literals_round_trip_and_reject_values_sql_cannot_represent() ->
     let literal = connection.escape(bytes.clone())?;
     assert_eq!(
         connection
-            .query(sqlx::AssertSqlSafe(format!("SELECT {}", literal.as_str())))
+            .query(AssertSqlSafe(format!("SELECT {}", literal.as_str())))
             .scalar::<Vec<u8>>()
             .await?,
         Some(bytes)
@@ -479,7 +461,7 @@ async fn escaped_literals_round_trip_and_reject_values_sql_cannot_represent() ->
     for literal in [connection.escape(-7_i64)?, connection.escape(-7.0_f64)?] {
         let sql = format!("SELECT CAST(10-{} AS INTEGER)", literal.as_str());
         assert_eq!(
-            connection.query(sqlx::AssertSqlSafe(sql)).scalar::<i64>().await?,
+            connection.query(AssertSqlSafe(sql)).scalar::<i64>().await?,
             Some(17),
             "a negative literal after a minus must not start a comment: {}",
             literal.as_str()
@@ -531,13 +513,10 @@ async fn before_transaction_guards_observe_physical_depth_and_can_prevent_begin(
 #[tokio::test]
 async fn locked_table_errors_retry_the_root_and_run_only_the_final_attempt_callbacks() -> laravel::Result<()> {
     let directory = tempfile::tempdir()?;
-    let config = ConnectionConfig::sqlite(
-        sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(directory.path().join("locked.sqlite"))
-            .create_if_missing(true)
-            .shared_cache(true)
-            .busy_timeout(Duration::ZERO),
-    );
+    let config = ConnectionConfig::new(format!(
+        "sqlite://{}?mode=rwc&cache=shared&busy_timeout=0",
+        directory.path().join("locked.sqlite").display()
+    ));
     let connection = DatabaseManager::new(&Database::default(), "/tmp").connect(config)?;
     connection
         .query("CREATE TABLE records (value INTEGER); INSERT INTO records VALUES (0)")
@@ -568,11 +547,12 @@ async fn locked_table_errors_retry_the_root_and_run_only_the_final_attempt_callb
                     .as_ref()
                     .expect_err("shared-cache schema lock prevents preparation");
                 let code = error
-                    .downcast_ref::<sqlx::Error>()
+                    .downcast_ref::<DatabaseError>()
                     .unwrap()
-                    .as_database_error()
+                    .as_server_error()
                     .unwrap()
-                    .code()
+                    .code
+                    .as_deref()
                     .unwrap();
                 assert_eq!(code.parse::<u32>().unwrap() & 0xff, 6);
                 reader.rollback().await?;
@@ -601,9 +581,7 @@ async fn canceled_savepoint_finish_invalidates_the_parent_and_never_drains_callb
     let proxy = postgres_proxy::PostgresProxy::new(&url).await?;
     let mut config = ConnectionConfig::new(proxy.url.clone());
     config.max_connections = 1;
-    let connection = DatabaseManager::new(&Database::default(), "/tmp")
-        .connect(config)?
-        .typed::<sqlx::Postgres>()?;
+    let connection = DatabaseManager::new(&Database::default(), "/tmp").connect(config)?;
     connection
         .query(
             "DROP TABLE IF EXISTS laravel_canceled_finish;
@@ -639,7 +617,7 @@ async fn canceled_savepoint_finish_invalidates_the_parent_and_never_drains_callb
         } else {
             let error = parent.commit().await.unwrap_err();
             assert!(
-                !error.is::<sqlx::Error>(),
+                !error.is::<DatabaseError>(),
                 "unusable parents reject work before issuing SQL"
             );
         }
@@ -689,14 +667,11 @@ fn observers_can_reenter_hook_registration_without_holding_framework_locks() -> 
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
 async fn postgres_replays_only_opted_in_queries_and_literals_ignore_string_escape_mode() -> laravel::Result<()> {
-    use sqlx::Postgres;
     let mut config = ConnectionConfig::new(std::env::var("LARAVEL_TEST_POSTGRES_URL")?)
         .initialize("SET standard_conforming_strings = off")
         .initialize("SET TIME ZONE 'Asia/Tokyo'");
     config.max_connections = 1;
-    let connection = DatabaseManager::new(&Database::default(), "/tmp")
-        .connect(config)?
-        .typed::<Postgres>()?;
+    let connection = DatabaseManager::new(&Database::default(), "/tmp").connect(config)?;
     connection
         .query(
             "DROP SEQUENCE IF EXISTS laravel_disconnect_sequence CASCADE;
@@ -742,7 +717,7 @@ async fn postgres_replays_only_opted_in_queries_and_literals_ignore_string_escap
     let literal = connection.escape(text)?;
     assert_eq!(
         connection
-            .query(sqlx::AssertSqlSafe(format!("SELECT {}", literal.as_str())))
+            .query(AssertSqlSafe(format!("SELECT {}", literal.as_str())))
             .scalar::<String>()
             .await?,
         Some(text.into())
@@ -751,7 +726,7 @@ async fn postgres_replays_only_opted_in_queries_and_literals_ignore_string_escap
     let literal = connection.escape(bytes.clone())?;
     assert_eq!(
         connection
-            .query(sqlx::AssertSqlSafe(format!("SELECT {}", literal.as_str())))
+            .query(AssertSqlSafe(format!("SELECT {}", literal.as_str())))
             .scalar::<Vec<u8>>()
             .await?,
         Some(bytes)
@@ -806,13 +781,10 @@ async fn postgres_replays_only_opted_in_queries_and_literals_ignore_string_escap
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable database"]
 async fn mysql_stored_procedures_preserve_all_groups_and_literals_ignore_sql_mode() -> laravel::Result<()> {
-    use sqlx::MySql;
     let config = ConnectionConfig::new(std::env::var("LARAVEL_TEST_MYSQL_URL")?)
         .initialize("SET SESSION sql_mode = 'NO_BACKSLASH_ESCAPES'")
         .initialize("SET time_zone = '+09:00'");
-    let connection = DatabaseManager::new(&Database::default(), "/tmp")
-        .connect(config)?
-        .typed::<MySql>()?;
+    let connection = DatabaseManager::new(&Database::default(), "/tmp").connect(config)?;
     connection
         .query(
             "DROP PROCEDURE IF EXISTS laravel_result_groups;
@@ -828,8 +800,8 @@ async fn mysql_stored_procedures_preserve_all_groups_and_literals_ignore_sql_mod
         .select_result_sets()
         .await?;
     assert_eq!(sets.len(), 3);
-    assert_eq!(sets[0].rows[0].try_get::<i32, _>(0)?, 8);
-    assert_eq!(sets[1].rows[0].try_get::<i32, _>(0)?, 11);
+    assert_eq!(sets[0].rows[0].try_get::<i32>(0)?, 8);
+    assert_eq!(sets[1].rows[0].try_get::<i32>(0)?, 11);
     assert!(sets[2].rows.is_empty());
     assert_eq!(
         connection
@@ -843,7 +815,7 @@ async fn mysql_stored_procedures_preserve_all_groups_and_literals_ignore_sql_mod
     let literal = connection.escape(text)?;
     assert_eq!(
         connection
-            .query(sqlx::AssertSqlSafe(format!("SELECT {}", literal.as_str())))
+            .query(AssertSqlSafe(format!("SELECT {}", literal.as_str())))
             .scalar::<String>()
             .await?,
         Some(text.into())
@@ -859,7 +831,7 @@ async fn mysql_stored_procedures_preserve_all_groups_and_literals_ignore_sql_mod
     let literal = connection.escape("taylor")?;
     assert_eq!(
         connection
-            .query(sqlx::AssertSqlSafe(format!(
+            .query(AssertSqlSafe(format!(
                 "SELECT name FROM laravel_collated WHERE name = {}",
                 literal.as_str()
             )))
@@ -873,7 +845,7 @@ async fn mysql_stored_procedures_preserve_all_groups_and_literals_ignore_sql_mod
     let literal = connection.escape(bytes.clone())?;
     assert_eq!(
         connection
-            .query(sqlx::AssertSqlSafe(format!("SELECT {}", literal.as_str())))
+            .query(AssertSqlSafe(format!("SELECT {}", literal.as_str())))
             .scalar::<Vec<u8>>()
             .await?,
         Some(bytes)
@@ -890,12 +862,11 @@ async fn mysql_stored_procedures_preserve_all_groups_and_literals_ignore_sql_mod
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
 async fn postgres_replaces_connections_to_a_read_only_or_unavailable_server() -> laravel::Result<()> {
-    use sqlx::Postgres;
     let url = std::env::var("LARAVEL_TEST_POSTGRES_URL")?;
     let manager = DatabaseManager::new(&Database::default(), "/tmp");
     let mut config = ConnectionConfig::new(url.clone());
     config.max_connections = 1;
-    let connection = manager.connect(config)?.typed::<Postgres>()?;
+    let connection = manager.connect(config)?;
     let backend = async || connection.query("SELECT pg_backend_pid()").scalar::<i32>().await;
 
     let first = backend().await?;
@@ -916,9 +887,7 @@ async fn postgres_replaces_connections_to_a_read_only_or_unavailable_server() ->
     );
     connection.close().await;
 
-    let read_only = manager
-        .connect(ConnectionConfig::new(url).initialize("SET default_transaction_read_only = on"))?
-        .typed::<Postgres>()?;
+    let read_only = manager.connect(ConnectionConfig::new(url).initialize("SET default_transaction_read_only = on"))?;
     let error = read_only
         .query("CREATE TEMPORARY TABLE laravel_read_only (id integer)")
         .statement()
@@ -936,11 +905,10 @@ async fn postgres_replaces_connections_to_a_read_only_or_unavailable_server() ->
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
 async fn postgres_queries_waiting_for_a_connection_survive_another_querys_lost_connection() -> laravel::Result<()> {
-    use sqlx::Postgres;
     let manager = DatabaseManager::new(&Database::default(), "/tmp");
     let mut config = ConnectionConfig::new(std::env::var("LARAVEL_TEST_POSTGRES_URL")?);
     config.max_connections = 1;
-    let connection = manager.connect(config)?.typed::<Postgres>()?;
+    let connection = manager.connect(config)?;
 
     let lost = connection
         .query("DO $$ BEGIN PERFORM pg_sleep(0.3); RAISE EXCEPTION 'no primary available for branch'; END $$")
@@ -961,12 +929,9 @@ async fn postgres_queries_waiting_for_a_connection_survive_another_querys_lost_c
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
 async fn postgres_reports_the_idle_timeout_that_ended_a_transaction() -> laravel::Result<()> {
-    use sqlx::Postgres;
     let mut config = ConnectionConfig::new(std::env::var("LARAVEL_TEST_POSTGRES_URL")?);
     config.max_connections = 1;
-    let connection = DatabaseManager::new(&Database::default(), "/tmp")
-        .connect(config)?
-        .typed::<Postgres>()?;
+    let connection = DatabaseManager::new(&Database::default(), "/tmp").connect(config)?;
 
     let error = connection
         .transaction(async |tx| {
@@ -994,13 +959,11 @@ async fn postgres_reports_the_idle_timeout_that_ended_a_transaction() -> laravel
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable database"]
 async fn mysql_treats_a_read_only_or_unavailable_server_as_a_lost_connection() -> laravel::Result<()> {
-    use sqlx::MySql;
     let connection = DatabaseManager::new(&Database::default(), "/tmp")
-        .connect(ConnectionConfig::new(std::env::var("LARAVEL_TEST_MYSQL_URL")?))?
-        .typed::<MySql>()?;
+        .connect(ConnectionConfig::new(std::env::var("LARAVEL_TEST_MYSQL_URL")?))?;
     let signal = async |number: u16, message: &str| {
         connection
-            .query(sqlx::AssertSqlSafe(format!(
+            .query(AssertSqlSafe(format!(
                 "SIGNAL SQLSTATE 'HY000' SET MYSQL_ERRNO = {number}, MESSAGE_TEXT = '{message}'"
             )))
             .unprepared()
@@ -1030,23 +993,21 @@ async fn mysql_treats_a_read_only_or_unavailable_server_as_a_lost_connection() -
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable database"]
 async fn mysql_reuses_a_connection_between_queries_and_transactions_without_pinging_it() -> laravel::Result<()> {
-    use sqlx::{MySql, Row};
     let mut config = ConnectionConfig::new(std::env::var("LARAVEL_TEST_MYSQL_URL")?);
     config.max_connections = 1;
-    let connection = DatabaseManager::new(&Database::default(), "/tmp")
-        .connect(config)?
-        .typed::<MySql>()?;
-    // MySQL counts the pings each connection receives in `Com_admin_commands`.
+    let connection = DatabaseManager::new(&Database::default(), "/tmp").connect(config)?;
+    // MySQL counts the pings each connection receives in `Com_admin_commands`...
     let pings = async || -> laravel::Result<u64> {
         let row = connection
             .query("SHOW SESSION STATUS LIKE 'Com_admin_commands'")
             .select_one()
             .await?
             .expect("MySQL reports the counter");
-        Ok(row.try_get::<String, _>(1)?.parse().expect("the counter is a number"))
+        Ok(row.try_get::<String>(1)?.parse().expect("the counter is a number"))
     };
 
     let before = pings().await?;
+    let before_id = connection.query("SELECT CONNECTION_ID()").scalar::<u64>().await?;
     connection
         .transaction(async |tx| {
             tx.query("SELECT 1").scalar::<i64>().await?;
@@ -1059,10 +1020,15 @@ async fn mysql_reuses_a_connection_between_queries_and_transactions_without_ping
         0,
         "queries and committed transactions reuse the connection as is"
     );
+    assert_eq!(
+        connection.query("SELECT CONNECTION_ID()").scalar::<u64>().await?,
+        before_id
+    );
 
-    // A dropped transaction only queues its rollback, so SQLx's ping on check-in sends it.
+    // Dropping an uncommitted root transaction closes that connection and opens a fresh one...
     drop(connection.begin().await?);
-    assert_eq!(pings().await? - after, 1);
+    let after_drop_id = connection.query("SELECT CONNECTION_ID()").scalar::<u64>().await?;
+    assert_ne!(after_drop_id, before_id);
     connection.close().await;
     Ok(())
 }
@@ -1071,21 +1037,18 @@ async fn mysql_reuses_a_connection_between_queries_and_transactions_without_ping
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable database"]
 async fn mysql_does_not_reuse_a_connection_whose_query_was_cancelled() -> laravel::Result<()> {
-    use sqlx::MySql;
     let mut config = ConnectionConfig::new(std::env::var("LARAVEL_TEST_MYSQL_URL")?);
     config.max_connections = 1;
-    let connection = DatabaseManager::new(&Database::default(), "/tmp")
-        .connect(config)?
-        .typed::<MySql>()?;
+    let connection = DatabaseManager::new(&Database::default(), "/tmp").connect(config)?;
     assert_eq!(connection.query("SELECT 1").scalar::<i64>().await?, Some(1));
 
     for attempt in 0..20_i64 {
-        // Polled once, the query sends its prepare and stops before reading the response, which MySQL's
-        // driver doesn't track, so a connection reused as is would read it as the next query's reply.
+        // Polled once, the query sends its prepare and stops before reading the response, which MySQL's...
+        // driver doesn't track, so a connection reused as is would read it as the next query's reply...
         tokio::select! {
             biased;
             _ = connection
-                .query(sqlx::AssertSqlSafe(format!("SELECT ? AS a, 'b' AS b, 'c' AS c, {attempt} AS d")))
+                .query(AssertSqlSafe(format!("SELECT ? AS a, 'b' AS b, 'c' AS c, {attempt} AS d")))
                 .bind(attempt)
                 .select() => {}
             () = std::future::ready(()) => {}
@@ -1096,6 +1059,373 @@ async fn mysql_does_not_reuse_a_connection_whose_query_was_cancelled() -> larave
             Some(attempt)
         );
     }
+    connection.close().await;
+    Ok(())
+}
+
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn postgres_statement_cache_handles_plan_cache_mode_mixed_types_and_schema_changes() -> laravel::Result<()> {
+    let url = std::env::var("LARAVEL_TEST_POSTGRES_URL")?;
+    let mut config = ConnectionConfig::new(url.clone());
+    config.max_connections = 1;
+    let connection = DatabaseManager::new(&Database::default(), "/tmp").connect(config)?;
+
+    assert_eq!(
+        connection
+            .query("SHOW plan_cache_mode")
+            .scalar::<String>()
+            .await?
+            .as_deref(),
+        Some("auto")
+    );
+
+    let custom = DatabaseManager::new(&Database::default(), "/tmp")
+        .connect(ConnectionConfig::new(url.clone()).initialize("SET plan_cache_mode = 'force_custom_plan'"))?;
+    assert_eq!(
+        custom
+            .query("SHOW plan_cache_mode")
+            .scalar::<String>()
+            .await?
+            .as_deref(),
+        Some("force_custom_plan")
+    );
+    custom.close().await;
+
+    // `statement_cache_capacity=0` uses unnamed statements for PgBouncer transaction pooling.
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let mut uncached_cfg = ConnectionConfig::new(format!("{url}{separator}statement_cache_capacity=0"));
+    uncached_cfg.max_connections = 1;
+    let uncached = DatabaseManager::new(&Database::default(), "/tmp").connect(uncached_cfg)?;
+    assert_eq!(uncached.query("SELECT $1").bind(7_i64).scalar::<i64>().await?, Some(7));
+    assert_eq!(
+        uncached
+            .query("SELECT $1")
+            .bind("hi")
+            .scalar::<String>()
+            .await?
+            .as_deref(),
+        Some("hi")
+    );
+    assert_eq!(
+        uncached
+            .query("SELECT count(*) FROM pg_prepared_statements")
+            .scalar::<i64>()
+            .await?,
+        Some(0)
+    );
+    uncached.close().await;
+
+    // Same SQL executed with different bound Rust types must not collide in the statement cache.
+    assert_eq!(
+        connection.query("SELECT $1").bind(42_i64).scalar::<i64>().await?,
+        Some(42)
+    );
+    assert_eq!(
+        connection
+            .query("SELECT $1")
+            .bind("hello")
+            .scalar::<String>()
+            .await?
+            .as_deref(),
+        Some("hello")
+    );
+    assert_eq!(
+        connection.query("SELECT $1").bind(true).scalar::<bool>().await?,
+        Some(true)
+    );
+
+    // Cached `SELECT *` survives `ALTER TABLE ADD COLUMN` (`0A000` RevalidateCachedQuery retry).
+    connection
+        .query("DROP TABLE IF EXISTS laravel_pg_cache_alter; CREATE TABLE laravel_pg_cache_alter (id INT PRIMARY KEY)")
+        .unprepared()
+        .await?;
+    connection
+        .query("INSERT INTO laravel_pg_cache_alter (id) VALUES (1)")
+        .insert()
+        .await?;
+    let before = connection
+        .query("SELECT * FROM laravel_pg_cache_alter")
+        .select_one()
+        .await?
+        .unwrap();
+    assert_eq!(before.try_get::<i32>("id")?, 1);
+
+    connection
+        .query("ALTER TABLE laravel_pg_cache_alter ADD COLUMN label TEXT NOT NULL DEFAULT 'added'")
+        .statement()
+        .await?;
+    let after = connection
+        .query("SELECT * FROM laravel_pg_cache_alter")
+        .select_one()
+        .await?
+        .unwrap();
+    assert_eq!(after.try_get::<i32>("id")?, 1);
+    assert_eq!(after.try_get::<String>("label")?, "added");
+
+    connection
+        .query("DROP TABLE laravel_pg_cache_alter")
+        .statement()
+        .await?;
+    connection.close().await;
+    Ok(())
+}
+
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn postgres_types_nullable_primitives_and_decimals_without_retry() -> laravel::Result<()> {
+    use laravel::db::DatabaseError;
+    use laravel::numeric::Decimal;
+    use laravel::str::Uuid;
+    use laravel::time::Timestamp;
+
+    let url = std::env::var("LARAVEL_TEST_POSTGRES_URL")?;
+    let separator = if url.contains('?') { '&' } else { '?' };
+
+    for (cached, url) in [
+        (true, url.clone()),
+        (false, format!("{url}{separator}statement_cache_capacity=0")),
+    ] {
+        let mut config = ConnectionConfig::new(url);
+        config.max_connections = 1;
+        let connection = DatabaseManager::new(&Database::default(), "/tmp").connect(config)?;
+        connection
+            .query(
+                "DROP TABLE IF EXISTS laravel_typed_params;
+                 DROP DOMAIN IF EXISTS laravel_positive_amount;
+                 DROP TYPE IF EXISTS laravel_typed_status;
+                 CREATE TYPE laravel_typed_status AS ENUM ('open', 'closed');
+                 CREATE DOMAIN laravel_positive_amount AS NUMERIC(10, 2) CHECK (VALUE >= 0);
+                 CREATE TABLE laravel_typed_params (
+                     id BIGINT PRIMARY KEY,
+                     status laravel_typed_status NOT NULL,
+                     amount laravel_positive_amount NOT NULL
+                 );
+                 INSERT INTO laravel_typed_params VALUES (1, 'open', 10.50), (2, 'closed', 25.00)",
+            )
+            .unprepared()
+            .await?;
+
+        // Typed NULL primitives keep their OID, work in untyped contexts, and share one prepared statement.
+        let filter_sql = "SELECT count(*) FROM laravel_typed_params WHERE ($1 IS NULL OR id = $1)";
+        for (id, expected) in [(None::<i64>, 2), (Some(1_i64), 1)] {
+            assert_eq!(
+                connection.query(filter_sql).bind(id).scalar::<i64>().await?,
+                Some(expected)
+            );
+        }
+        if cached {
+            let prepared = connection
+                .query("SELECT count(*) FROM pg_prepared_statements WHERE statement = $1")
+                .bind(filter_sql)
+                .scalar::<i64>()
+                .await?;
+            assert_eq!(
+                prepared,
+                Some(1),
+                "Some(i64) and None::<i64> should share one statement"
+            );
+        }
+
+        // Typed NULLs work inside transactions too.
+        let tx_count = connection
+            .transaction(async |tx| {
+                let count = tx
+                    .query("SELECT count(*) FROM laravel_typed_params WHERE ($1 IS NULL OR id = $2)")
+                    .bind(None::<i64>)
+                    .bind(None::<i64>)
+                    .scalar::<i64>()
+                    .await?;
+                let bool_null = tx
+                    .query("SELECT json_build_object('flag', $1, 'id', $2, 'at', $3, 'amount', $4)::text")
+                    .bind(None::<bool>)
+                    .bind(None::<Uuid>)
+                    .bind(None::<Timestamp>)
+                    .bind(None::<Decimal>)
+                    .scalar::<String>()
+                    .await?;
+                assert_eq!(
+                    bool_null.as_deref(),
+                    Some(r#"{"flag" : null, "id" : null, "at" : null, "amount" : null}"#)
+                );
+                Ok(count)
+            })
+            .await?;
+        assert_eq!(tx_count, Some(2));
+
+        // Decimal sends Type::NUMERIC with text format: arithmetic, variadic functions, and numeric domains work.
+        let left: Decimal = "1.25".parse()?;
+        let right: Decimal = "2.50".parse()?;
+        assert_eq!(
+            connection
+                .query("SELECT $1 + $2")
+                .bind(&left)
+                .bind(&right)
+                .scalar::<Decimal>()
+                .await?,
+            Some("3.75".parse()?)
+        );
+        assert_eq!(
+            connection
+                .query("SELECT concat('%', $1, '%')")
+                .bind(&left)
+                .scalar::<String>()
+                .await?
+                .as_deref(),
+            Some("%1.25%")
+        );
+        let domain_amount: Decimal = "10.50".parse()?;
+        assert_eq!(
+            connection
+                .query("SELECT count(*) FROM laravel_typed_params WHERE amount = $1")
+                .bind(&domain_amount)
+                .scalar::<i64>()
+                .await?,
+            Some(1)
+        );
+        let inserted_amount: Decimal = "99.95".parse()?;
+        connection
+            .query("INSERT INTO laravel_typed_params VALUES (3, $1, $2)")
+            .bind("open")
+            .bind(&inserted_amount)
+            .insert()
+            .await?;
+
+        // Text parameters stay untyped for enums, and explicit casts work inside transactions too.
+        connection
+            .transaction(async |tx| {
+                for (status, expected) in [(None::<&str>, 3), (Some("open"), 2)] {
+                    let count = tx
+                        .query("SELECT count(*) FROM laravel_typed_params WHERE ($1::text IS NULL OR status = $2)")
+                        .bind(status)
+                        .bind(status)
+                        .scalar::<i64>()
+                        .await?;
+                    assert_eq!(count, Some(expected));
+                }
+                assert_eq!(
+                    tx.query("SELECT concat('%', $1::text, '%')")
+                        .bind("search")
+                        .scalar::<String>()
+                        .await?
+                        .as_deref(),
+                    Some("%search%")
+                );
+                Ok(())
+            })
+            .await?;
+
+        // Uncast text in an untyped SQL position fails consistently with PostgreSQL's 42P18.
+        let error = connection
+            .query("SELECT concat('%', $1, '%')")
+            .bind("search")
+            .scalar::<String>()
+            .await
+            .expect_err("uncast text in concat should return 42P18");
+        let code = error
+            .downcast_ref::<DatabaseError>()
+            .and_then(DatabaseError::as_server_error)
+            .and_then(|server| server.code.as_deref());
+        assert_eq!(code, Some("42P18"));
+
+        connection
+            .query(
+                "DROP TABLE laravel_typed_params;
+                 DROP DOMAIN laravel_positive_amount;
+                 DROP TYPE laravel_typed_status",
+            )
+            .unprepared()
+            .await?;
+        connection.close().await;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn postgres_refuses_to_read_binary_types_as_strings() -> laravel::Result<()> {
+    let mut config = ConnectionConfig::new(std::env::var("LARAVEL_TEST_POSTGRES_URL")?);
+    config.max_connections = 1;
+    let connection = DatabaseManager::new(&Database::default(), "/tmp").connect(config)?;
+    connection
+        .query("CREATE EXTENSION IF NOT EXISTS hstore")
+        .statement()
+        .await?;
+    connection
+        .query("CREATE EXTENSION IF NOT EXISTS citext")
+        .statement()
+        .await?;
+
+    // Each value's binary format is valid UTF-8, so its raw bytes would read as a String.
+    for (sql, type_name) in [
+        ("SELECT '127.0.0.1'::inet", "inet"),
+        ("SELECT ARRAY[1, 2]", "_int4"),
+        ("SELECT 'a=>b'::hstore", "hstore"),
+    ] {
+        let error = connection.query(sql).scalar::<String>().await.unwrap_err();
+        assert!(
+            error.to_string().contains(&format!(
+                "Rust type `String` is not compatible with PostgreSQL type `{type_name}`"
+            )),
+            "{sql}: {error}"
+        );
+    }
+    let citext = connection.query("SELECT 'Taylor'::citext").scalar::<String>().await?;
+    assert_eq!(citext.as_deref(), Some("Taylor"));
+
+    connection.close().await;
+    Ok(())
+}
+
+#[cfg(feature = "database-mysql")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_MYSQL_URL pointing to a disposable database"]
+async fn mysql_year_columns_and_mixed_param_statement_cache() -> laravel::Result<()> {
+    let mut config = ConnectionConfig::new(std::env::var("LARAVEL_TEST_MYSQL_URL")?);
+    config.max_connections = 1;
+    let connection = DatabaseManager::new(&Database::default(), "/tmp").connect(config)?;
+
+    assert_eq!(
+        connection.query("SELECT ?").bind(42_i64).scalar::<i64>().await?,
+        Some(42)
+    );
+    assert_eq!(
+        connection
+            .query("SELECT ?")
+            .bind("hello")
+            .scalar::<String>()
+            .await?
+            .as_deref(),
+        Some("hello")
+    );
+
+    connection
+        .query("DROP TABLE IF EXISTS laravel_mysql_year; CREATE TABLE laravel_mysql_year (id INT PRIMARY KEY, released YEAR)")
+        .unprepared()
+        .await?;
+    connection
+        .query("INSERT INTO laravel_mysql_year (id, released) VALUES (1, 2026)")
+        .insert()
+        .await?;
+    assert_eq!(
+        connection
+            .query("SELECT released FROM laravel_mysql_year WHERE id = 1")
+            .scalar::<i32>()
+            .await?,
+        Some(2026)
+    );
+    assert_eq!(
+        connection
+            .query("SELECT released FROM laravel_mysql_year WHERE id = 1")
+            .scalar::<i64>()
+            .await?,
+        Some(2026)
+    );
+
+    connection.query("DROP TABLE laravel_mysql_year").statement().await?;
     connection.close().await;
     Ok(())
 }

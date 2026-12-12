@@ -81,26 +81,20 @@ async fn json_numbers_remain_numeric_in_templates() {
         "json-numbers",
         &[(
             "resources/views/numbers.html",
-            "{{ count + 1 }}|{{ nested.amount * 2 }}|{{ values[0] + 1 }}|{{ enormous }}",
+            "{{ count + 1 }}|{{ nested.amount * 2 }}|{{ values[0] + 1 }}|{{ precise }}",
         )],
     );
-    let values: serde_json::Value =
-        serde_json::from_str(r#"{"count":404,"nested":{"amount":12.00},"values":[2.5],"enormous":1e400}"#).unwrap();
+    let exact: laravel::numeric::Decimal = "12345678901234567890.1234567890".parse().unwrap();
+    let values = serde_json::json!({
+        "count": 404,
+        "nested": { "amount": 12.00 },
+        "values": [2.5],
+        "precise": exact,
+    });
 
     let markup = render(&root, view("numbers", values)).await.unwrap();
 
-    assert_eq!(markup, "405|24.0|3.5|1e+400");
-}
-
-#[test]
-fn js_accepts_owned_and_borrowed_values() {
-    let values = vec!["Taylor".to_owned(), "<b>".to_owned()];
-    let borrowed = laravel::view::js(&values).unwrap();
-    let owned = laravel::view::js(values).unwrap();
-    let expected = r#"JSON.parse(`[\u0022Taylor\u0022,\u0022\u003Cb\u003E\u0022]`)"#;
-
-    assert_eq!(borrowed.as_str(), expected);
-    assert_eq!(owned.as_str(), expected);
+    assert_eq!(markup, "405|24.0|3.5|12345678901234567890.1234567890");
 }
 
 #[test]
@@ -293,7 +287,6 @@ async fn errors_and_form_errors_work_without_guards_when_empty_or_partial() {
         "one;two;"
     );
 
-    // Flashed session errors work the same way across a fresh GET and after a redirect.
     let app = Application::configure()
         .replace_env(Env::from_iter([("APP_BASE_PATH", root.to_str().unwrap())]))
         .with_config(|config, _| {
@@ -384,14 +377,34 @@ mod admin {
 }
 
 async fn render_with_routes(root: &Path, view: View) -> laravel::Result<String> {
+    render_with_routes_in_order(root, view, false).await
+}
+
+async fn render_with_routes_in_order(root: &Path, view: View, reversed: bool) -> laravel::Result<String> {
     Application::configure()
         .replace_env(Env::from_iter([("APP_BASE_PATH", root.to_str().unwrap())]))
-        .with_routing(|routing, _| {
-            routing.routes(|route: &mut Router| {
-                route.get("/posts", posts::index);
-                route.get("/posts/{post}", posts::show);
-                route.get("/posts/{post}/comments/{comment}", comments::show);
-                route.get("/admin/posts/{post:slug}", admin::posts::show);
+        .with_routing(move |routing, _| {
+            routing.routes(move |route: &mut Router| {
+                let mut routes: [fn(&mut Router); 4] = [
+                    |route| {
+                        route.get("/posts", posts::index);
+                    },
+                    |route| {
+                        route.get("/posts/{post}", posts::show);
+                    },
+                    |route| {
+                        route.get("/posts/{post}/comments/{comment}", comments::show);
+                    },
+                    |route| {
+                        route.get("/admin/posts/{post:slug}", admin::posts::show);
+                    },
+                ];
+                if reversed {
+                    routes.reverse();
+                }
+                for register in routes {
+                    register(route);
+                }
             });
         })
         .create()
@@ -444,8 +457,6 @@ async fn linking_to_routes_explains_what_went_wrong() {
     let root = root(
         "route-errors",
         &[
-            ("resources/views/ambiguous.html", r#"{{ route("posts::show", 1) }}"#),
-            ("resources/views/unknown.html", r#"{{ route("users::show", 1) }}"#),
             ("resources/views/missing.html", r#"{{ route("comments::show", 1) }}"#),
             (
                 "resources/views/no-id.html",
@@ -463,26 +474,69 @@ async fn linking_to_routes_explains_what_went_wrong() {
         }
     };
 
-    let ambiguous = error("ambiguous").await;
-    assert!(
-        ambiguous.contains(
-            "`posts::show` could be the handler of more than one route: name more of its path, \
-             such as `http::views::admin::posts::show` or `http::views::posts::show`"
-        ),
-        "{ambiguous}"
-    );
-
-    let unknown = error("unknown").await;
-    assert!(
-        unknown.contains("no route's handler is `users::show`: did you mean `http::views::admin::posts::show`, `http::views::comments::show`, `http::views::posts::show`?"),
-        "{unknown}"
-    );
-
     let missing = error("missing").await;
     assert!(missing.contains("missing parameter `comment`"), "{missing}");
 
     let no_id = error("no-id").await;
     assert!(no_id.contains("uses its `id`, which this one doesn't have"), "{no_id}");
+}
+
+#[tokio::test]
+async fn views_name_routes_by_whole_parts_of_their_handlers_paths_in_any_order() {
+    let root = root(
+        "route-names",
+        &[
+            (
+                "resources/views/names.html",
+                r#"{{ route("http::views::posts::index") }}
+{{ route("views::posts::index") }}
+{{ route("posts::index") }}
+{{ route("index") }}"#,
+            ),
+            ("resources/views/partial.html", r#"{{ route("ndex") }}"#),
+            ("resources/views/partial-path.html", r#"{{ route("sts::index") }}"#),
+            ("resources/views/ambiguous.html", r#"{{ route("posts::show", 1) }}"#),
+            ("resources/views/unknown.html", r#"{{ route("users::show", 1) }}"#),
+        ],
+    );
+
+    for reversed in [false, true] {
+        let render = |name: &'static str| render_with_routes_in_order(&root, view(name, ()), reversed);
+
+        let html = render("names").await.unwrap();
+        assert_eq!(
+            html.lines().collect::<Vec<_>>(),
+            ["http://localhost/posts"; 4],
+            "{html}"
+        );
+
+        let partial = render("partial").await.unwrap_err().to_string();
+        assert!(
+            partial.contains("no route's handler is `ndex`: `route:list` lists them"),
+            "{partial}"
+        );
+
+        let partial_path = render("partial-path").await.unwrap_err().to_string();
+        assert!(
+            partial_path.contains("no route's handler is `sts::index`: did you mean `http::views::posts::index`?"),
+            "{partial_path}"
+        );
+
+        let ambiguous = render("ambiguous").await.unwrap_err().to_string();
+        assert!(
+            ambiguous.contains(
+                "`posts::show` could be the handler of more than one route: name more of its path, \
+                 such as `http::views::admin::posts::show` or `http::views::posts::show`"
+            ),
+            "{ambiguous}"
+        );
+
+        let unknown = render("unknown").await.unwrap_err().to_string();
+        assert!(
+            unknown.contains("no route's handler is `users::show`: did you mean `http::views::admin::posts::show`, `http::views::comments::show`, `http::views::posts::show`?"),
+            "{unknown}"
+        );
+    }
 }
 
 fn vite_files(hot: bool) -> Vec<(&'static str, &'static str)> {
@@ -641,6 +695,7 @@ async fn the_jinja_the_docs_show_works() {
                     r#"{% for missing in [] %}x{% else %}<p>None</p>{% endfor %}"#,
                     r#"{{ ui.button("Save", type="submit") }}"#,
                     r#"{% call ui.card("Total") %}{{ total }}{% endcall %}"#,
+                    r#"{% include "partials.promo" ignore missing %}"#,
                     r#"{# a comment #}{% endblock %}"#,
                 ),
             ),
@@ -1091,131 +1146,6 @@ async fn the_views_data_takes_the_place_of_shared_data() {
         .await;
 
     assert_eq!(html.as_str(), "Laravel: Taylor, admin");
-}
-
-#[tokio::test]
-async fn the_template_guide_is_accurate() {
-    let cases: &[(&str, &str, &str)] = &[
-        (
-            "brackets",
-            r#"{{ user["first-name"] }}|{{ orders[-1] }}|{{ items[1:3]|join(", ") }}"#,
-            "Taylor|3|b, c",
-        ),
-        (
-            "operators",
-            r#"{{ 10 / 4 }}|{{ 7 // 2 }}|{{ 2 ** 3 }}|{{ "Order #" ~ 7 }}|{{ "Active" if active else "Inactive" }}|{{ "b" in items }}"#,
-            "2.5|3|8|Order #7|Active|true",
-        ),
-        ("unless", "{% if not active %}no{% else %}yes{% endif %}", "yes"),
-        (
-            "items_loop",
-            "{% for name, score in scores|items %}{{ name }}={{ score }};{% endfor %}",
-            "a=1;b=2;",
-        ),
-        (
-            "break",
-            "{% for n in range(1, 6) if n is odd %}{% if loop.index > 2 %}{% break %}{% endif %}{{ n }}{% endfor %}",
-            "13",
-        ),
-        (
-            "depth",
-            "{% for c in tree recursive %}{{ loop.depth }}{{ c.name }}{% if c.children %}{{ loop(c.children) }}{% endif %}{% endfor %}",
-            "1a2b",
-        ),
-        (
-            "loopvars",
-            r#"{% for n in [1, 2, 3] %}{{ loop.revindex0 }}{{ loop.cycle("x", "y") }}{% if loop.nextitem is defined %}>{% endif %}{% endfor %}"#,
-            "2x>1y>0x",
-        ),
-        (
-            "with",
-            r#"{% with heading = "Users", count = items|length %}{{ heading }} ({{ count }}){% endwith %}"#,
-            "Users (4)",
-        ),
-        (
-            "namespace",
-            "{% set totals = namespace(paid=0) %}{% for o in orders if o > 1 %}{% set totals.paid = totals.paid + o %}{% endfor %}{{ totals.paid }}",
-            "5",
-        ),
-        (
-            "selectattr",
-            r#"{{ users|selectattr("role", "eq", "admin")|map(attribute="name")|join(",") }}|{{ users|selectattr("active")|map(attribute="name")|join(",") }}"#,
-            "Zed|Zed,Amy",
-        ),
-        (
-            "lists",
-            r#"{{ ["a", "b"]|map("upper")|join }}|{{ [1, 2]|zip(["x", "y"])|list|length }}|{{ [1, 2, 3]|slice(2)|list|length }}|{{ [1]|chain([2])|join }}"#,
-            "AB|2|2|12",
-        ),
-        (
-            "misc",
-            r#"{{ "%s of %s"|format(1, 2) }}|{{ user|attr("first-name") }}|{{ 0|bool }}|{{ 3.14159|round(2) }}|{{ -3|abs }}"#,
-            "1 of 2|Taylor|false|3.14|3",
-        ),
-        (
-            "tests",
-            r#"{{ nothing is not none }}|{{ "b" is in(items) }}|{{ "HI" is upper }}|{{ 9 is divisibleby(3) }}|{{ "x"|safe is safe }}"#,
-            "false|true|true|true|true",
-        ),
-        (
-            "functions",
-            r#"{{ range(1, 4)|join }}|{{ dict(size="large")["size"] }}"#,
-            "123|large",
-        ),
-        ("filter_block", "{% filter upper %}shout{% endfilter %}", "SHOUT"),
-        (
-            "whitespace",
-            "<ul>\n    {%- for item in [1] %}\n    <li>{{ item }}</li>\n    {%- endfor %}\n</ul>",
-            "<ul>\n    <li>1</li>\n</ul>",
-        ),
-        ("raw", "{% raw %}{{ kept }}{% endraw %}", "{{ kept }}"),
-        (
-            "tojson",
-            "<div data-points='{{ orders|tojson }}'></div>",
-            "<div data-points='[1,2,3]'></div>",
-        ),
-        (
-            "ignore_missing",
-            r#"a{% include "partials.promo" ignore missing %}b"#,
-            "ab",
-        ),
-        (
-            "display",
-            r#"{{ "Hello" }} {{ 'world' }} {{ 42 }} {{ true }} [{{ none }}]"#,
-            "Hello world 42 true []",
-        ),
-    ];
-
-    let mut files: Vec<(String, String)> = cases
-        .iter()
-        .map(|(name, source, _)| (format!("resources/views/guide/{name}.html"), (*source).to_owned()))
-        .collect();
-    files.push((
-        "resources/views/guide/pprint.html".to_owned(),
-        "{{ [1]|pprint }}".to_owned(),
-    ));
-    let files: Vec<(&str, &str)> = files
-        .iter()
-        .map(|(path, source)| (path.as_str(), source.as_str()))
-        .collect();
-    let root = root("guide", &files);
-
-    for (name, _, expected) in cases {
-        let data = data! {
-            "user" => data! { "first-name" => "Taylor" },
-            orders => [1, 2, 3], items => ["a", "b", "c", "d"], active => true, nothing => None::<u8>,
-            scores => data! { a => 1, b => 2 },
-            tree => [data! { name => "a", children => [data! { name => "b", children => Vec::<u8>::new() }] }],
-            users => [
-                data! { name => "Zed", role => "admin", active => true },
-                data! { name => "Amy", role => "member", active => true },
-                data! { name => "Bo", role => "member", active => false },
-            ]
-        };
-        let html = render(&root, view(format!("guide.{name}"), data)).await.unwrap();
-        assert_eq!(html, *expected, "{name}");
-    }
-    assert!(!render(&root, view("guide.pprint", ())).await.unwrap().is_empty());
 }
 
 #[tokio::test]

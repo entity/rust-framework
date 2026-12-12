@@ -348,6 +348,21 @@ async fn page_urls_keep_the_query_string_when_asked() {
     );
 }
 
+#[test]
+fn next_page_urls_keep_the_fragment_after_the_query() {
+    let page = Paginator::new(vec![1], 2, 1, 1).with_path("/users#list");
+    assert_eq!(page.next_page_url().as_deref(), Some("/users?page=2#list"));
+
+    let page = page.with_path("/users#list?details");
+    assert_eq!(page.next_page_url().as_deref(), Some("/users?page=2#list?details"));
+
+    let page = page.with_path("/users?sort=name#list").appends([("role", "admin")]);
+    assert_eq!(
+        page.next_page_url().as_deref(),
+        Some("/users?sort=name&role=admin&page=2#list")
+    );
+}
+
 #[tokio::test]
 async fn a_model_query_counts_without_its_limit_and_loads_relations_into_the_page() {
     let app = app();
@@ -614,8 +629,7 @@ async fn cursor_contract(app: Application) -> laravel::Result<()> {
         assert_eq!(titles_of(&rest, article_title), ["D", "E"]);
         assert_eq!(rest.items()[1].author.name, "Ursula");
 
-        // A model query ordered by a joined table's column selects it under an alias for the
-        // cursor, so it can't replace a model column of the same name.
+        // Ordering by a joined column aliases it for the cursor so it can't shadow model columns...
         let by_author = || {
             Article::query()
                 .join("authors", col("authors.id").eq(col("articles.author_id")))
@@ -893,4 +907,70 @@ async fn a_model_cursor_ordered_by_an_option_column_fails_before_any_query() {
         error.to_string(),
         "`cursor_paginate` can't order by `pinned_at`, an `Option` column, because a cursor can't place a NULL; order by columns that can't be NULL"
     );
+}
+
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn cursor_paginate_orders_by_native_postgres_enum_across_pages() -> laravel::Result<()> {
+    use laravel::db::{self, col, values};
+
+    #[derive(db::FromRow)]
+    struct TaskRow {
+        priority: String,
+    }
+
+    let url = std::env::var("LARAVEL_TEST_POSTGRES_URL")?;
+    let app = cursor_app(ConnectionConfig::new(url));
+
+    app.scope(async || {
+        let connection = db::default_connection()?;
+        connection
+            .query(
+                "DROP TABLE IF EXISTS laravel_enum_tasks;
+                 DROP TYPE IF EXISTS laravel_task_priority;
+                 CREATE TYPE laravel_task_priority AS ENUM ('low', 'medium', 'high');
+                 CREATE TABLE laravel_enum_tasks (id BIGSERIAL PRIMARY KEY, priority laravel_task_priority NOT NULL)",
+            )
+            .unprepared()
+            .await?;
+
+        for priority in ["low", "low", "medium", "high"] {
+            connection
+                .table("laravel_enum_tasks")
+                .insert(values! { priority: priority })
+                .await?;
+        }
+
+        let first = connection
+            .table("laravel_enum_tasks")
+            .order_by(col("priority").asc())
+            .order_by(col("id").asc())
+            .cursor_paginate::<TaskRow>(2)
+            .await?;
+        assert_eq!(
+            first.items().iter().map(|r| r.priority.as_str()).collect::<Vec<_>>(),
+            ["low", "low"]
+        );
+
+        let second = connection
+            .table("laravel_enum_tasks")
+            .order_by(col("priority").asc())
+            .order_by(col("id").asc())
+            .cursor_paginate::<TaskRow>(2)
+            .cursor(first.next_cursor())
+            .await?;
+        assert_eq!(
+            second.items().iter().map(|r| r.priority.as_str()).collect::<Vec<_>>(),
+            ["medium", "high"]
+        );
+        assert!(second.next_cursor().is_none());
+
+        connection
+            .query("DROP TABLE laravel_enum_tasks; DROP TYPE laravel_task_priority")
+            .unprepared()
+            .await?;
+        Ok(())
+    })
+    .await
 }

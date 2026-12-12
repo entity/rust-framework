@@ -36,9 +36,9 @@ pub fn stream(context: &Context) -> Response {
 /// `laravel:restarted` event on the document, then reloads the page unless a listener prevented
 /// it.
 pub(super) fn script(nonce: Option<&str>) -> String {
-    let nonce = nonce
-        .filter(|value| !value.is_empty())
-        .map_or_else(String::new, |value| format!(r#" nonce="{}""#, escape_attribute(value)));
+    let nonce = nonce.map_or_else(String::new, |value| {
+        format!(r#" nonce="{}""#, crate::html::escape(value))
+    });
 
     format!(
         r#"<script type="module"{nonce}>
@@ -62,18 +62,4 @@ if (!window.__laravelReload) {{
 </script>"#,
         boot = BOOT.as_str(),
     )
-}
-
-fn escape_attribute(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
-    for character in value.chars() {
-        match character {
-            '&' => escaped.push_str("&amp;"),
-            '"' => escaped.push_str("&quot;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            _ => escaped.push(character),
-        }
-    }
-    escaped
 }

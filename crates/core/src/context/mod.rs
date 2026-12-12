@@ -5,14 +5,16 @@ mod locals;
 mod once;
 mod values;
 
+use std::any::Any;
 use std::fmt;
 use std::panic::Location;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
 use serde_json::{Map, Value};
 
 #[doc(hidden)]
-pub use self::body::InContext;
+pub use self::body::{CutOff, InContext};
 use self::locals::Locals;
 use self::once::Memos;
 pub use self::once::{once, once_for};
@@ -50,14 +52,27 @@ pub struct Context {
     database_defaults: crate::db::defaults::Defaults,
 }
 
+static EMPTY_VALUES: LazyLock<Arc<Values>> = LazyLock::new(Arc::default);
+
 struct State {
     app: Arc<App>,
+    cold: OnceLock<Box<ColdState>>,
+    request: Option<RequestState>,
+}
+
+#[derive(Default)]
+struct ColdState {
     memos: Memos,
     #[cfg(feature = "database")]
     database_routing: crate::db::routing::States,
     values: Mutex<Arc<Values>>,
     locals: Locals,
-    request: Option<RequestState>,
+}
+
+impl State {
+    fn cold(&self) -> &ColdState {
+        self.cold.get_or_init(Box::default)
+    }
 }
 
 /// The application-wide half of the context, which every request and command of one application shares.
@@ -72,26 +87,149 @@ pub struct App {
     pub lottery_draws: crate::lottery::Draws,
     /// The kind of process that runs the application, once a server, worker, or command that runs
     /// ticks starts.
-    pub host: std::sync::OnceLock<crate::foundation::Host>,
+    pub host: OnceLock<crate::foundation::Host>,
     /// What the rest of the framework builds for the application, one value per type, such as its
     /// route table and its views. [`Context::part`] reads them.
     pub parts: TypeMap,
 }
 
+/// A request's scheme and host, formatted into `scheme://host` only when `origin()` is read.
+#[derive(Debug)]
+pub struct LazyOrigin {
+    scheme: OriginScheme,
+    host: OriginHost,
+    formatted: OnceLock<String>,
+}
+
+#[derive(Debug)]
+enum OriginScheme {
+    Http,
+    Https,
+    Other(String),
+}
+
+#[derive(Debug)]
+enum OriginHost {
+    Header(http::HeaderValue),
+    Uri(http::Uri),
+    Static(&'static str),
+    Owned(String),
+}
+
+impl LazyOrigin {
+    fn from_parts(scheme: &str, host: OriginHost) -> Self {
+        let scheme = if scheme.eq_ignore_ascii_case("https") {
+            OriginScheme::Https
+        } else if scheme.eq_ignore_ascii_case("http") {
+            OriginScheme::Http
+        } else {
+            OriginScheme::Other(scheme.to_ascii_lowercase())
+        };
+        Self {
+            scheme,
+            host,
+            formatted: OnceLock::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn from_header_host(scheme: &str, host: http::HeaderValue) -> Self {
+        Self::from_parts(scheme, OriginHost::Header(host))
+    }
+
+    #[must_use]
+    pub fn from_uri_host(scheme: &str, uri: http::Uri) -> Self {
+        Self::from_parts(scheme, OriginHost::Uri(uri))
+    }
+
+    #[must_use]
+    pub fn from_static_host(scheme: &str, host: &'static str) -> Self {
+        Self::from_parts(scheme, OriginHost::Static(host))
+    }
+
+    #[must_use]
+    pub fn from_owned_host(scheme: &str, host: String) -> Self {
+        Self::from_parts(scheme, OriginHost::Owned(host))
+    }
+
+    #[must_use]
+    pub fn scheme_str(&self) -> &str {
+        match &self.scheme {
+            OriginScheme::Http => "http",
+            OriginScheme::Https => "https",
+            OriginScheme::Other(other) => other.as_str(),
+        }
+    }
+
+    #[must_use]
+    pub fn host_str(&self) -> &str {
+        match &self.host {
+            OriginHost::Header(value) => value.to_str().unwrap_or("localhost"),
+            OriginHost::Uri(uri) => uri.authority().map_or("localhost", http::uri::Authority::as_str),
+            OriginHost::Static(host) => host,
+            OriginHost::Owned(host) => host.as_str(),
+        }
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.formatted
+            .get_or_init(|| format!("{}://{}", self.scheme_str(), self.host_str()))
+    }
+
+    #[must_use]
+    pub fn into_string(mut self) -> String {
+        self.formatted
+            .take()
+            .unwrap_or_else(|| format!("{}://{}", self.scheme_str(), self.host_str()))
+    }
+}
+
+impl From<String> for LazyOrigin {
+    fn from(origin: String) -> Self {
+        Self {
+            scheme: OriginScheme::Http,
+            host: OriginHost::Static("localhost"),
+            formatted: OnceLock::from(origin),
+        }
+    }
+}
+
 pub struct RequestState {
-    origin: String,
-    /// The request's path, without its query or a trailing slash.
-    path: String,
-    /// The request's query, still percent-encoded and without its `?`.
-    query: String,
-    referer: Option<String>,
+    id: Option<http::HeaderValue>,
+    method: http::Method,
+    origin: LazyOrigin,
+    /// The request's URI, cloned cheaply via its reference-counted bytes.
+    uri: http::Uri,
+    route: OnceLock<Arc<str>>,
+    route_location: OnceLock<&'static Location<'static>>,
+    current_route: OnceLock<Arc<dyn Any + Send + Sync>>,
+    boundary_snapshot: OnceLock<Arc<http::request::Parts>>,
+    boundary_snapshot_clean: AtomicBool,
+    referer: Mutex<Option<String>>,
     broadcast_socket: Option<String>,
     cloud_request_id: Option<String>,
     /// Whether the request has the `X-Inertia` header.
     inertia_visit: bool,
-    input: Mutex<Option<Arc<serde_json::Map<String, serde_json::Value>>>>,
     reports: Option<RecordReports>,
+    cold: OnceLock<Box<ColdRequestState>>,
+}
+
+#[derive(Default)]
+struct ColdRequestState {
+    input: Mutex<Option<Arc<FormInput>>>,
     locals: Locals,
+}
+
+type FormMap = Arc<serde_json::Map<String, serde_json::Value>>;
+
+/// A request's form input, built only once something flashes it, alongside a lightweight lookup
+/// for the submitted `_form` name so error rendering doesn't convert the whole body just to read
+/// one field.
+struct FormInput {
+    submitted_form: Box<dyn Fn() -> Option<String> + Send + Sync>,
+    make: Mutex<Option<Box<dyn FnOnce() -> FormMap + Send>>>,
+    made: OnceLock<FormMap>,
 }
 
 impl std::fmt::Debug for RequestState {
@@ -102,48 +240,153 @@ impl std::fmt::Debug for RequestState {
 
 impl RequestState {
     /// The state of a request, once the kernel has trimmed its path's trailing slash.
-    pub fn new<B>(request: &http::Request<B>, origin: String) -> Self {
+    pub fn new<B>(request: &http::Request<B>, origin: impl Into<LazyOrigin>) -> Self {
+        const X_SOCKET_ID: http::HeaderName = http::HeaderName::from_static("x-socket-id");
+        const CLOUD_REQUEST_ID: http::HeaderName = http::HeaderName::from_static("cloud-request-id");
+        const X_INERTIA: http::HeaderName = http::HeaderName::from_static("x-inertia");
+
         let headers = request.headers();
 
         Self {
-            origin,
-            path: request.uri().path().to_owned(),
-            query: request.uri().query().unwrap_or_default().to_owned(),
-            referer: headers
-                .get(http::header::REFERER)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned),
+            id: None,
+            method: request.method().clone(),
+            origin: origin.into(),
+            uri: request.uri().clone(),
+            route: OnceLock::new(),
+            route_location: OnceLock::new(),
+            current_route: OnceLock::new(),
+            boundary_snapshot: OnceLock::new(),
+            boundary_snapshot_clean: AtomicBool::new(false),
+            referer: Mutex::new(
+                headers
+                    .get(http::header::REFERER)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned),
+            ),
             broadcast_socket: headers
-                .get("x-socket-id")
+                .get(X_SOCKET_ID)
                 .map(|value| value.to_str().unwrap_or_default().to_owned()),
             cloud_request_id: headers
-                .get("cloud-request-id")
+                .get(CLOUD_REQUEST_ID)
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned),
-            inertia_visit: headers.contains_key("x-inertia"),
-            input: Mutex::default(),
+            inertia_visit: headers.contains_key(X_INERTIA),
             reports: request.extensions().get::<RecordReports>().cloned(),
-            locals: Locals::default(),
+            cold: OnceLock::new(),
         }
+    }
+
+    /// Attach the request's ID so loggers can include it without a tracing span.
+    #[must_use]
+    pub fn with_id(mut self, id: http::HeaderValue) -> Self {
+        self.id = Some(id);
+        self
+    }
+
+    /// The request's ID, when the kernel generated or accepted one.
+    pub fn id(&self) -> Option<&str> {
+        self.id.as_ref().and_then(|value| value.to_str().ok())
+    }
+
+    /// Clones the request's ID `HeaderValue` without allocating.
+    pub fn id_header(&self) -> Option<http::HeaderValue> {
+        self.id.clone()
+    }
+
+    /// The request's HTTP method.
+    pub fn method(&self) -> &http::Method {
+        &self.method
     }
 
     /// The request's origin, such as `https://example.com`.
     pub fn origin(&self) -> &str {
-        &self.origin
+        self.origin.as_str()
+    }
+
+    /// The request's host (with optional port), without formatting `scheme://host`.
+    pub fn origin_host(&self) -> &str {
+        if let Some(formatted) = self.origin.formatted.get() {
+            return formatted.split_once("://").map_or(formatted.as_str(), |(_, rest)| rest);
+        }
+        self.origin.host_str()
     }
 
     /// The request's path, without its query or a trailing slash.
     pub fn path(&self) -> &str {
-        &self.path
+        self.uri.path()
     }
 
     /// The request's query, still percent-encoded and without its `?`.
     pub fn query(&self) -> &str {
-        &self.query
+        self.uri.query().unwrap_or_default()
     }
 
-    pub fn referer(&self) -> Option<&str> {
-        self.referer.as_deref()
+    /// The matched route pattern, such as `/users/{user}`, once routing matches a route.
+    pub fn route(&self) -> Option<&str> {
+        self.route.get().map(Arc::as_ref)
+    }
+
+    /// Record the matched route pattern for this request.
+    pub fn set_route(&self, route: Arc<str>) {
+        let _ = self.route.set(route);
+    }
+
+    /// Where the matched route was registered, once routing matches a route.
+    pub fn route_location(&self) -> Option<&'static Location<'static>> {
+        self.route_location.get().copied()
+    }
+
+    /// Record where the matched route was registered.
+    pub fn set_route_location(&self, location: &'static Location<'static>) {
+        let _ = self.route_location.set(location);
+    }
+
+    /// Record the matched route metadata (erased `CurrentRoute`) so routing doesn't need to
+    /// allocate `request.extensions` on every request.
+    pub fn set_current_route(&self, route: Arc<dyn Any + Send + Sync>) {
+        let _ = self.current_route.set(route);
+    }
+
+    /// The matched route metadata recorded by routing.
+    pub fn current_route(&self) -> Option<&Arc<dyn Any + Send + Sync>> {
+        self.current_route.get()
+    }
+
+    /// Record the outer `ResponseBoundary`'s snapshot of the request parts, returning `true` when
+    /// this call recorded the first snapshot.
+    pub fn set_boundary_snapshot(&self, parts: Arc<http::request::Parts>) -> bool {
+        self.boundary_snapshot.set(parts).is_ok()
+    }
+
+    /// The outer `ResponseBoundary`'s snapshot of the request parts, if recorded.
+    pub fn boundary_snapshot(&self) -> Option<&Arc<http::request::Parts>> {
+        self.boundary_snapshot.get()
+    }
+
+    /// Marks the outer `ResponseBoundary`'s snapshot as still identical to the current request's
+    /// parts (all global middleware ran synchronously without mutating the request), so a leaf
+    /// route's `ResponseBoundary` can skip cloning `http::request::Parts`.
+    pub fn mark_boundary_snapshot_clean(&self) {
+        self.boundary_snapshot_clean.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the outer `ResponseBoundary`'s snapshot is still identical to the current request's
+    /// parts.
+    pub fn is_boundary_snapshot_clean(&self) -> bool {
+        self.boundary_snapshot_clean.load(Ordering::Relaxed) && self.boundary_snapshot.get().is_some()
+    }
+
+    pub fn referer(&self) -> Option<String> {
+        self.referer.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Updates the request's `Referer` as middleware left it, so rewriting or removing the header
+    /// changes where `Redirect::back()` leads.
+    pub fn set_referer(&self, referer: Option<&str>) {
+        let mut current = self.referer.lock().unwrap_or_else(PoisonError::into_inner);
+        if current.as_deref() != referer {
+            *current = referer.map(str::to_owned);
+        }
     }
 
     /// The `X-Socket-ID` header, which names the browser's broadcast connection.
@@ -163,17 +406,56 @@ impl RequestState {
 
     /// The input the request's form was validated from, which a failed validation flashes.
     pub fn form_input(&self) -> Option<Arc<serde_json::Map<String, serde_json::Value>>> {
-        self.input.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        let input = self
+            .cold
+            .get()?
+            .input
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        let made = input.made.get_or_init(|| {
+            let make = input.make.lock().unwrap_or_else(PoisonError::into_inner).take();
+            make.map_or_else(Default::default, |make| make())
+        });
+
+        Some(Arc::clone(made))
     }
 
-    pub fn set_form_input(&self, input: Arc<serde_json::Map<String, serde_json::Value>>) {
-        *self.input.lock().unwrap_or_else(PoisonError::into_inner) = Some(input);
+    /// The request's submitted `_form` field, read without converting the whole body to JSON.
+    pub fn submitted_form(&self) -> Option<String> {
+        let input = self
+            .cold
+            .get()?
+            .input
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        (input.submitted_form)()
+    }
+
+    /// Register lazy providers for the request's submitted `_form` name and flashable form input.
+    pub fn set_form_input(
+        &self,
+        submitted_form: impl Fn() -> Option<String> + Send + Sync + 'static,
+        input: impl FnOnce() -> Arc<serde_json::Map<String, serde_json::Value>> + Send + 'static,
+    ) {
+        let input = FormInput {
+            submitted_form: Box::new(submitted_form),
+            make: Mutex::new(Some(Box::new(input))),
+            made: OnceLock::new(),
+        };
+        *self
+            .cold
+            .get_or_init(Box::default)
+            .input
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(input));
     }
 
     /// The request's own `T`, created the first time it's asked for. The session keeps the
     /// request's session here, for example.
     pub fn local<T: Default + Send + Sync + 'static>(&self) -> Arc<T> {
-        self.locals.get()
+        self.cold.get_or_init(Box::default).locals.get()
     }
 }
 
@@ -201,6 +483,10 @@ impl Context {
     pub(crate) fn without_factory(mut self) -> Self {
         self.building = None;
         self
+    }
+
+    pub(crate) fn reporter(&self) -> &Reporter {
+        &self.state.app.reporter
     }
 
     /// Returns the context of the current task, or `None` outside the application, such as in a
@@ -281,7 +567,7 @@ impl Context {
     }
 
     pub(crate) fn memos(&self) -> &Memos {
-        &self.state.memos
+        &self.state.cold().memos
     }
 }
 
@@ -322,6 +608,9 @@ pub trait Internals: Sized {
     /// code that isn't a future.
     fn sync_scope<R>(self, function: impl FnOnce() -> R) -> R;
 
+    /// Borrows the current task's context without cloning its `Arc`.
+    fn with_current<R>(function: impl FnOnce(&Self) -> R) -> Option<R>;
+
     /// This context outside its database transaction, for work that outlives the code that opened it.
     #[cfg(feature = "database")]
     #[must_use]
@@ -336,6 +625,13 @@ pub trait Internals: Sized {
     ///
     /// Returns an error when the application's key is missing or invalid.
     fn encrypter(&self) -> Result<&Encrypter>;
+
+    /// The application's encrypter, or its key error.
+    ///
+    /// # Errors
+    ///
+    /// Returns the application's [`KeyError`] when the key is missing or invalid.
+    fn encrypter_result(&self) -> std::result::Result<Encrypter, KeyError>;
 
     /// The application's container.
     fn services(&self) -> &Services;
@@ -370,6 +666,9 @@ pub trait Internals: Sized {
     /// Resolves at the shutdown deadline, when handlers and response bodies must stop.
     fn cutting_off(&self) -> impl Future<Output = ()> + Send + 'static;
 
+    /// Whether the shutdown deadline has already been reached.
+    fn is_cut_off(&self) -> bool;
+
     /// The state of the request this context belongs to, or `None` outside a request.
     fn request(&self) -> Option<&RequestState>;
 
@@ -396,11 +695,7 @@ impl Internals for Context {
         Self {
             state: Arc::new(State {
                 app,
-                memos: Memos::default(),
-                #[cfg(feature = "database")]
-                database_routing: crate::db::routing::States::default(),
-                values: Mutex::default(),
-                locals: Locals::default(),
+                cold: OnceLock::new(),
                 request,
             }),
             building: None,
@@ -446,6 +741,10 @@ impl Internals for Context {
         CURRENT.sync_scope(self, function)
     }
 
+    fn with_current<R>(function: impl FnOnce(&Self) -> R) -> Option<R> {
+        CURRENT.try_with(function).ok()
+    }
+
     #[cfg(feature = "database")]
     fn without_database_transaction(mut self) -> Self {
         self.transaction = None;
@@ -458,6 +757,10 @@ impl Internals for Context {
 
     fn encrypter(&self) -> Result<&Encrypter> {
         Ok(self.state.app.encrypter.as_ref().map_err(Clone::clone)?)
+    }
+
+    fn encrypter_result(&self) -> std::result::Result<Encrypter, KeyError> {
+        self.state.app.encrypter.clone()
     }
 
     fn services(&self) -> &Services {
@@ -507,6 +810,10 @@ impl Internals for Context {
         self.state.app.shutdown.cutting_off()
     }
 
+    fn is_cut_off(&self) -> bool {
+        self.state.app.shutdown.is_cut_off()
+    }
+
     fn request(&self) -> Option<&RequestState> {
         self.state.request.as_ref()
     }
@@ -515,15 +822,18 @@ impl Internals for Context {
         self.state
             .request
             .as_ref()
-            .map_or(&self.state.app.config.app.url, |request| &request.origin)
+            .map_or(&self.state.app.config.app.url, RequestState::origin)
     }
 
     fn local<T: Default + Send + Sync + 'static>(&self) -> Arc<T> {
-        self.state.locals.get()
+        self.state.cold().locals.get()
     }
 
     fn values(&self) -> Arc<Values> {
-        Arc::clone(&self.state.values.lock().unwrap_or_else(PoisonError::into_inner))
+        match self.state.cold.get() {
+            Some(cold) => Arc::clone(&cold.values.lock().unwrap_or_else(PoisonError::into_inner)),
+            None => Arc::clone(&EMPTY_VALUES),
+        }
     }
 
     fn restore_values(&self, logged: Map<String, Value>, hidden: Map<String, Value>) {
@@ -532,7 +842,7 @@ impl Internals for Context {
 
     #[cfg(feature = "database")]
     fn database_routing(&self, id: u64) -> Arc<crate::db::routing::RoutingState> {
-        self.state.database_routing.get(id)
+        self.state.cold().database_routing.get(id)
     }
 }
 
@@ -563,11 +873,23 @@ impl App {
             shutdown: Shutdown::default(),
             clock: Clock::default(),
             lottery_draws: crate::lottery::Draws::default(),
-            host: std::sync::OnceLock::new(),
+            host: OnceLock::new(),
             parts: TypeMap::default(),
             config,
         })
     }
+}
+
+/// Returns `T` from `extensions`, or reads it from the active [`Context`] when present.
+pub fn from_request_or_context<T: Clone + Send + Sync + 'static>(
+    extensions: &http::Extensions,
+    from_context: impl FnOnce(&Context) -> T,
+) -> Option<T> {
+    if let Some(value) = extensions.get::<T>() {
+        return Some(value.clone());
+    }
+
+    Context::with_current(from_context)
 }
 
 impl fmt::Debug for Context {

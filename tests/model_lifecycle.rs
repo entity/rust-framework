@@ -409,6 +409,54 @@ async fn each_write_dispatches_its_event_once_with_the_model() -> laravel::Resul
 }
 
 #[tokio::test]
+async fn a_failed_update_can_be_retried_on_the_same_model() -> laravel::Result<()> {
+    let app = app();
+    app.travel_to(at("2026-11-03T09:00:00Z"));
+
+    app.scope(async || {
+        create_tables().await?;
+        let mut alice = create!(User { ..new_user("Alice") }).await?;
+        let bob = create!(User { ..new_user("Bob") }).await?;
+
+        app.travel_to(at("2026-11-03T10:00:00Z"));
+        let error = update!(alice { ..new_user("Bob") }).await.unwrap_err();
+        assert!(db::is_unique_violation(&error));
+        assert_eq!(alice.name, "Alice");
+        assert_eq!(alice.email, "alice@laravel.com");
+        assert_eq!(alice.updated_at, at("2026-11-03T09:00:00Z"));
+
+        bob.delete().await?;
+        update!(alice { ..new_user("Bob") }).await?;
+        let stored = User::find_or_fail(alice.id).await?;
+        assert_eq!(stored.name, "Bob");
+        assert_eq!(stored.email, "bob@laravel.com");
+        assert_eq!(stored.updated_at, at("2026-11-03T10:00:00Z"));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn the_model_keeps_the_written_values_when_an_updated_listener_fails() -> laravel::Result<()> {
+    let app = configure()
+        .with_events(|events, _| {
+            events.listen(|_: Event<Updated<Member>>| async { Err::<(), _>(laravel::abort(503)) });
+        })
+        .create();
+
+    app.scope(async || {
+        create_tables().await?;
+        let mut member = create!(Member { name: "Alice" }).await?;
+        let error = update!(member { name: "Bob" }).await.unwrap_err();
+        assert_eq!(error.status(), 503);
+        assert_eq!(member.name, "Bob");
+        assert_eq!(Member::find_or_fail(member.id).await?.name, "Bob");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn changes_read_typed_values_from_before_and_after_the_update() -> laravel::Result<()> {
     let app = app();
     let recorded = app.resolve::<Recorded>().await;
@@ -676,6 +724,7 @@ async fn a_hook_error_stops_the_write_and_reaches_the_caller() -> laravel::Resul
         let mut article = taylor.articles().create().fill(new_article("Hello")).await?;
         let error = update!(article { title: "Forbidden" }).await.unwrap_err();
         assert_eq!(error.status(), 422);
+        assert_eq!(article.title, "Hello");
         assert_eq!(Article::find_or_fail(article.id).await?.title, "Hello");
 
         let mut locked = new_article("Locked");

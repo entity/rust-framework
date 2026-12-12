@@ -1,11 +1,15 @@
 use crate::http::{IntoResponse, Response};
 use http::{HeaderValue, StatusCode, header};
+use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use serde::Serialize;
 
 use super::IntoStatusCode;
 use super::flash::Flash;
 use super::response_headers::PendingHeaders;
 use crate::error::Result;
+
+/// The bytes a URL's fragment percent-encodes, as the WHATWG URL standard lists them.
+const FRAGMENT: &AsciiSet = &CONTROLS.add(b' ').add(b'"').add(b'<').add(b'>').add(b'`');
 
 /// A redirect, with a `302 Found` status by default.
 ///
@@ -116,7 +120,7 @@ impl Redirect {
     }
 
     /// Add a fragment to the target URL, such as `comment-12` for `#comment-12`, replacing any
-    /// fragment the URL already has.
+    /// fragment the URL already has. Spaces and non-ASCII characters are percent-encoded.
     ///
     /// ```no_run
     /// use laravel::http::Redirect;
@@ -132,7 +136,10 @@ impl Redirect {
         if let Ok(target) = &mut self.target {
             target.truncate(target.find('#').unwrap_or(target.len()));
             target.push('#');
-            target.push_str(fragment.strip_prefix('#').unwrap_or(fragment));
+            target.extend(utf8_percent_encode(
+                fragment.strip_prefix('#').unwrap_or(fragment),
+                FRAGMENT,
+            ));
         }
         self
     }
@@ -162,5 +169,28 @@ impl IntoResponse for Redirect {
             Err(_) => crate::error::fail(format!("can't redirect to `{target}`: it isn't a valid header value"))
                 .into_response(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fragments_are_percent_encoded_for_the_location_header() {
+        let redirect = Redirect::to("/posts/1?tab=comments#top").with_fragment("#коментар 3");
+
+        assert_eq!(
+            redirect.target.as_deref().unwrap(),
+            "/posts/1?tab=comments#%D0%BA%D0%BE%D0%BC%D0%B5%D0%BD%D1%82%D0%B0%D1%80%203"
+        );
+        assert!(HeaderValue::try_from(redirect.target.unwrap()).is_ok());
+    }
+
+    #[test]
+    fn encoded_fragments_stay_as_written() {
+        let redirect = Redirect::to("/docs").with_fragment("caf%C3%A9-menu");
+
+        assert_eq!(redirect.target.as_deref().unwrap(), "/docs#caf%C3%A9-menu");
     }
 }

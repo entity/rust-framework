@@ -1,4 +1,3 @@
-use crate::console::ConsoleInternals as _;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,7 +18,7 @@ use crate::cache::Lock;
 use crate::config::cache::StoreConfig;
 use crate::console::markup::clean;
 use crate::console::theme::elapsed;
-use crate::console::{Commands, Console, Invoke, clap, trap_stop};
+use crate::console::{Commands, Console, ConsoleInternals as _, Invoke, clap, trap_stop};
 use crate::container::Inject;
 use crate::context::{Context, Internals};
 use crate::errors::panic;
@@ -41,7 +40,7 @@ const INTERRUPT: &str = "laravel:schedule-interrupt";
 const INTERRUPT_POLL: Duration = Duration::from_secs(1);
 
 /// How long the signal stays in the cache, well past the end of every run it interrupts.
-const INTERRUPT_KEPT_FOR: Duration = Duration::from_secs(60 * 60);
+const INTERRUPT_KEPT_FOR: Duration = Duration::from_hours(1);
 
 /// Interrupt the current scheduler run.
 #[derive(clap::Parser)]
@@ -96,7 +95,7 @@ impl InterruptSignal {
         let read = panic::catch(async { cache_store(self.store.as_deref())?.get::<String>(INTERRUPT).await }).await;
         match (read, &self.started_with) {
             (Ok(value), None) => self.started_with = Some(value),
-            // Only a new signal interrupts, not one that expired or `cache:clear` removed.
+            // Only a new signal interrupts, not one that expired or `cache:clear` removed...
             (Ok(value), Some(started_with)) => self.received |= value.is_some() && value != *started_with,
             (Err(error), _) => crate::foundation::telemetry::logging(&error, || {
                 tracing::warn!(
@@ -190,18 +189,20 @@ impl Run {
             tokio::select! {
                 biased;
                 Ok(()) = stop.changed() => {}
-                // The first tick reads the signal before any task starts.
+                // The first tick reads the signal before any task starts...
                 _ = polls.tick(), if has_repeats && !finished => {
                     interrupt.check().instrument(untraced()).await;
                 }
                 Some(completion) = running.next(), if !running.is_empty() => {
-                    let (index, result): (usize, Result<(Option<Progress>, bool)>) = completion;
+                    let (index, result): (usize, Result<AttemptOutcome>) = completion;
                     active[index] = false;
-                    if blocking == Some(index) { blocking = None; }
+                    if blocking == Some(index) {
+                        blocking = None;
+                    }
                     let progress = match result {
-                        Ok((progress, task_failed)) => {
-                            failed |= task_failed;
-                            progress
+                        Ok(outcome) => {
+                            failed |= outcome.failed;
+                            outcome.progress
                         }
                         Err(error) => {
                             failed = true;
@@ -223,7 +224,9 @@ impl Run {
                     let (position, index) = candidate.expect("eligible task");
                     let task = &schedule.tasks[index];
                     let checked = Instant::now();
-                    if *stop.borrow() { continue; }
+                    if *stop.borrow() {
+                        continue;
+                    }
                     if initial < due.len() {
                         initial += 1;
                     } else if checked >= deadline {
@@ -232,12 +235,16 @@ impl Run {
                         repeat_cursor = (position + 1) % due.len();
                     }
                     repeats[index] = task.repeat_seconds.map(|seconds| checked + Duration::from_secs(u64::from(seconds)));
-                    if active[index] { continue; }
+                    if active[index] {
+                        continue;
+                    }
                     active[index] = true;
-                    if task.blocking { blocking = Some(index); }
+                    if task.blocking {
+                        blocking = Some(index);
+                    }
                     let invocation = invocation.clone();
                     let handle = crate::task::spawn(async move { panic::catch(invocation.attempt(index)).await });
-                    running.push(async move { (index, handle.await.map_err(crate::Error::from).and_then(|result| result)) });
+                    running.push(async move { (index, handle.await.map_err(crate::Error::from).flatten()) });
                 }
                 () = tokio::time::sleep_until(next), if !finished && blocking.is_none() && initial == due.len() => {}
             }
@@ -248,6 +255,11 @@ impl Run {
         }
         Ok(u8::from(failed))
     }
+}
+
+struct AttemptOutcome {
+    progress: Option<Progress>,
+    failed: bool,
 }
 
 enum Progress {
@@ -304,7 +316,7 @@ enum Admission {
 
 impl Invocation {
     /// Run one task, returning its progress line and whether the task or a listener failed.
-    async fn attempt(self, index: usize) -> Result<(Option<Progress>, bool)> {
+    async fn attempt(self, index: usize) -> Result<AttemptOutcome> {
         let task = &self.schedule.tasks[index];
         let task_span = || {
             tracing::info_span!(
@@ -312,6 +324,8 @@ impl Invocation {
                 "scheduled_task",
                 task = %task.description,
                 otel.name = %task.description,
+                sentry.name = %task.description,
+                sentry.op = "schedule.task",
                 otel.status_code = tracing::field::Empty,
             )
         };
@@ -322,7 +336,10 @@ impl Invocation {
                 let overlap = match panic::catch(self.admit(index)).await {
                     Ok(Admission::Admitted(overlap)) => overlap,
                     Ok(Admission::Skipped) => {
-                        return Ok((None, emit(ScheduledTaskSkipped { task: task.info() }).await));
+                        return Ok(AttemptOutcome {
+                            progress: None,
+                            failed: emit(ScheduledTaskSkipped { task: task.info() }).await,
+                        });
                     }
                     Err(error) => {
                         let span = task_span();
@@ -336,7 +353,10 @@ impl Invocation {
                         };
                         return async {
                             Context::expect("scheduled filter failure").report_rendered(&error);
-                            Ok((Some(fail(result).await), true))
+                            Ok(AttemptOutcome {
+                                progress: Some(fail(result).await),
+                                failed: true,
+                            })
                         }
                         .instrument(span)
                         .await;
@@ -359,7 +379,10 @@ impl Invocation {
                     failed |= emit(ScheduledTaskFinished { result: result.clone() }).await;
                     if let Some(error) = &result.error {
                         crate::foundation::telemetry::fail(&span, error);
-                        return Ok((Some(fail(result).await), true));
+                        return Ok(AttemptOutcome {
+                            progress: Some(fail(result).await),
+                            failed: true,
+                        });
                     }
                     if failed {
                         // A failed listener has no reason of its own...
@@ -373,7 +396,10 @@ impl Invocation {
                         name: result.task.name.clone(),
                         duration: result.duration.into(),
                     };
-                    Ok((Some(progress), failed))
+                    Ok(AttemptOutcome {
+                        progress: Some(progress),
+                        failed,
+                    })
                 }
                 .instrument(task_span())
                 .await

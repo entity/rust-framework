@@ -1,11 +1,9 @@
 //! `laravel::feature`, which the `laravel-rust` package documents.
 
-#[doc(hidden)]
-pub mod any;
+mod any;
 mod check;
 mod middleware;
-#[doc(hidden)]
-pub mod store;
+mod store;
 
 use std::any::{Any, TypeId};
 use std::fmt;
@@ -19,16 +17,12 @@ use crate::auth::Authenticatable;
 use crate::context::{Context, Internals};
 use crate::error::Result;
 
-pub use self::any::{AnyFlag, defined, find};
-#[doc(hidden)]
+pub use self::any::{AnyFlag, defined, find, similar};
 pub use self::check::{Fakes, Memos};
-pub(crate) use self::middleware::Shared;
 #[cfg(feature = "minijinja")]
-#[doc(hidden)]
 pub use self::middleware::add_template_function;
 pub use self::middleware::{__RequestScope, RequireFeature, ShareFeatures};
-use self::store::Store;
-pub use self::store::{Drivers, FeatureStore, StoredValues};
+pub use self::store::{Drivers, DriversInternals, FeatureStore, Store, StoredValues};
 
 /// Make a function a feature flag.
 ///
@@ -854,7 +848,7 @@ pub fn fake<F: Feature>(feature: F, value: F::Value) {
         .unwrap_or_else(|error| panic!("the fake value of the `{}` feature doesn't serialize: {error}", F::NAME));
 
     Context::expect("laravel::feature::fake()")
-        .part::<crate::feature::Fakes>()
+        .part::<Fakes>()
         .insert(F::NAME, check::Fake::Value(json));
 }
 
@@ -889,7 +883,7 @@ pub fn fake_using<F: Feature>(feature: F, using: impl for<'a> Fn(F::__Input<'a>)
     let using: check::Using<F> = Box::new(using);
 
     Context::expect("laravel::feature::fake_using()")
-        .part::<crate::feature::Fakes>()
+        .part::<Fakes>()
         .insert(F::NAME, check::Fake::Using(std::sync::Arc::new(using)));
 }
 
@@ -1133,10 +1127,8 @@ type Erased<'a> = Option<&'a (dyn Any + Send + Sync)>;
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct __Registration {
-    #[doc(hidden)]
-    pub name: &'static str,
-    #[doc(hidden)]
-    pub type_name: fn() -> &'static str,
+    pub(crate) name: &'static str,
+    pub(crate) type_name: fn() -> &'static str,
     pub(crate) scope: fn() -> TypeId,
     pub(crate) scope_name: fn() -> &'static str,
     pub(crate) rich: bool,
@@ -1173,6 +1165,13 @@ impl __Registration {
 }
 
 inventory::collect!(__Registration);
+
+/// Every registered feature's stored name and Rust type name, for checking duplicates at boot.
+pub fn registered_names() -> impl Iterator<Item = (&'static str, &'static str)> {
+    inventory::iter::<__Registration>
+        .into_iter()
+        .map(|feature| (feature.name, (feature.type_name)()))
+}
 
 fn lookup_json<F: Feature>(context: &Context, scope: Erased<'_>) -> Result<check::Lookup<serde_json::Value>> {
     Ok(match check::lookup::<F>(context, downcast::<F>(scope)) {

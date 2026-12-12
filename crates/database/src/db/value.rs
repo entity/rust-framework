@@ -1,47 +1,25 @@
+//! Driver-neutral parameter values bound to database queries.
+
 use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
+use crate::str::Ulid;
 use jiff::civil::{Date, DateTime, Time};
 use jiff::{Timestamp, ZonedDateTime};
-use ulid::Ulid;
 use uuid::Uuid;
 
 use crate::numeric::Decimal;
 
-/// A value to bind to a driver-neutral query, which keeps its SQL type even when it's NULL.
+/// A value to bind to a query, which keeps its SQL type even when it's NULL.
 ///
-/// Every type `AnyQuery::bind` and `db::query!` accept converts into a `Value`, including references
+/// Every type `Query::bind` and `db::query!` accept converts into a `Value`, including references
 /// and `Option`s, with `None` as a typed NULL. Bytes bind as binary. Collections of
-/// [`JsonElement`](super::JsonElement) types, and types that derive `db::Json`, bind as JSON. A
-/// `Value` can't be a native PostgreSQL array, so bind a collection as JSON or spread it into
-/// parameters with `{...values}`.
+/// [`JsonElement`](super::JsonElement) types, and types that derive `db::Json`, bind as JSON.
 ///
-/// Dates and times keep their instant, not the timezone they were shown in. A value stored without
-/// a timezone is a UTC time, because `SQLx` runs connections in UTC, so keep MySQL's session
-/// `time_zone` at `+00:00`. PostgreSQL and MySQL keep times to the microsecond, and SQLite's text
-/// format keeps nanoseconds.
-///
-/// ```
-/// use laravel::db::Value;
-///
-/// let text: Value = "hello".into();
-/// let null: Value = None::<i64>.into();
-/// ```
-///
-/// ```no_run
-/// # async fn example() -> laravel::Result<()> {
-/// use laravel::{db, numeric::Decimal, time::{Timestamp, civil::Date}};
-///
-/// let day: Date = "2024-02-29".parse()?;
-/// let created_at: Timestamp = "2024-02-29T15:30:00Z".parse()?;
-/// let amount: Decimal = "19.99".parse()?;
-///
-/// db::query!("INSERT INTO orders (day, created_at, amount) VALUES ({day}, {created_at}, {amount})")
-///     .insert()
-///     .await?;
-/// # Ok(()) }
-/// ```
+/// Dates and times keep their instant, not the timezone they were shown in. Connections run in UTC,
+/// so a value stored without a timezone is a UTC time. PostgreSQL and MySQL keep times to the
+/// microsecond, and SQLite's text format keeps nanoseconds.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Value<'a> {
@@ -81,10 +59,6 @@ pub enum Value<'a> {
     /// A ULID stored as text.
     Ulid(Option<Ulid>),
     /// A vector embedding or SQL NULL, on PostgreSQL with pgvector and on MariaDB 11.7 or later.
-    ///
-    /// Raw SQL binds it as a `vector` on PostgreSQL and as packed floats on MariaDB, which both
-    /// read without a cast, as in `INSERT INTO posts (embedding) VALUES ($1)` or
-    /// `ORDER BY embedding <=> $1`.
     Vector(Option<Cow<'a, [f32]>>),
 }
 
@@ -93,7 +67,9 @@ impl Value<'_> {
     /// that doesn't derive `db::Json`. If serialization fails, the query returns the error when it
     /// runs.
     pub fn json(value: impl serde::Serialize) -> Self {
-        Self::Json(Some(EncodedJson(serde_json::to_value(value).map_err(Arc::new))))
+        Self::Json(Some(EncodedJson(
+            serde_json::to_value(value).map(JsonPayload::Value).map_err(Arc::new),
+        )))
     }
 
     #[doc(hidden)]
@@ -155,9 +131,26 @@ impl Value<'_> {
         }
     }
 
-    /// This value as a JSON document. SQL NULL becomes JSON null, and decimals become exact numbers.
-    pub(crate) fn to_json(&self) -> crate::Result<serde_json::Value> {
-        let json = match self {
+    /// This value as an encoded JSON document. SQL NULL becomes JSON null, and decimals become exact numbers.
+    pub(crate) fn to_encoded_json(&self) -> crate::Result<EncodedJson> {
+        Ok(EncodedJson(Ok(self.json_payload()?)))
+    }
+
+    /// This value serialized as a JSON string, preserving exact decimal numbers.
+    pub(crate) fn to_json_string(&self) -> crate::Result<String> {
+        Ok(self.json_payload()?.to_json_string())
+    }
+
+    /// This value as a [`serde_json::Value`]. Decimals that fit in `i64`/`f64` become JSON numbers.
+    pub(crate) fn to_json_value(&self) -> crate::Result<serde_json::Value> {
+        match self.json_payload()? {
+            JsonPayload::Value(value) => Ok(value),
+            JsonPayload::Raw(raw) => Ok(serde_json::from_str(raw.get())?),
+        }
+    }
+
+    fn json_payload(&self) -> crate::Result<JsonPayload> {
+        let value = match self {
             Self::Boolean(value) => serde_json::to_value(value),
             Self::SmallInteger(value) => serde_json::to_value(value),
             Self::Integer(value) => serde_json::to_value(value),
@@ -172,21 +165,62 @@ impl Value<'_> {
             Self::DateTime(value) => serde_json::to_value(value),
             Self::Timestamp(value) => serde_json::to_value(value),
             Self::Decimal(None) | Self::Json(None) => Ok(serde_json::Value::Null),
-            Self::Decimal(Some(value)) => value.to_string().parse().map(serde_json::Value::Number),
+            Self::Decimal(Some(value)) => {
+                return Ok(JsonPayload::Raw(serde_json::value::RawValue::from_string(
+                    value.to_string(),
+                )?));
+            }
             Self::Json(Some(EncodedJson(json))) => return json.clone().map_err(crate::Error::from),
             Self::Uuid(value) => serde_json::to_value(value),
             Self::Ulid(value) => serde_json::to_value(value),
             Self::Vector(value) => serde_json::to_value(value),
         };
 
-        Ok(json?)
+        Ok(JsonPayload::Value(value?))
+    }
+}
+
+/// The JSON payload inside an [`EncodedJson`].
+#[derive(Clone, Debug)]
+pub(crate) enum JsonPayload {
+    Value(serde_json::Value),
+    Raw(Box<serde_json::value::RawValue>),
+}
+
+impl JsonPayload {
+    pub(crate) fn to_json_string(&self) -> String {
+        match self {
+            Self::Value(value) => value.to_string(),
+            Self::Raw(raw) => raw.get().to_owned(),
+        }
+    }
+}
+
+impl PartialEq for JsonPayload {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Value(left), Self::Value(right)) => left == right,
+            (Self::Raw(left), Self::Raw(right)) => left.get() == right.get(),
+            (Self::Value(value), Self::Raw(raw)) | (Self::Raw(raw), Self::Value(value)) => {
+                serde_json::to_string(value).ok().as_deref() == Some(raw.get())
+            }
+        }
+    }
+}
+
+impl serde::Serialize for JsonPayload {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Value(value) => value.serialize(serializer),
+            Self::Raw(raw) => raw.serialize(serializer),
+        }
     }
 }
 
 /// The JSON that a [`Value::Json`] binds, or the error from serializing it. The query returns
 /// that error when it executes.
 #[derive(Clone, Debug)]
-pub struct EncodedJson(pub(crate) Result<serde_json::Value, Arc<serde_json::Error>>);
+pub struct EncodedJson(pub(crate) Result<JsonPayload, Arc<serde_json::Error>>);
 
 /// Equal when both hold the same JSON. A serialization error equals nothing.
 impl PartialEq for EncodedJson {
@@ -295,59 +329,6 @@ impl From<&&ZonedDateTime> for Value<'_> {
     }
 }
 
-#[cfg(any(feature = "database-postgres", feature = "database-sqlite"))]
-#[derive(Debug)]
-pub(super) struct SignedInteger(pub u64);
-
-#[cfg(any(feature = "database-postgres", feature = "database-sqlite"))]
-impl<DB: sqlx::Database> sqlx::Type<DB> for SignedInteger
-where
-    i64: sqlx::Type<DB>,
-{
-    fn type_info() -> DB::TypeInfo {
-        <i64 as sqlx::Type<DB>>::type_info()
-    }
-}
-
-#[cfg(any(feature = "database-postgres", feature = "database-sqlite"))]
-impl<'q, DB: sqlx::Database> sqlx::Encode<'q, DB> for SignedInteger
-where
-    i64: sqlx::Encode<'q, DB>,
-{
-    fn encode_by_ref(&self, buffer: &mut DB::ArgumentBuffer) -> Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
-        <i64 as sqlx::Encode<'q, DB>>::encode(i64::try_from(self.0)?, buffer)
-    }
-}
-
-/// A vector bound as pgvector's own type in its binary form: the dimension count, an unused
-/// word, and big-endian floats. PostgreSQL then reads the parameter as a `vector`, so raw SQL
-/// needs no cast.
-#[cfg(feature = "database-postgres")]
-#[derive(Debug)]
-pub(super) struct PgVector<'a>(pub Cow<'a, [f32]>);
-
-#[cfg(feature = "database-postgres")]
-impl sqlx::Type<sqlx::Postgres> for PgVector<'_> {
-    fn type_info() -> sqlx::postgres::PgTypeInfo {
-        sqlx::postgres::PgTypeInfo::with_name("vector")
-    }
-}
-
-#[cfg(feature = "database-postgres")]
-impl sqlx::Encode<'_, sqlx::Postgres> for PgVector<'_> {
-    fn encode_by_ref(
-        &self,
-        buffer: &mut sqlx::postgres::PgArgumentBuffer,
-    ) -> Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
-        buffer.extend(u16::try_from(self.0.len())?.to_be_bytes());
-        buffer.extend(0_u16.to_be_bytes());
-        for component in self.0.iter() {
-            buffer.extend(component.to_be_bytes());
-        }
-        Ok(sqlx::encode::IsNull::No)
-    }
-}
-
 impl Nullable for Decimal {
     fn null() -> Value<'static> {
         Value::Decimal(None)
@@ -427,28 +408,7 @@ where
 /// A type whose `Option` binds as a typed SQL NULL.
 ///
 /// Implement it alongside `From<T> for Value` so `Option<T>` binds too. Return the NULL of the
-/// variant that `T` encodes as. For a struct with one field, derive
-/// `Newtype` instead.
-///
-/// ```
-/// use laravel::db::{Nullable, Value};
-///
-/// struct Email(String);
-///
-/// impl From<Email> for Value<'_> {
-///     fn from(email: Email) -> Self {
-///         email.0.into()
-///     }
-/// }
-///
-/// impl Nullable for Email {
-///     fn null() -> Value<'static> {
-///         Value::Text(None)
-///     }
-/// }
-///
-/// let missing: Value = None::<Email>.into();
-/// ```
+/// variant that `T` encodes as. For a struct with one field, derive `Newtype` instead.
 pub trait Nullable {
     /// SQL NULL with this type's encoding.
     fn null() -> Value<'static>;
@@ -549,7 +509,7 @@ macro_rules! text_newtype_values {
         }
 
         impl $crate::db::Decode for $type {
-            fn decode(row: &$crate::db::AnyRow, index: usize) -> $crate::Result<Self> {
+            fn decode(row: &$crate::db::Row, index: usize) -> $crate::Result<Self> {
                 <String as $crate::db::Decode>::decode(row, index).map(Self)
             }
         }
@@ -558,3 +518,26 @@ macro_rules! text_newtype_values {
 
 text_newtype_values!(crate::hash::PasswordHash);
 text_newtype_values!(laravel_core::auth::RememberToken);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decimal_to_encoded_json_preserves_exact_precision() {
+        for raw in ["0.1", "12.00", "0.00", "-12345678901234567890.1234567890"] {
+            let decimal: Decimal = raw.parse().unwrap();
+            let value = Value::Decimal(Some(Cow::Borrowed(&decimal)));
+            let encoded = value.to_encoded_json().unwrap();
+            assert_eq!(value.to_json_string().unwrap(), raw);
+            assert_eq!(serde_json::to_string(&encoded).unwrap(), raw);
+        }
+
+        let null_decimal = Value::Decimal(None);
+        assert_eq!(null_decimal.to_json_string().unwrap(), "null");
+        assert_eq!(
+            serde_json::to_string(&null_decimal.to_encoded_json().unwrap()).unwrap(),
+            "null"
+        );
+    }
+}

@@ -1,10 +1,13 @@
 use serde::de::DeserializeOwned;
 
+use super::pattern::{encode_text, needs_encoding};
 use super::signed::InvalidSignature;
 use super::{CurrentRoute, Group, RouteHandler, RouteModel, signed};
 use crate::config::config_of;
+use crate::error::ErrorInternals as _;
 use crate::error::Result;
 use crate::http::Request;
+use crate::str::Str;
 
 impl Request {
     /// Whether the client expects a JSON response. That's the case when the request is for a
@@ -40,7 +43,16 @@ impl Request {
     /// # }
     /// ```
     pub fn current_route(&self) -> Option<&CurrentRoute> {
-        self.extension::<CurrentRoute>()
+        if let Some(route) = self.extension::<CurrentRoute>() {
+            return Some(route);
+        }
+        self.current_route_cache()
+            .get_or_init(|| {
+                use crate::context::Internals as _;
+                crate::context::Context::with_current(|ctx| ctx.request()?.current_route().cloned()).flatten()
+            })
+            .as_deref()
+            .and_then(|any| any.downcast_ref::<CurrentRoute>())
     }
 
     /// Whether the matched route's handler is the given handler, as in `route_is(users::show)`.
@@ -51,6 +63,22 @@ impl Request {
         H: RouteHandler<T>,
     {
         self.current_route().is_some_and(|route| route.is(handler))
+    }
+
+    /// Whether the path matches a pattern, where `*` is a wildcard, as in
+    /// `request.resembles("admin/*")`. Leading and trailing slashes don't matter.
+    ///
+    /// Write patterns as readable text, as you write route URIs: the pattern is percent-encoded as
+    /// browsers encode a path, so `café/*` matches `/caf%C3%A9/menu`.
+    pub fn resembles(&self, pattern: &str) -> bool {
+        let path = self.path().trim_matches('/');
+        let pattern = pattern.trim_matches('/');
+
+        if pattern.bytes().any(needs_encoding) {
+            path.resembles(&encode_text(pattern))
+        } else {
+            path.resembles(pattern)
+        }
     }
 
     /// A domain or path parameter of the matched route, such as `user` in `/users/{user}`. Returns

@@ -1,5 +1,4 @@
-use std::sync::{Arc, Mutex};
-
+use crate::support::statements;
 use laravel::config::database::ConnectionConfig;
 use laravel::db;
 use laravel::model::{
@@ -266,26 +265,6 @@ async fn seed() -> laravel::Result<()> {
         .await?;
 
     Ok(())
-}
-
-/// The SQL of every query that runs while `run` does.
-async fn statements<T>(run: impl AsyncFnOnce() -> laravel::Result<T>) -> laravel::Result<(T, Vec<String>)> {
-    let statements = Arc::new(Mutex::new(Vec::new()));
-    let listening = Arc::new(Mutex::new(true));
-    db::listen({
-        let statements = Arc::clone(&statements);
-        let listening = Arc::clone(&listening);
-        move |query| {
-            if *listening.lock().unwrap() {
-                statements.lock().unwrap().push(query.sql.clone());
-            }
-        }
-    });
-    let result = run().await?;
-    *listening.lock().unwrap() = false;
-    let statements = statements.lock().unwrap().clone();
-
-    Ok((result, statements))
 }
 
 fn titles(posts: &[Post]) -> Vec<&str> {
@@ -612,6 +591,337 @@ async fn with_sum_max_min_avg_and_exists_put_each_value_in_the_relation_field() 
 }
 
 #[tokio::test]
+async fn with_exists_max_and_min_use_correlated_subqueries_without_grouping_primary_key() -> laravel::Result<()> {
+    app()
+        .scope(async || {
+            seed().await?;
+            let (users, sql) = statements(async || {
+                User::query()
+                    .with_exists(User::posts)
+                    .with_max(User::posts, Post::votes)
+                    .with_min(User::posts, Post::title)
+                    .with_min(User::posts, Post::editor_id)
+                    .order_by(User::id)
+                    .get()
+                    .await
+            })
+            .await?;
+
+            let values: Vec<_> = users
+                .iter()
+                .map(|user| {
+                    (
+                        user.posts.exists(),
+                        user.posts.max(Post::votes),
+                        user.posts.min(Post::title),
+                        user.posts.min(Post::editor_id),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                values,
+                [
+                    (true, Some(30), Some("One".to_owned()), Some(2)),
+                    (true, Some(5), Some("Four".to_owned()), None),
+                    (false, None, None, None),
+                ]
+            );
+            assert_eq!(
+                sql.len(),
+                1,
+                "with_exists/max/min inline into the main select: {sql:#?}"
+            );
+            assert!(sql[0].contains("exists (") && !sql[0].contains("group by"), "{sql:#?}");
+
+            // `first`, `sole`, and `cursor_paginate` also inline the aggregates into one query...
+            let (first_user, sql) = statements(async || {
+                User::query()
+                    .with_exists(User::posts)
+                    .with_max(User::posts, Post::votes)
+                    .order_by(User::id)
+                    .first()
+                    .await
+            })
+            .await?;
+            let first_user = first_user.expect("first user");
+            assert_eq!(
+                (first_user.posts.exists(), first_user.posts.max(Post::votes)),
+                (true, Some(30))
+            );
+            assert_eq!(sql.len(), 1, "first() inlines aggregates: {sql:#?}");
+
+            let (sole_user, sql) = statements(async || {
+                User::query()
+                    .filter(User::id.eq(2))
+                    .with_exists(User::posts)
+                    .with_min(User::posts, Post::title)
+                    .sole()
+                    .await
+            })
+            .await?;
+            assert_eq!(
+                (sole_user.posts.exists(), sole_user.posts.min(Post::title)),
+                (true, Some("Four".to_owned()))
+            );
+            assert_eq!(sql.len(), 1, "sole() inlines aggregates: {sql:#?}");
+
+            let (page, sql) = statements(async || {
+                User::query()
+                    .with_exists(User::posts)
+                    .with_max(User::posts, Post::votes)
+                    .order_by(User::id)
+                    .cursor_paginate(2)
+                    .await
+            })
+            .await?;
+            let page_values: Vec<_> = page
+                .items()
+                .iter()
+                .map(|user| (user.posts.exists(), user.posts.max(Post::votes)))
+                .collect();
+            assert_eq!(page_values, [(true, Some(30)), (true, Some(5))]);
+            assert_eq!(sql.len(), 1, "cursor_paginate() inlines aggregates: {sql:#?}");
+
+            // `distinct` and `load_*` fall back to the correlated follow-up query without grouping PK...
+            let (distinct_users, sql) = statements(async || {
+                User::query()
+                    .distinct()
+                    .with_exists(User::posts)
+                    .order_by(User::id)
+                    .get()
+                    .await
+            })
+            .await?;
+            assert_eq!(
+                distinct_users
+                    .iter()
+                    .map(|user| user.posts.exists())
+                    .collect::<Vec<_>>(),
+                [true, true, false]
+            );
+            assert_eq!(
+                sql.len(),
+                2,
+                "distinct parent query falls back to follow-up aggregate: {sql:#?}"
+            );
+            assert!(
+                sql[1].contains("from `users`") && !sql[1].contains("group by"),
+                "{sql:#?}"
+            );
+
+            let mut loaded_users = User::query().order_by(User::id).get().await?;
+            let (_, sql) = statements(async || {
+                loaded_users.load_exists(User::posts).await?;
+                loaded_users.load_max(User::posts, Post::votes).await
+            })
+            .await?;
+            assert_eq!(
+                loaded_users
+                    .iter()
+                    .map(|user| (user.posts.exists(), user.posts.max(Post::votes)))
+                    .collect::<Vec<_>>(),
+                [(true, Some(30)), (true, Some(5)), (false, None)]
+            );
+            assert_eq!(sql.len(), 2, "{sql:#?}");
+            assert!(
+                sql.iter()
+                    .all(|statement| statement.contains("from `users`") && !statement.contains("group by")),
+                "{sql:#?}"
+            );
+
+            #[model(table = "posts")]
+            struct AuthorPost {
+                pub id: i64,
+                pub user_id: i64,
+                #[has_many(foreign_key = "user_id", local_key = "user_id")]
+                pub sibling_posts: HasMany<Post>,
+            }
+            let (siblings, sql) = statements(async || {
+                AuthorPost::query()
+                    .with_exists(AuthorPost::sibling_posts)
+                    .with_max(AuthorPost::sibling_posts, Post::votes)
+                    .order_by(AuthorPost::id)
+                    .get()
+                    .await
+            })
+            .await?;
+            let sibling_values: Vec<_> = siblings
+                .iter()
+                .map(|post| (post.sibling_posts.exists(), post.sibling_posts.max(Post::votes)))
+                .collect();
+            assert_eq!(
+                sibling_values,
+                [(true, Some(30)), (true, Some(30)), (true, Some(30)), (true, Some(5))]
+            );
+            assert_eq!(sql.len(), 1, "non-key local_key inlines on plain select: {sql:#?}");
+
+            let mut siblings = AuthorPost::query().order_by(AuthorPost::id).get().await?;
+            let (_, sql) = statements(async || {
+                siblings.load_exists(AuthorPost::sibling_posts).await?;
+                siblings.load_max(AuthorPost::sibling_posts, Post::votes).await
+            })
+            .await?;
+            assert_eq!(
+                siblings
+                    .iter()
+                    .map(|post| (post.sibling_posts.exists(), post.sibling_posts.max(Post::votes)))
+                    .collect::<Vec<_>>(),
+                [(true, Some(30)), (true, Some(30)), (true, Some(30)), (true, Some(5))]
+            );
+            assert!(
+                sql.iter()
+                    .all(|statement| statement.contains("group by `posts`.`user_id`")),
+                "a non-key local_key groups the parent rows in load_* to deduplicate them: {sql:#?}"
+            );
+
+            let (categories, sql) = statements(async || {
+                Category::query()
+                    .with_exists(Category::children)
+                    .with_max(Category::children, Category::name)
+                    .order_by(Category::id)
+                    .get()
+                    .await
+            })
+            .await?;
+            let children: Vec<_> = categories
+                .iter()
+                .map(|category| (category.children.exists(), category.children.max(Category::name)))
+                .collect();
+            assert_eq!(
+                children,
+                [(true, Some("Child".to_owned())), (false, None), (false, None)]
+            );
+            assert_eq!(sql.len(), 1, "self-relation aggregates inline into 1 query: {sql:#?}");
+            assert!(!sql[0].contains("group by"), "{sql:#?}");
+
+            // Chaining a grouped aggregate followed by an inlineable aggregate on the same slot...
+            // keeps last-call-wins semantics instead of letting the grouped query overwrite it...
+            let (users, sql) = statements(async || {
+                User::query()
+                    .with_max(
+                        User::posts.query(|posts| posts.group_by([Post::user_id]).filter(Post::votes.eq(10))),
+                        Post::votes,
+                    )
+                    .with_max(User::posts, Post::votes)
+                    .order_by(User::id)
+                    .get()
+                    .await
+            })
+            .await?;
+            assert_eq!(
+                users.iter().map(|user| user.posts.max(Post::votes)).collect::<Vec<_>>(),
+                [Some(30), Some(5), None]
+            );
+            assert_eq!(
+                sql.len(),
+                1,
+                "later aggregate replaces earlier duplicate slot: {sql:#?}"
+            );
+
+            // Single-model load_exists/load_max reads child rows directly without requiring the...
+            // parent row to still exist in the parent table...
+            let mut ghost = User::query().filter(User::id.eq(2)).sole().await?;
+            db::table("users").filter(db::col("id").eq(2)).delete().await?;
+            ghost.load_exists(User::posts).await?;
+            ghost.load_max(User::posts, Post::votes).await?;
+            assert_eq!((ghost.posts.exists(), ghost.posts.max(Post::votes)), (true, Some(5)));
+
+            // Inlined aggregate aliases never collide with a model column named `laravel_aggregate_0`...
+            db::default_connection()?
+                .schema()
+                .create("alias_parents", |table| {
+                    table.id();
+                    table.string("laravel_aggregate_0");
+                })
+                .await?;
+            db::table("alias_parents")
+                .insert([db::values! { "id": 1_i64, "laravel_aggregate_0": "tenant-a" }])
+                .await?;
+            #[model(table = "alias_parents")]
+            struct AliasParent {
+                pub id: i64,
+                pub laravel_aggregate_0: String,
+                #[has_many(foreign_key = "user_id")]
+                pub posts: HasMany<Post>,
+            }
+            let parent = AliasParent::query().with_exists(AliasParent::posts).sole().await?;
+            assert_eq!(parent.laravel_aggregate_0, "tenant-a");
+            assert!(parent.posts.exists());
+
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn with_exists_and_with_max_keep_grouped_queries_when_correlation_would_regress() -> laravel::Result<()> {
+    app()
+        .scope(async || {
+            seed().await?;
+            let (posts, sql) = statements(async || {
+                Post::query()
+                    .with_exists(Post::editor)
+                    .with_max(Post::user, User::id)
+                    .order_by(Post::id)
+                    .get()
+                    .await
+            })
+            .await?;
+
+            let values: Vec<_> = posts
+                .iter()
+                .map(|post| (post.editor.exists(), post.user.max(User::id)))
+                .collect();
+            assert_eq!(
+                values,
+                [(true, Some(1)), (false, Some(1)), (false, Some(1)), (false, Some(2))]
+            );
+            assert_eq!(sql.len(), 3, "{sql:#?}");
+            assert!(
+                sql[1..]
+                    .iter()
+                    .all(|statement| statement.contains("from `users`") && !statement.contains("from `posts`")),
+                "belongs_to reads related rows by key: {sql:#?}"
+            );
+
+            let (posts, sql) = statements(async || {
+                Post::query()
+                    .with_exists(Post::tags)
+                    .with_max(Post::tags, Tag::name)
+                    .order_by(Post::id)
+                    .get()
+                    .await
+            })
+            .await?;
+            let tags: Vec<_> = posts
+                .iter()
+                .map(|post| (post.tags.exists(), post.tags.max(Tag::name)))
+                .collect();
+            assert_eq!(
+                tags,
+                [
+                    (true, Some("rust".to_owned())),
+                    (true, Some("php".to_owned())),
+                    (false, None),
+                    (false, None),
+                ]
+            );
+            assert_eq!(sql.len(), 2, "{sql:#?}");
+            assert!(
+                sql[0].contains("exists (") && !sql[0].contains("group by"),
+                "belongs_to_many exists inlines so it stops at the first match: {sql:#?}"
+            );
+            assert!(
+                sql[1].contains("group by `post_tag`.`post_id`"),
+                "belongs_to_many max stays grouped instead of repeating the join per parent: {sql:#?}"
+            );
+
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
 async fn load_count_and_its_relatives_compute_for_models_you_already_have() -> laravel::Result<()> {
     app()
         .scope(async || {
@@ -719,7 +1029,7 @@ async fn aggregates_of_join_row_columns_read_the_join_table() -> laravel::Result
 }
 
 #[tokio::test]
-async fn aggregates_serialize_under_classic_keys_and_read_back() -> laravel::Result<()> {
+async fn aggregates_serialize_under_prefixed_keys_and_read_back() -> laravel::Result<()> {
     app()
         .scope(async || {
             seed().await?;
@@ -807,7 +1117,7 @@ async fn reading_a_value_the_query_didnt_compute_names_the_call_to_add() -> lara
 }
 
 #[tokio::test]
-async fn with_count_and_load() -> laravel::Result<()> {
+async fn with_count_counts_related_rows_and_count_falls_back_to_loaded_models() -> laravel::Result<()> {
     app()
         .scope(async || {
             seed().await?;
@@ -2124,6 +2434,22 @@ async fn join_row_values_fill_from_a_form_and_build_in_steps() -> laravel::Resul
             at("2026-11-03T09:00:00Z"),
             "values that set no column write nothing"
         );
+        let untouched = EditMembership {
+            level: Sometimes::Missing,
+            expires_at: Sometimes::Missing,
+        };
+        let changes = taylor
+            .roles()
+            .sync([
+                (1, joined!(Membership { ..&untouched })),
+                (2, joined!(Membership { ..&untouched })),
+            ])
+            .await?;
+        assert!(
+            changes.attached.is_empty() && changes.detached.is_empty() && changes.updated.is_empty(),
+            "a sync whose values set no column changes no row"
+        );
+        assert_eq!(row(2).await?.updated_at, at("2026-11-03T09:00:00Z"));
 
         let james = User::find_or_fail(3).await?;
         james.roles().attach((1, Membership::values().level("member"))).await?;

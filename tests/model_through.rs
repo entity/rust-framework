@@ -1,12 +1,11 @@
-use std::sync::{Arc, Mutex};
-
-use crate::support::on_each_database;
+use crate::support::{on_each_database, statements};
 use laravel::config::database::ConnectionConfig;
 use laravel::db;
 use laravel::model::{
     HasMany, HasManyThrough, HasOne, HasOneThrough, ModelList, MorphMany, MorphOne, MorphTo, MorphType, Relation,
     create, model, morph, update,
 };
+use laravel::str::Uuid;
 use laravel::testing::prelude::*;
 
 #[model]
@@ -42,6 +41,18 @@ pub struct Environment {
     pub largest_deployment: HasOne<Option<Deployment>>,
     #[morph_many(Note::notable)]
     pub notes: MorphMany<Note>,
+    #[has_one(latest_of_many)]
+    pub latest_release: HasOne<Option<Release>>,
+    #[has_one(of_many(Release::size, max))]
+    pub largest_release: HasOne<Option<Release>>,
+}
+
+/// A row with a `Uuid` key, which PostgreSQL's `max` and `min` don't accept.
+#[model]
+pub struct Release {
+    pub id: Uuid,
+    pub environment_id: i64,
+    pub size: i64,
 }
 
 #[model]
@@ -111,6 +122,8 @@ pub struct Category {
     pub children: HasMany<Category>,
     #[has_many_through(Category::children, Category::children)]
     pub grandchildren: HasManyThrough<Category>,
+    #[has_one(foreign_key = "parent_id", latest_of_many)]
+    pub latest_child: HasOne<Option<Category>>,
 }
 
 fn app(connection: ConnectionConfig) -> Application {
@@ -222,6 +235,14 @@ async fn seed() -> laravel::Result<()> {
         .await?;
     connection
         .schema()
+        .create("releases", |table| {
+            table.uuid("id").primary();
+            table.big_integer("environment_id");
+            table.big_integer("size");
+        })
+        .await?;
+    connection
+        .schema()
         .create("categories", |table| {
             table.id();
             table.big_integer("parent_id").nullable();
@@ -290,26 +311,6 @@ async fn seed() -> laravel::Result<()> {
         .await?;
 
     Ok(())
-}
-
-/// The SQL of every query that runs while `run` does.
-async fn statements<T>(run: impl AsyncFnOnce() -> laravel::Result<T>) -> laravel::Result<(T, Vec<String>)> {
-    let statements = Arc::new(Mutex::new(Vec::new()));
-    let listening = Arc::new(Mutex::new(true));
-    db::listen({
-        let statements = Arc::clone(&statements);
-        let listening = Arc::clone(&listening);
-        move |query| {
-            if *listening.lock().unwrap() {
-                statements.lock().unwrap().push(query.sql.clone());
-            }
-        }
-    });
-    let result = run().await?;
-    *listening.lock().unwrap() = false;
-    let statements = statements.lock().unwrap().clone();
-
-    Ok((result, statements))
 }
 
 /// The commits of `deployments`, sorted.
@@ -495,8 +496,7 @@ async fn a_through_relation_from_morph_many_reads_only_the_parents_type(app: App
             .order_by(Project::id)
             .get()
             .await?;
-        let replies: Vec<&str> = projects[0].replies.iter().map(|reply| reply.body.as_str()).collect();
-        let mut replies = replies;
+        let mut replies: Vec<&str> = projects[0].replies.iter().map(|reply| reply.body.as_str()).collect();
         replies.sort_unstable();
         assert_eq!(replies, ["r1", "r3"], "reply r2 is on environment 1's note");
         assert_eq!(projects[0].replies.count(), 2);
@@ -606,16 +606,21 @@ async fn aggregates_and_count_filters_reach_rows_through_the_intermediate_table(
             .await?;
         assert_eq!(grandparents, ["root"]);
 
-        let environments = Environment::query()
-            .with_max(Environment::latest_deployment, Deployment::size)
-            .with_count(Environment::deployments)
-            .order_by(Environment::id)
-            .get()
-            .await?;
-        let latest: Vec<(Option<i64>, u64)> = environments
+        let (environments, queries) = statements(async || {
+            Environment::query()
+                .with_exists(Environment::latest_deployment)
+                .with_max(Environment::latest_deployment, Deployment::size)
+                .with_count(Environment::deployments)
+                .order_by(Environment::id)
+                .get()
+                .await
+        })
+        .await?;
+        let latest: Vec<(bool, Option<i64>, u64)> = environments
             .iter()
             .map(|environment| {
                 (
+                    environment.latest_deployment.exists(),
                     environment.latest_deployment.max(Deployment::size),
                     environment.deployments.count(),
                 )
@@ -623,8 +628,45 @@ async fn aggregates_and_count_filters_reach_rows_through_the_intermediate_table(
             .collect();
         assert_eq!(
             latest,
-            [(Some(30), 2), (Some(5), 2), (Some(30), 2), (None, 0)],
+            [
+                (true, Some(30), 2),
+                (true, Some(5), 2),
+                (true, Some(30), 2),
+                (false, None, 0),
+            ],
             "an aggregate of one of many reads only the picked row"
+        );
+        assert!(
+            queries[1].contains("group by ") && queries[2].contains("group by "),
+            "of_many aggregates stay grouped so the picked set runs once: {queries:#?}"
+        );
+
+        let (projects, queries) = statements(async || {
+            Project::query()
+                .with_exists(Project::deployments)
+                .with_max(Project::deployments, Deployment::size)
+                .order_by(Project::id)
+                .get()
+                .await
+        })
+        .await?;
+        let through: Vec<(bool, Option<i64>)> = projects
+            .iter()
+            .map(|project| (project.deployments.exists(), project.deployments.max(Deployment::size)))
+            .collect();
+        assert_eq!(through, [(true, Some(30)), (true, Some(30)), (false, None)]);
+        assert_eq!(
+            queries.len(),
+            2,
+            "through exists inlines into the main select while max stays grouped: {queries:#?}"
+        );
+        assert!(
+            queries[0].contains("exists (") && !queries[0].contains("group by"),
+            "through exists correlates in the main select so it stops at the first match: {queries:#?}"
+        );
+        assert!(
+            queries[1].contains("group by "),
+            "through max stays grouped instead of repeating the join per parent: {queries:#?}"
         );
 
         let mut projects = Project::query().order_by(Project::id).get().await?;
@@ -663,7 +705,7 @@ async fn of_many_picks_one_row_per_parent(app: Application) -> laravel::Result<(
         assert_eq!(latest, [Some("c"), Some("f"), Some("e"), None]);
         let first: Vec<Option<&str>> = environments.iter().map(|it| commit(&it.first_deployment)).collect();
         assert_eq!(first, [Some("a"), Some("b"), Some("d"), None]);
-        // Deployment `b` has no size, and `d` and `e` tie, so the larger key wins.
+        // Deployment `b` has no size, and `d` and `e` tie, so the larger key wins...
         let largest: Vec<Option<&str>> = environments.iter().map(|it| commit(&it.largest_deployment)).collect();
         assert_eq!(largest, [Some("c"), Some("f"), Some("e"), None]);
 
@@ -682,6 +724,119 @@ async fn of_many_picks_one_row_per_parent(app: Application) -> laravel::Result<(
         );
         let cloud = Project::find_or_fail(1).await?;
         assert_eq!(cloud.latest_deployment().get().await?.len(), 1);
+
+        Ok(())
+    })
+    .await
+}
+
+/// A subquery correlated with each related row runs once per row, which MySQL makes quadratic in a
+/// parent's related rows, so `of_many` joins a grouped `max`/`min` subquery without `row_number()`.
+async fn of_many_picks_among_the_parents_rows_at_once(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        seed().await?;
+        let grouped = |sql: &String| sql.contains("group by") && !sql.contains("row_number()");
+
+        let (environments, queries) = statements(async || {
+            Environment::query()
+                .with(Environment::largest_deployment)
+                .with_count(Environment::latest_deployment)
+                .order_by(Environment::id)
+                .get()
+                .await
+        })
+        .await?;
+        assert_eq!(queries.len(), 3, "{queries:#?}");
+        assert!(queries[1..].iter().all(grouped), "{queries:#?}");
+        let largest: Vec<Option<&str>> = environments.iter().map(|it| commit(&it.largest_deployment)).collect();
+        assert_eq!(largest, [Some("c"), Some("f"), Some("e"), None]);
+        let counts: Vec<u64> = environments.iter().map(|it| it.latest_deployment.count()).collect();
+        assert_eq!(counts, [1, 1, 1, 0]);
+
+        let production = Environment::find_or_fail(1).await?;
+        let (latest, queries) = statements(async || production.latest_deployment().first().await).await?;
+        assert!(queries.iter().all(grouped), "{queries:#?}");
+        assert_eq!(latest.map(|it| it.commit), Some("c".to_owned()));
+
+        let (matched, queries) = statements(async || {
+            Environment::query()
+                .has_where(Environment::latest_deployment, Deployment::commit.eq("c"))
+                .get()
+                .await
+        })
+        .await?;
+        assert!(queries.iter().all(grouped), "{queries:#?}");
+        assert_eq!(matched.into_iter().map(|it| it.id).collect::<Vec<_>>(), [1]);
+
+        Ok(())
+    })
+    .await
+}
+
+/// `has`, `count`, and eager loading pick by a `Uuid` key, which PostgreSQL can't `max`, and
+/// through a self-relation, whose pick must compare each child with its own parent.
+async fn of_many_picks_by_uuid_keys_and_in_self_relations(app: Application) -> laravel::Result<()> {
+    app.scope(async || {
+        seed().await?;
+        db::table("releases")
+            .insert([
+                db::values! { id: Uuid::from_u128(1), environment_id: 1, size: 20 },
+                db::values! { id: Uuid::from_u128(2), environment_id: 1, size: 10 },
+                db::values! { id: Uuid::from_u128(3), environment_id: 1, size: 20 },
+                db::values! { id: Uuid::from_u128(4), environment_id: 2, size: 5 },
+            ])
+            .await?;
+        let ids = |environments: Vec<Environment>| environments.into_iter().map(|it| it.id).collect::<Vec<_>>();
+
+        let environments = Environment::query()
+            .with((Environment::latest_release, Environment::largest_release))
+            .order_by(Environment::id)
+            .get()
+            .await?;
+        let latest: Vec<Option<Uuid>> = environments
+            .iter()
+            .map(|it| it.latest_release.as_ref().map(|it| it.id))
+            .collect();
+        assert_eq!(latest, [Some(Uuid::from_u128(3)), Some(Uuid::from_u128(4)), None, None]);
+        // Releases 1 and 3 tie on size, so the larger key wins...
+        let largest: Vec<Option<Uuid>> = environments
+            .iter()
+            .map(|it| it.largest_release.as_ref().map(|it| it.id))
+            .collect();
+        assert_eq!(
+            largest,
+            [Some(Uuid::from_u128(3)), Some(Uuid::from_u128(4)), None, None]
+        );
+
+        let small = Environment::query()
+            .has_where(Environment::latest_release, Release::size.lt(10))
+            .get()
+            .await?;
+        assert_eq!(ids(small), [2]);
+        let counted = Environment::query()
+            .filter(Environment::largest_release.count().ge(1))
+            .order_by(Environment::id)
+            .get()
+            .await?;
+        assert_eq!(ids(counted), [1, 2]);
+
+        let names = |categories: Vec<Category>| categories.into_iter().map(|it| it.name).collect::<Vec<_>>();
+        let parents = Category::query()
+            .has(Category::latest_child)
+            .order_by(Category::id)
+            .get()
+            .await?;
+        assert_eq!(names(parents), ["root", "a", "b"]);
+        let on_a = Category::query()
+            .has_where(Category::latest_child, Category::name.eq("a"))
+            .get()
+            .await?;
+        assert_eq!(names(on_a), Vec::<String>::new(), "`a` isn't root's latest child");
+        let on_b = Category::query()
+            .has_where(Category::latest_child, Category::name.eq("b"))
+            .get()
+            .await?;
+        assert_eq!(names(on_b), ["root"]);
 
         Ok(())
     })
@@ -764,6 +919,8 @@ on_each_database! {
     a_through_relation_from_morph_many_reads_only_the_parents_type => "laravel_through_morph",
     a_through_relation_of_one_table_aliases_the_intermediate_rows => "laravel_through_self",
     of_many_picks_one_row_per_parent => "laravel_of_many_pick",
+    of_many_picks_among_the_parents_rows_at_once => "laravel_of_many_ranked",
+    of_many_picks_by_uuid_keys_and_in_self_relations => "laravel_of_many_uuid",
     conditions_on_of_many_apply_after_the_pick => "laravel_of_many_conditions",
     a_nested_binding_scopes_through_has_many_through => "laravel_through_bindings",
     aggregates_and_count_filters_reach_rows_through_the_intermediate_table => "laravel_through_aggregates",

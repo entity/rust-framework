@@ -2,10 +2,11 @@
 
 use std::fmt;
 
+use futures_util::future::BoxFuture;
+
 use super::{Column, Entries, Model};
 use crate::Result;
 use crate::db::{IntoExpr, Value, Values};
-use futures_util::future::BoxFuture;
 
 /// Code that runs before a model's writes.
 ///
@@ -78,7 +79,8 @@ pub trait Hooks: Sized + Send + Sync + 'static {
     ///
     /// # Errors
     ///
-    /// An error stops the write, and the update returns it. The model keeps its changes.
+    /// An error stops the write and returns to the caller. The model keeps the values it had
+    /// before the update.
     fn updating(&mut self, _changes: &Changes<Self>) -> impl Future<Output = Result<()>> + Send {
         async { Ok(()) }
     }

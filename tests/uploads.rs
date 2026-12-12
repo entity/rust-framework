@@ -451,6 +451,52 @@ async fn malformed_multipart_bodies_are_bad_requests() {
 }
 
 #[tokio::test]
+async fn a_guests_trickled_form_is_scanned_once() {
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(|config, _| {
+            config.app.key = Some(Encrypter::generate_key(Cipher::Aes256Cbc));
+            config.session.driver = Driver::Memory;
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route: &mut Router| {
+                route.post("/login", async |_request: Request| "logged in");
+            });
+        })
+        .create();
+    let body = format!(
+        "{}\r\n--b\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\n{}\r\n--b--\r\n",
+        "-b".repeat(2 << 20),
+        "x".repeat(4096)
+    );
+    let pieces: Vec<_> = body
+        .as_bytes()
+        .chunks(1024)
+        .map(bytes::Bytes::copy_from_slice)
+        .collect();
+    let trickled = futures_util::stream::unfold(pieces.into_iter(), |mut pieces| async move {
+        let piece = pieces.next()?;
+        tokio::task::yield_now().await;
+        Some((Ok::<_, std::convert::Infallible>(piece), pieces))
+    });
+    let request = http::Request::post("/login")
+        .header("host", "localhost")
+        .header("content-type", "multipart/form-data; boundary=b")
+        .body(laravel::axum::body::Body::from_stream(trickled))
+        .unwrap();
+
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tower::ServiceExt::oneshot(app.into_router(), request),
+    )
+    .await
+    .expect("each byte is scanned once, not once for every piece after it")
+    .unwrap();
+
+    assert_eq!(response.status(), 403);
+}
+
+#[tokio::test]
 async fn method_spoofing_leaves_the_upload_for_the_route() {
     app()
         .post("/api/stream")
@@ -704,7 +750,7 @@ async fn each_checks_every_file_of_a_list() {
 async fn text_under_a_file_lists_name_doesnt_skip_its_files_rules() {
     let app = app();
 
-    // Text in the same multipart body under the file list's name conflicts with the uploads.
+    // Text in the same multipart body under the file list's name conflicts with the uploads...
     for field in ["files[]", "files[0]"] {
         app.post("/attachments")
             .form([("files", "x")])
@@ -712,8 +758,8 @@ async fn text_under_a_file_lists_name_doesnt_skip_its_files_rules() {
             .await
             .assert_invalid_messages(&[("files", "The files field must be an array.")]);
     }
-    // Query parameters never bleed into body validation, so ?files=x doesn't collide with uploads
-    // and the file's own rules still run.
+    // Query parameters never bleed into body validation, so ?files=x doesn't collide with uploads...
+    // and the file's own rules still run...
     for (query, field) in [
         ("?files=x", "files[]"),
         ("?files=x", "files[0]"),
@@ -845,7 +891,7 @@ async fn an_upload_and_other_input_at_overlapping_paths_are_invalid() {
         .attach("avatar_url[0]", Attachment::from_data(PNG, "me.png"))
         .await
         .assert_invalid_messages(&[("avatar_url", "The avatar url field is invalid.")]);
-    // A query parameter with the same name as a multipart upload never collides with the body.
+    // A query parameter with the same name as a multipart upload never collides with the body...
     app.post("/profile?avatar=evil")
         .form([("name", "Taylor")])
         .attach("avatar", Attachment::from_data(PNG, "me.png"))

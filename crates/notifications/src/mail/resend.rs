@@ -203,7 +203,7 @@ async fn payload(email: &Email) -> Result<Value> {
 }
 
 /// Resend's error, with the response as its source so a queued email can tell a rejection from
-/// an outage...
+/// an outage.
 fn rejection(response: client::Response) -> Error {
     let message = response
         .json::<Value>()

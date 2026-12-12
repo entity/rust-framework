@@ -6,11 +6,12 @@ mod case;
 mod inflect;
 mod random;
 mod text;
+mod ulid_type;
 
 #[doc(hidden)]
 pub use self::random::try_random;
 pub use self::random::{password, random, ulid, uuid, uuid7};
-pub use ulid::Ulid;
+pub use self::ulid_type::Ulid;
 pub use uuid::Uuid;
 
 /// String helpers for every `str`, such as case conversions, slugs, substrings, shortening,

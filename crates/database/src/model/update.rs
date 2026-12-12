@@ -6,6 +6,8 @@
 use std::ops::{Add, Sub};
 use std::panic::Location;
 
+use futures_util::future::BoxFuture;
+
 use super::lifecycle::{Changes, Draft, Updated, fire};
 use super::loaded::Slot;
 use super::morph::{IntoMorph, MorphField, MorphSlot};
@@ -14,7 +16,6 @@ use super::write::{Assignments, FillValue, key_of};
 use super::{Column, ColumnsOf, Fill, ForeignKey, Model};
 use crate::Result;
 use crate::db::{Builder, Condition, Expr, IntoExpr, Value, Values, col};
-use futures_util::future::BoxFuture;
 
 /// The builder that the setters of `#[model]`'s update builders write into.
 ///
@@ -230,16 +231,16 @@ impl<'a, M: Model> IntoFuture for UpdateBuilder<'a, M> {
             quietly,
             location,
         } = self;
-        let updated = async move {
+        let update = async move {
             let key = key_of(model);
-            let before = model.clone();
+            let mut updated = model.clone();
             let mut set = Vec::new();
             for value in values.resolve().await? {
                 set.push(value.column());
-                value.apply(model);
+                value.apply(&mut updated);
             }
             for parent in parents {
-                parent(model)?;
+                parent(&mut updated)?;
             }
             let mut applied: Vec<Arithmetic> = Vec::new();
             for (column, apply) in arithmetic {
@@ -247,16 +248,19 @@ impl<'a, M: Model> IntoFuture for UpdateBuilder<'a, M> {
                     Some(earlier) => applied.remove(earlier).expr,
                     None => col(column),
                 };
-                applied.push(apply(model, current));
+                applied.push(apply(&mut updated, current));
             }
             applied.retain(|arithmetic| !set.contains(&arithmetic.column));
 
-            save(model, key, before, applied, location).await
+            let before = model.__without_relations();
+            let event = write_changes(&mut updated, key, before, applied, location).await?;
+            *model = updated;
+            dispatch_updated(event).await
         };
         if quietly {
-            Box::pin(super::without_events(updated))
+            Box::pin(super::without_events(update))
         } else {
-            Box::pin(updated)
+            Box::pin(update)
         }
     }
 }
@@ -453,7 +457,7 @@ fn single_table<M: Model>(query: Builder<M>) -> Builder<M> {
 ///
 /// # Errors
 ///
-/// Returns an error when the `updating` hook, the `UPDATE` query, or the `updated` hook fails.
+/// Returns an error when the `updating` hook, the `UPDATE` query, or an `Updated` listener fails.
 pub async fn save<M: Model>(
     model: &mut M,
     key: M::Key,
@@ -461,14 +465,25 @@ pub async fn save<M: Model>(
     arithmetic: Vec<Arithmetic>,
     location: &'static Location<'static>,
 ) -> Result<()> {
+    let event = write_changes(model, key, before, arithmetic, location).await?;
+    dispatch_updated(event).await
+}
+
+async fn write_changes<M: Model>(
+    model: &mut M,
+    key: M::Key,
+    before: M,
+    arithmetic: Vec<Arithmetic>,
+    location: &'static Location<'static>,
+) -> Result<Option<Updated<M>>> {
     (M::META.keep_ciphertexts)(model, &before);
     let changes = Changes::between(before, model.clone());
     if changes.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     model.updating(&changes).await?;
     if changes.undone_by(model) {
-        return Ok(());
+        return Ok(None);
     }
 
     let query = query_of(model).called_at(location);
@@ -500,11 +515,17 @@ pub async fn save<M: Model>(
     }
     query.filter(key_is::<M>(key)).update_rows(values).await?;
 
-    fire(Updated {
+    Ok(Some(Updated {
         model: model.clone(),
         changes,
-    })
-    .await
+    }))
+}
+
+async fn dispatch_updated<M: Model>(event: Option<Updated<M>>) -> Result<()> {
+    if let Some(event) = event {
+        fire(event).await?;
+    }
+    Ok(())
 }
 
 /// Updates `model`'s row with `values`, like a query's `update_values`.

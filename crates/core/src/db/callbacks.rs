@@ -133,6 +133,9 @@ pub fn restore<F: Future>(scope: Option<Scope>, future: F) -> impl Future<Output
 }
 
 pub fn sync_restore<T>(scope: Option<Scope>, function: impl FnOnce() -> T) -> T {
+    if scope.is_none() && !CURRENT.try_with(Option::is_some).unwrap_or(false) {
+        return function();
+    }
     CURRENT.sync_scope(scope, function)
 }
 

@@ -171,7 +171,7 @@ macro_rules! text_properties {
     ($name:ident { $($method:ident => $property:literal),* $(,)? }) => {
         impl $name {
             $(
-                #[doc = concat!("Set `", $property, "`.")]
+                #[doc = concat!("Sets `", $property, "`.")]
                 pub fn $method(self, value: impl Into<String>) -> Self {
                     Self(self.0.insert($property, value.into()))
                 }

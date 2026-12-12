@@ -92,16 +92,6 @@ impl Limit {
 
         Self { max, millis }
     }
-
-    #[doc(hidden)]
-    pub const fn max(self) -> u32 {
-        self.max
-    }
-
-    #[doc(hidden)]
-    pub const fn millis(self) -> u64 {
-        self.millis
-    }
 }
 
 /// What's left of a [`Limit`] after an attempt within it.
@@ -149,25 +139,6 @@ impl TooManyAttempts {
     pub fn retry_after(&self) -> ExactDuration {
         self.retry_after.into()
     }
-
-    /// The headers of the error's response.
-    #[doc(hidden)]
-    pub fn headers(&self) -> HeaderMap {
-        let seconds = u64::try_from(self.retry_after.as_millis().div_ceil(1_000))
-            .unwrap_or(u64::MAX)
-            .max(1);
-        let now = crate::clock::system_now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
-        let reset = now.as_secs().saturating_add(seconds);
-
-        let mut headers = HeaderMap::new();
-        headers.insert(http::header::RETRY_AFTER, HeaderValue::from(seconds));
-        headers.insert("x-ratelimit-limit", HeaderValue::from(self.limit));
-        headers.insert("x-ratelimit-remaining", HeaderValue::from(0));
-        headers.insert("x-ratelimit-reset", HeaderValue::from(reset));
-        headers
-    }
 }
 
 /// Count an attempt for the key if it's within the limit.
@@ -197,8 +168,7 @@ pub async fn attempt(key: &str, limit: Limit) -> Result<Result<Quota, TooManyAtt
 
 /// Say whether an attempt for the key would be within the limit, without counting one.
 ///
-/// Returns the [`Quota`] left now, or [`TooManyAttempts`]. Count the attempt later with [`hit`],
-/// such as only when a login fails.
+/// Returns the [`Quota`] left now, or [`TooManyAttempts`]. Count the attempt later with [`hit`].
 ///
 /// # Errors
 ///
@@ -325,7 +295,7 @@ impl Bucket {
     }
 
     /// Read the bucket, and swap in the time `change` says it's full again, or leave it when that's
-    /// `None`. Reads and swaps again when another attempt changed the bucket in between...
+    /// `None`. Reads and swaps again when another attempt changed the bucket in between.
     async fn update<T>(&self, mut change: impl FnMut(Option<u64>, u64) -> (Option<u64>, T)) -> Result<T> {
         let cache = cache::manager().default_store()?;
 
@@ -436,6 +406,54 @@ async fn back_off(lost: u32) {
 /// without a value.
 fn lifetime(full_at: u64, now: u64) -> Duration {
     Duration::from_nanos(full_at.saturating_sub(now)).max(Duration::from_millis(1))
+}
+
+/// What Laravel's own crates read from a [`Limit`].
+///
+/// The `laravel` crate doesn't export this trait, so applications can't call these methods.
+pub trait LimitInternals {
+    /// The number of attempts the limit allows.
+    fn max(self) -> u32;
+
+    /// The limit's span in milliseconds.
+    fn millis(self) -> u64;
+}
+
+impl LimitInternals for Limit {
+    fn max(self) -> u32 {
+        self.max
+    }
+
+    fn millis(self) -> u64 {
+        self.millis
+    }
+}
+
+/// What Laravel's own crates read from a [`TooManyAttempts`] error.
+///
+/// The `laravel` crate doesn't export this trait, so applications can't call this method.
+pub trait TooManyAttemptsInternals {
+    /// The headers of the error's response.
+    fn headers(&self) -> HeaderMap;
+}
+
+impl TooManyAttemptsInternals for TooManyAttempts {
+    fn headers(&self) -> HeaderMap {
+        let seconds = u64::try_from(self.retry_after.as_millis().div_ceil(1_000))
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let now = crate::clock::system_now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let reset = now.as_secs().saturating_add(seconds);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(http::header::RETRY_AFTER, HeaderValue::from(seconds));
+        headers.insert("x-ratelimit-limit", HeaderValue::from(self.limit));
+        headers.insert("x-ratelimit-remaining", HeaderValue::from(0));
+        headers.insert("x-ratelimit-reset", HeaderValue::from(reset));
+        headers
+    }
 }
 
 #[cfg(test)]

@@ -13,9 +13,9 @@
 //!
 //! ```ignore
 //! // database/migrations/2026_10_27_143000_create_posts_table.rs
-//! use laravel::db::AnyTransaction;
+//! use laravel::db::Transaction;
 //!
-//! pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+//! pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
 //!     tx.schema()
 //!         .create("posts", |table| {
 //!             table.id();
@@ -41,7 +41,7 @@ use std::pin::Pin;
 
 #[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
 use self::missing_database::MissingDatabase;
-use super::{AnyConnection, AnyTransaction};
+use super::{Connection, Transaction};
 use crate::Result;
 use crate::error::ErrorInternals as _;
 
@@ -118,9 +118,15 @@ impl Migrations {
             ))
         }
     }
+}
 
-    #[doc(hidden)]
-    pub fn by_name(&self) -> BTreeMap<&'static str, &Migration> {
+/// Framework-only operations on [`Migrations`], unexported by `laravel`.
+pub trait MigrationsInternals {
+    fn by_name(&self) -> BTreeMap<&'static str, &Migration>;
+}
+
+impl MigrationsInternals for Migrations {
+    fn by_name(&self) -> BTreeMap<&'static str, &Migration> {
         self.migrations
             .iter()
             .map(|migration| (migration.name, migration))
@@ -151,12 +157,12 @@ pub type StepFuture<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
 pub enum Step {
-    /// A `migrate` function that takes `&mut AnyTransaction<'_>` runs in a transaction, which
+    /// A `migrate` function that takes `&mut Transaction<'_>` runs in a transaction, which
     /// also writes the `migrations` row.
-    Transaction(for<'a, 'b> fn(&'a mut AnyTransaction<'b>) -> StepFuture<'a>),
-    /// A `migrate` function that takes `&AnyConnection` runs without a transaction. The migrator
+    Transaction(for<'a, 'b> fn(&'a mut Transaction<'b>) -> StepFuture<'a>),
+    /// A `migrate` function that takes `&Connection` runs without a transaction. The migrator
     /// writes the `migrations` row after the function succeeds.
-    Connection(for<'a> fn(&'a AnyConnection) -> StepFuture<'a>),
+    Connection(for<'a> fn(&'a Connection) -> StepFuture<'a>),
 }
 
 /// A row of the `migrations` table.
@@ -168,7 +174,7 @@ pub struct Ran {
 
 /// Runs migrations on one connection and records them in its `migrations` table.
 pub struct Migrator<'m> {
-    pub connection: AnyConnection,
+    pub connection: Connection,
     pub migrations: &'m Migrations,
 }
 
@@ -299,7 +305,7 @@ impl<'m> Migrator<'m> {
     }
 }
 
-async fn record(tx: &mut AnyTransaction<'_>, name: &str, batch: i64) -> Result<()> {
+async fn record(tx: &mut Transaction<'_>, name: &str, batch: i64) -> Result<()> {
     crate::db::query!(tx, "INSERT INTO migrations (migration, batch) VALUES ({name}, {batch})")
         .insert()
         .await?;

@@ -30,7 +30,7 @@ impl SesTransport {
             .get_or_init(|| async {
                 let mut loader = aws_config::defaults(BehaviorVersion::latest()).http_client(
                     aws_smithy_http_client::Builder::new()
-                        .tls_provider(Provider::Rustls(CryptoMode::Ring))
+                        .tls_provider(Provider::Rustls(CryptoMode::AwsLc))
                         .build_https(),
                 );
                 if let Some(region) = &self.settings.region {
@@ -89,7 +89,6 @@ impl Transport for SesTransport {
             .client()
             .await
             .send_email()
-            .from_email_address(email.from().email())
             .destination(destination)
             .content(EmailContent::builder().raw(raw).build())
             .set_email_tags(Some(tags).filter(|tags| !tags.is_empty()))

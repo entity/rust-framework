@@ -371,11 +371,11 @@ async fn debounced_listeners_run_only_the_latest_event_per_id() {
 async fn background_dispatch_queues_listeners_once_the_transaction_commits() {
     use laravel::config::database::ConnectionConfig;
     use laravel::config::queue::DatabaseQueue;
-    use laravel::db::{self, AnyConnection};
+    use laravel::db::{self, Connection};
 
     use crate::queue::database::create_table;
 
-    async fn queued_orders(jobs: &AnyConnection) -> laravel::Result<Vec<i64>> {
+    async fn queued_orders(jobs: &Connection) -> laravel::Result<Vec<i64>> {
         let rows = jobs.query("SELECT payload FROM jobs ORDER BY id").select().await?;
         rows.iter()
             .map(|row| {
@@ -385,7 +385,7 @@ async fn background_dispatch_queues_listeners_once_the_transaction_commits() {
             .collect()
     }
 
-    // The jobs live on their own connection, so the test can read them while the order's
+    // The jobs live on their own connection, so the test can read them while the order's...
     // transaction is open...
     let directory = crate::support::TempDir::new("background-queued-listeners");
     let orders_url = format!("sqlite://{}?mode=rwc", directory.join("orders.sqlite").display());

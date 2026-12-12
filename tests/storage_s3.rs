@@ -15,7 +15,7 @@ use laravel::storage::StorageManager;
 #[tokio::test]
 #[ignore = "requires a disposable S3 server with storage-test / storage-test-secret credentials"]
 async fn s3_and_laravel_cloud_buckets_stream_transfer_paginate_and_sign_without_acls() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let endpoint =
         std::env::var("LARAVEL_TEST_S3_ENDPOINT").expect("set LARAVEL_TEST_S3_ENDPOINT to a disposable server");
     let client = Client::from_conf(
@@ -23,7 +23,7 @@ async fn s3_and_laravel_cloud_buckets_stream_transfer_paginate_and_sign_without_
             .behavior_version(BehaviorVersion::latest())
             .http_client(
                 aws_smithy_http_client::Builder::new()
-                    .tls_provider(Provider::Rustls(CryptoMode::Ring))
+                    .tls_provider(Provider::Rustls(CryptoMode::AwsLc))
                     .build_https(),
             )
             .region(Region::new("us-east-1"))
@@ -38,9 +38,9 @@ async fn s3_and_laravel_cloud_buckets_stream_transfer_paginate_and_sign_without_
             .force_path_style(true)
             .build(),
     );
-    // The Laravel Cloud driver signs its own requests, so the server checks its signatures too.
+    // The Laravel Cloud driver signs its own requests, so the server checks its signatures too...
     for laravel_cloud in [false, true] {
-        let prefix = format!("laravel-{}", ulid::Ulid::new().to_string().to_lowercase());
+        let prefix = format!("laravel-{}", ulid::Ulid::generate().to_string().to_lowercase());
         let buckets = [format!("{prefix}-a"), format!("{prefix}-b")];
         for bucket in &buckets {
             client.create_bucket().bucket(bucket).send().await.unwrap();
@@ -236,7 +236,7 @@ async fn aws_urls_follow_the_bucket_addressing_style() {
 
 #[tokio::test]
 async fn backend_errors_name_the_operation_and_the_object() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mut disk = S3Disk::new("reports", "us-east-1");
     disk.endpoint = Some("http://127.0.0.1:9".into());
     disk.path_style = true;

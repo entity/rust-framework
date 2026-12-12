@@ -104,7 +104,7 @@ impl Entry {
             let name = ident.to_string();
             if let Some(rule) = BUILTINS.iter().find(|rule| rule.name == name) {
                 input.call(syn::Ident::parse_any)?;
-                let (mut tokens, _) = rule.arguments.parse(&ident, input, target)?;
+                let mut tokens = rule.arguments.parse(&ident, input, target)?;
                 if let Some(message) = parse_chained_message(input)? {
                     if rule.name == "bail" {
                         return Err(syn::Error::new_spanned(message, "`bail` doesn't fail with a message"));
@@ -128,7 +128,7 @@ impl Entry {
                     format!("`{name}` configures the struct, so it belongs in `#[validate(..)]` above the struct"),
                 ));
             }
-            // `in` is a keyword, so it can't start a custom rule's expression.
+            // `in` is a keyword, so it can't start a custom rule's expression...
             if name == "in" {
                 return Err(unknown_rule(&ident));
             }
@@ -207,30 +207,40 @@ impl Entry {
                 };
                 Self::Children(ident.span(), children)
             }
-            "label" => {
+            name @ ("label" | "invalid") => {
                 input.call(syn::Ident::parse_any)?;
-                let expected = "expected `label = \"...\"`";
-                input.parse::<Token![=]>().map_err(|_| usage(expected))?;
-                Self::Label(
-                    input
-                        .parse()
-                        .map_err(|error: syn::Error| syn::Error::new(error.span(), expected))?,
-                )
-            }
-            "invalid" => {
-                input.call(syn::Ident::parse_any)?;
-                let expected = "expected `invalid = \"...\"`";
-                input.parse::<Token![=]>().map_err(|_| usage(expected))?;
-                Self::Invalid(
-                    input
-                        .parse()
-                        .map_err(|error: syn::Error| syn::Error::new(error.span(), expected))?,
-                )
+                let expected = format!("expected `{name} = \"...\"`");
+                input.parse::<Token![=]>().map_err(|_| usage(&expected))?;
+                let value = input
+                    .parse()
+                    .map_err(|error: syn::Error| syn::Error::new(error.span(), &expected))?;
+                if name == "label" {
+                    Self::Label(value)
+                } else {
+                    Self::Invalid(value)
+                }
             }
             _ => return Ok(None),
         };
         Ok(Some(entry))
     }
+}
+
+/// Parse a parenthesized single string literal argument, such as `("...")`.
+fn parse_chained_string(input: ParseStream<'_>, method_span: Span, expected: &str) -> syn::Result<LitStr> {
+    if !input.peek(syn::token::Paren) {
+        return Err(syn::Error::new(method_span, expected));
+    }
+    let content;
+    syn::parenthesized!(content in input);
+    let text: LitStr = content
+        .parse()
+        .map_err(|error: syn::Error| syn::Error::new(error.span(), expected))?;
+    content.parse::<Option<Token![,]>>()?;
+    if !content.is_empty() {
+        return Err(syn::Error::new(content.span(), expected));
+    }
+    Ok(text)
 }
 
 /// Parse an optional `.message("...")` chained onto a built-in rule.
@@ -239,22 +249,11 @@ fn parse_chained_message(input: ParseStream<'_>) -> syn::Result<Option<LitStr>> 
     while input.peek(Token![.]) {
         input.parse::<Token![.]>()?;
         let method = input.call(syn::Ident::parse_any)?.unraw();
-        if method != "message" {
-            return Err(syn::Error::new(method.span(), "expected `.message(\"...\")`"));
-        }
         let expected = "expected `.message(\"...\")`";
-        if !input.peek(syn::token::Paren) {
+        if method != "message" {
             return Err(syn::Error::new(method.span(), expected));
         }
-        let content;
-        syn::parenthesized!(content in input);
-        let text: LitStr = content
-            .parse()
-            .map_err(|error: syn::Error| syn::Error::new(error.span(), expected))?;
-        content.parse::<Option<Token![,]>>()?;
-        if !content.is_empty() {
-            return Err(syn::Error::new(content.span(), expected));
-        }
+        let text = parse_chained_string(input, method.span(), expected)?;
         if message.replace(text).is_some() {
             return Err(syn::Error::new(method.span(), "duplicate validation message"));
         }
@@ -278,18 +277,7 @@ fn parse_item_settings(input: ParseStream<'_>) -> syn::Result<ItemSettings> {
                 ));
             }
         };
-        if !input.peek(syn::token::Paren) {
-            return Err(syn::Error::new(method.span(), expected));
-        }
-        let content;
-        syn::parenthesized!(content in input);
-        let text: LitStr = content
-            .parse()
-            .map_err(|error: syn::Error| syn::Error::new(error.span(), expected))?;
-        content.parse::<Option<Token![,]>>()?;
-        if !content.is_empty() {
-            return Err(syn::Error::new(content.span(), expected));
-        }
+        let text = parse_chained_string(input, method.span(), expected)?;
         if method == "label" {
             if settings.label.replace(text).is_some() {
                 return Err(syn::Error::new(method.span(), "duplicate validation label"));

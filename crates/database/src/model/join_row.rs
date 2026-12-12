@@ -17,7 +17,8 @@ use super::query::{key_is, missing};
 use super::relation::load_all;
 use super::{Column, ComparableTo, Model, ModelNotFound};
 use crate::Result;
-use crate::db::{AnyRow, Builder, Expr, FromRow, IntoExpr, Selection, Values, col};
+use crate::db::{Builder, Expr, FromRow, IntoExpr, Row, Selection, Values, col};
+use crate::error::ErrorInternals as _;
 use crate::pagination::{Paginate, Paginator, SimplePaginator};
 use crate::time::{Timestamp, ZonedDateTime};
 use crate::validation::Sometimes;
@@ -93,7 +94,7 @@ pub trait JoinRow: Clone + Send + Sync + 'static {
     const __UPDATED_AT: Option<&'static str>;
 
     #[doc(hidden)]
-    fn __from_row(row: &AnyRow) -> Result<Self>;
+    fn __from_row(row: &Row) -> Result<Self>;
 }
 
 /// A column of a [`JoinRow`].
@@ -189,7 +190,7 @@ pub trait JoinItem<N>: Clone + Send + Sync + 'static {
     /// Adds the join row's columns to a query of the related models.
     fn __select(columns: &mut Vec<Selection>);
 
-    fn __decode(row: &AnyRow) -> Result<Self>;
+    fn __decode(row: &Row) -> Result<Self>;
 
     fn __item(model: N, join: Self) -> Self::Item;
 
@@ -200,7 +201,7 @@ pub trait JoinItem<N>: Clone + Send + Sync + 'static {
     fn __unwritten() -> Option<Self>;
 }
 
-impl<N: Send + Sync + 'static> JoinItem<N> for () {
+impl<N: Model> JoinItem<N> for () {
     type Item = N;
     type Values = Values;
 
@@ -210,7 +211,7 @@ impl<N: Send + Sync + 'static> JoinItem<N> for () {
 
     fn __select(_: &mut Vec<Selection>) {}
 
-    fn __decode(_: &AnyRow) -> Result<Self> {
+    fn __decode(_: &Row) -> Result<Self> {
         Ok(())
     }
 
@@ -227,7 +228,7 @@ impl<N: Send + Sync + 'static> JoinItem<N> for () {
     }
 }
 
-impl<N: Send + Sync + 'static, J: JoinRow> JoinItem<N> for J {
+impl<N: Model, J: JoinRow> JoinItem<N> for J {
     type Item = Joined<N, J>;
     type Values = JoinValues<J>;
 
@@ -243,7 +244,7 @@ impl<N: Send + Sync + 'static, J: JoinRow> JoinItem<N> for J {
         );
     }
 
-    fn __decode(row: &AnyRow) -> Result<Self> {
+    fn __decode(row: &Row) -> Result<Self> {
         J::__from_row(row)
     }
 
@@ -290,8 +291,7 @@ impl<J> JoinValues<J> {
     /// Sets `column` to `value`, for a [`Fill`](super::Fill) struct's field.
     #[doc(hidden)]
     pub fn __set<T>(&mut self, column: Column<J, T>, value: impl IntoJoinValue<T>) {
-        let values = std::mem::replace(&mut self.values, Values::new());
-        self.values = values.set(column.name(), value.__value());
+        self.values = std::mem::take(&mut self.values).set(column.name(), value.__value());
     }
 
     /// Sets `column` to the value of a [`Sometimes`] field when the request sent the field, and
@@ -606,8 +606,9 @@ impl<N: Model, J: JoinRow> JoinedQuery<N, J> {
     pub fn get(&self) -> impl Future<Output = Result<Vec<Joined<N, J>>>> + Send + use<N, J> {
         let location = self.query.call_site();
         let loaders = self.query.eager.clone();
+        let use_write_connection = self.query.uses_write_connection();
         let rows = self.rows().get::<Decoded<N, J>>();
-        async move { loaded(loaders, rows.await?, location).await }
+        async move { loaded(loaders, rows.await?, use_write_connection, location).await }
     }
 
     /// Returns the first related model with its join row, or `None` when the query matches none.
@@ -620,10 +621,11 @@ impl<N: Model, J: JoinRow> JoinedQuery<N, J> {
     pub fn first(&self) -> impl Future<Output = Result<Option<Joined<N, J>>>> + Send + use<N, J> {
         let location = self.query.call_site();
         let loaders = self.query.eager.clone();
+        let use_write_connection = self.query.uses_write_connection();
         let row = self.rows().first::<Decoded<N, J>>();
         async move {
             let rows = row.await?.into_iter().collect();
-            Ok(loaded(loaders, rows, location).await?.pop())
+            Ok(loaded(loaders, rows, use_write_connection, location).await?.pop())
         }
     }
 
@@ -755,7 +757,7 @@ impl<N: Model, J: JoinRow> JoinedQuery<N, J> {
 struct Decoded<N, J>(N, J);
 
 impl<N: Model, J: JoinRow> FromRow for Decoded<N, J> {
-    fn from_row(row: &AnyRow) -> Result<Self> {
+    fn from_row(row: &Row) -> Result<Self> {
         Ok(Self(N::from_row(row)?, J::__from_row(row)?))
     }
 
@@ -768,10 +770,11 @@ impl<N: Model, J: JoinRow> FromRow for Decoded<N, J> {
 async fn loaded<N: Model, J>(
     loaders: Vec<Arc<dyn Loader<N>>>,
     rows: Vec<Decoded<N, J>>,
+    use_write_connection: bool,
     location: &'static Location<'static>,
 ) -> Result<Vec<Joined<N, J>>> {
     let (mut models, joins): (Vec<N>, Vec<J>) = rows.into_iter().map(|Decoded(model, join)| (model, join)).unzip();
-    load_all(&loaders, &mut models, location).await?;
+    load_all(&loaders, &mut models, use_write_connection, location).await?;
     Ok(models
         .into_iter()
         .zip(joins)

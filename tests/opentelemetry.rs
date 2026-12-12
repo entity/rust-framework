@@ -140,9 +140,8 @@ async fn charge() -> laravel::Result<String> {
         use laravel::config::database::{ConnectionConfig, Database};
         use laravel::db::{self, DatabaseManager};
 
-        let connection = DatabaseManager::new(&Database::default(), "/tmp")
-            .connect(ConnectionConfig::new("sqlite::memory:"))?
-            .typed::<db::sqlx::Sqlite>()?;
+        let connection =
+            DatabaseManager::new(&Database::default(), "/tmp").connect(ConnectionConfig::new("sqlite::memory:"))?;
         db::query!(connection, "select 1").select().await?;
         let id = 1i64;
         let pending = "pending";
@@ -492,9 +491,9 @@ async fn traces_continue_across_services_and_are_exported_as_the_logger_stops() 
             [
                 ("BEGIN", "BEGIN"),
                 ("UPDATE orders", r#"update "orders" set "status" = ? where "id" = ?"#),
-                ("SAVEPOINT", "SAVEPOINT _sqlx_savepoint_1"),
+                ("SAVEPOINT", "SAVEPOINT laravel_savepoint_1"),
                 ("DELETE orders", r#"delete from "orders" where "id" = ?"#),
-                ("RELEASE", "RELEASE SAVEPOINT _sqlx_savepoint_1"),
+                ("RELEASE", "RELEASE SAVEPOINT laravel_savepoint_1"),
                 ("COMMIT", "COMMIT"),
             ]
             .map(|(name, text)| (name.to_owned(), text.to_owned()))

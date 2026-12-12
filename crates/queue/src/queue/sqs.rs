@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aws_sdk_sqs::Client;
 use aws_sdk_sqs::config::{BehaviorVersion, Credentials, Region};
@@ -25,8 +25,9 @@ use aws_sdk_sqs::error::{DisplayErrorContext, ProvideErrorMetadata};
 use aws_sdk_sqs::types::{MessageSystemAttributeName, QueueAttributeName, SendMessageBatchRequestEntry};
 use aws_smithy_http_client::tls::{Provider, rustls_provider::CryptoMode};
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
-use super::payload::unix_now;
+use super::driver::{ReserveUntil, is_stopped, stopped};
 use super::{Driver, LEASE, QueueSizes, Reservation, ReservedJob};
 use crate::cache::Repository;
 use crate::config::queue::{SqsOverflow, SqsQueue};
@@ -62,7 +63,7 @@ impl Sqs {
     pub(crate) async fn connect(config: &SqsQueue) -> Self {
         let mut loader = aws_config::defaults(BehaviorVersion::latest()).http_client(
             aws_smithy_http_client::Builder::new()
-                .tls_provider(Provider::Rustls(CryptoMode::Ring))
+                .tls_provider(Provider::Rustls(CryptoMode::AwsLc))
                 .build_https(),
         );
         if let Some(region) = &config.region {
@@ -207,19 +208,17 @@ impl Sqs {
                 "the SQS FIFO queue `{url}` can't delay jobs, since a delayed job would hold up every job behind it in its group; dispatch delayed jobs to a standard queue"
             )));
         }
-        envelope.available_at = if seconds > MAX_DELAY {
-            unix_now().saturating_add(seconds)
-        } else {
-            0
-        };
-        let mut body = encode(&envelope)?;
-        if body.len() > MAX_MESSAGE || self.overflow.as_ref().is_some_and(|overflow| overflow.always) {
-            body = self.overflow(envelope.clone(), body.len()).await?;
+        if seconds > MAX_DELAY && envelope.available_at == 0 {
+            envelope.available_at = available_at(crate::clock::system_now(), delay);
         }
         let group = match &envelope.group {
             Some(group) => Some(group.clone()),
             None => fifo.then(|| url.rsplit('/').next().unwrap_or(url).to_owned()),
         };
+        let mut body = encode(&envelope)?;
+        if body.len() > MAX_MESSAGE || self.overflow.as_ref().is_some_and(|overflow| overflow.always) {
+            body = self.overflow(envelope, body.len()).await?;
+        }
         let deduplication_id = fifo.then(|| match deduplication_id {
             Some(id) => id.to_owned(),
             None => crate::str::uuid7().to_string(),
@@ -292,9 +291,7 @@ impl Sqs {
 
     pub(crate) async fn open(&self, body: String, received: u32) -> Result<Opened> {
         let envelope = Envelope::read(body);
-        let now = unix_now();
-        if envelope.available_at > now {
-            let wait = Duration::from_secs(envelope.available_at.saturating_sub(now).cast_unsigned());
+        if let Some(wait) = remaining_wait(crate::clock::system_now(), envelope.available_at) {
             return Ok(Opened::Early { envelope, wait });
         }
 
@@ -315,19 +312,33 @@ impl Sqs {
         }))
     }
 
-    async fn receive(self: &Arc<Self>, queue: &str) -> Result<Option<SqsJob>> {
+    async fn receive_until(
+        self: &Arc<Self>,
+        queue: &str,
+        mut stop: Option<&mut watch::Receiver<bool>>,
+    ) -> Result<Option<SqsJob>> {
         let url = self.url(queue).await?;
         loop {
-            let output = self
+            if is_stopped(stop.as_deref()) {
+                return Ok(None);
+            }
+            let request = self
                 .client
                 .receive_message()
                 .queue_url(&url)
                 .max_number_of_messages(1)
                 .visibility_timeout(VISIBILITY)
                 .message_system_attribute_names(MessageSystemAttributeName::ApproximateReceiveCount)
-                .send()
-                .await
-                .map_err(|error| failure("receive a job from", &url, &error))?;
+                .send();
+            let output = match stop.as_deref_mut() {
+                Some(stop) => tokio::select! {
+                    biased;
+                    output = request => output,
+                    () = stopped(stop) => return Ok(None),
+                },
+                None => request.await,
+            }
+            .map_err(|error| failure("receive a job from", &url, &error))?;
             let Some(message) = output.messages.and_then(|messages| messages.into_iter().next()) else {
                 return Ok(None);
             };
@@ -350,7 +361,7 @@ impl Sqs {
                     }));
                 }
                 Opened::Early { envelope, wait } => {
-                    // A spawned hop finishes when the worker stops, so it can't send a copy and keep the message...
+                    // A spawned hop finishes if this future is dropped, so it can't send a copy and keep the message...
                     let (sqs, url) = (Arc::clone(self), url.clone());
                     crate::task::spawn(async move {
                         sqs.send(&url, envelope, wait, None).await?;
@@ -426,13 +437,7 @@ impl Driver for SqsDriver {
     }
 
     async fn reserve(&self, queues: &[String]) -> Result<Option<SqsJob>> {
-        for queue in queues {
-            if let Some(job) = self.0.receive(queue).await? {
-                return Ok(Some(job));
-            }
-        }
-
-        Ok(None)
+        self.reserve_first(queues, None).await
     }
 
     async fn clear(&self, queue: &str) -> Result<u64> {
@@ -447,6 +452,31 @@ impl Driver for SqsDriver {
             .map_err(|error| failure("purge", &url, &error))?;
 
         Ok(count)
+    }
+}
+
+impl ReserveUntil for SqsDriver {
+    async fn reserve_until(&self, queues: &[String], stop: &mut watch::Receiver<bool>) -> Result<Option<SqsJob>> {
+        self.reserve_first(queues, Some(stop)).await
+    }
+}
+
+impl SqsDriver {
+    pub(crate) async fn reserve_first(
+        &self,
+        queues: &[String],
+        mut stop: Option<&mut watch::Receiver<bool>>,
+    ) -> Result<Option<SqsJob>> {
+        for queue in queues {
+            if is_stopped(stop.as_deref()) {
+                return Ok(None);
+            }
+            if let Some(job) = self.0.receive_until(queue, stop.as_deref_mut()).await? {
+                return Ok(Some(job));
+            }
+        }
+
+        Ok(None)
     }
 }
 
@@ -630,6 +660,24 @@ fn seconds(delay: Duration) -> i64 {
     i64::try_from(seconds).unwrap_or(i64::MAX)
 }
 
+fn available_at(now: SystemTime, delay: Duration) -> i64 {
+    let Some(due) = now.checked_add(delay) else {
+        return i64::MAX;
+    };
+
+    seconds(due.duration_since(UNIX_EPOCH).unwrap_or_default())
+}
+
+fn remaining_wait(now: SystemTime, available: i64) -> Option<Duration> {
+    if available <= 0 {
+        return None;
+    }
+    let due = UNIX_EPOCH.checked_add(Duration::from_secs(available.cast_unsigned()))?;
+    let wait = due.duration_since(now).ok()?;
+
+    (!wait.is_zero()).then_some(wait)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -655,5 +703,65 @@ mod tests {
         assert_eq!(body, r#"{"payload":"{\"job\":\"app::Job\"}"}"#);
         assert_eq!(Envelope::read(body), envelope);
         assert_eq!(Envelope::read(r#"{"job":"app::Job"}"#.into()), envelope);
+    }
+
+    #[tokio::test]
+    async fn multi_hop_delays_round_up_and_preserve_available_at() {
+        let base = 1_796_644_800u64;
+        assert_eq!(
+            available_at(
+                UNIX_EPOCH + Duration::new(base, 805_000_000),
+                Duration::from_millis(15 * 60 * 1000 + 59_995)
+            ),
+            (base + 961).cast_signed()
+        );
+        assert_eq!(
+            available_at(
+                UNIX_EPOCH + Duration::new(base, 200_000_000),
+                Duration::from_millis(15 * 60 * 1000 + 59_800)
+            ),
+            (base + 960).cast_signed()
+        );
+
+        let target = (base + 961).cast_signed();
+        for (now, available, want, want_secs) in [
+            (
+                UNIX_EPOCH + Duration::new(base + 902, 150_000_000),
+                target,
+                Some(Duration::from_millis(58_850)),
+                59,
+            ),
+            (
+                UNIX_EPOCH + Duration::new(base + 960, 900_000_000),
+                target,
+                Some(Duration::from_millis(100)),
+                1,
+            ),
+            (UNIX_EPOCH + Duration::new(base + 961, 0), target, None, 0),
+            (UNIX_EPOCH + Duration::new(base + 960, 0), 0, None, 0),
+        ] {
+            let got = remaining_wait(now, available);
+            assert_eq!(got, want);
+            assert_eq!(seconds(got.unwrap_or_default()), want_secs);
+        }
+
+        crate::tls::install_crypto_provider();
+        let sqs = Sqs::connect(
+            &crate::config::queue::SqsQueue::new()
+                .region("us-east-1")
+                .credentials("k", "s"),
+        )
+        .await;
+        for (delay, want_secs) in [(Duration::from_secs(25 * 60), 900), (Duration::from_millis(58_850), 59)] {
+            let mut envelope = Envelope::new("{}".into());
+            envelope.available_at = target;
+            let message = sqs
+                .message("https://sqs.test/1/emails", envelope, delay, None)
+                .await
+                .unwrap();
+
+            assert_eq!(message.delay_seconds, Some(want_secs));
+            assert_eq!(Envelope::read(message.body).available_at, target);
+        }
     }
 }

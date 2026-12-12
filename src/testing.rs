@@ -25,7 +25,7 @@
 //! app.get("/").await.assert_ok().assert_see("Welcome");
 //!
 //! app.post("/users")
-//!     .json(serde_json::json!({ "name": "Taylor" }))
+//!     .json(json!({ "name": "Taylor" }))
 //!     .await
 //!     .assert_redirect_to_route(users::show, 1);
 //! # }
@@ -37,7 +37,6 @@
 mod console;
 #[cfg(feature = "database")]
 mod database;
-use laravel_core::testing::fake_stack;
 mod json;
 pub mod prelude;
 mod queue;
@@ -48,12 +47,12 @@ mod workflow;
 pub use self::console::{MakesConsoleRequests, TestCommand, TestCommandResult};
 #[cfg(feature = "database")]
 pub use self::database::{DatabaseAssertion, InteractsWithDatabase};
-pub(crate) use self::fake_stack::{FakeGuard, FakeStack};
 pub use self::json::AssertableJson;
 pub use self::queue::{RunsJobs, TestCallback, TestJob, TestJobResult};
 pub use self::request::{MakesHttpRequests, TestRequest};
 pub use self::response::TestResponse;
 pub use self::workflow::{RunsWorkflows, TestRun, TestWorkflow};
+pub(crate) use laravel_core::testing::fake_stack::{FakeGuard, FakeStack};
 
 use std::future::Future;
 use std::sync::Arc;

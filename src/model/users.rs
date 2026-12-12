@@ -6,11 +6,9 @@ use std::marker::PhantomData;
 use std::panic::Location;
 use std::sync::Arc;
 
-use super::Changes;
-use super::Model;
 use super::query::{__query, key_is, query_of};
-use super::save;
 use super::write::key_of;
+use super::{Changes, Model, save};
 use crate::Result;
 use crate::auth::__private::DerivedAuthenticatable;
 use crate::auth::{Authenticatable, UserProvider};
@@ -93,10 +91,6 @@ where
         __query::<M>().find(id.clone()).await
     }
 
-    fn __id_column() -> &'static str {
-        M::META.key.name()
-    }
-
     async fn find_for_login(&self, login: &str) -> Result<Option<M>> {
         let field = const {
             match M::USERNAME {
@@ -107,17 +101,20 @@ where
                 ),
             }
         };
-        let Some(column) = M::META.columns.iter().find(|column| column.field == field) else {
+
+        find_by_field::<M>(field, "username", login).await
+    }
+
+    async fn find_by_email(&self, email: &str) -> Result<Option<M>> {
+        let Some(field) = M::EMAIL else {
             return Err(crate::error::fail(format!(
-                "`{}`'s username field, `{field}`, isn't a column",
+                "`model::Users` finds `{}` by email for password resets: add an `email` field, or mark the email \
+                 field with `#[auth(email)]`",
                 M::META.name
             )));
         };
 
-        __query::<M>()
-            .filter(col(format!("{}.{}", M::META.table, column.name)).eq(login.to_owned()))
-            .first()
-            .await
+        find_by_field::<M>(field, "email", email).await
     }
 
     async fn update_password(&self, user: &M, password: &PasswordHash) -> Result<()> {
@@ -152,7 +149,25 @@ where
         save(&mut updated, key_of(user), user.clone(), Vec::new(), Location::caller()).await
     }
 
+    fn __id_column() -> &'static str {
+        M::META.key.name()
+    }
+
     fn __resolve(_: Container) -> impl Future<Output = Result<Arc<Self>>> + Send {
         std::future::ready(Ok(Arc::new(Self(PhantomData))))
     }
+}
+
+async fn find_by_field<M: Model>(field: &str, kind: &str, value: &str) -> Result<Option<M>> {
+    let Some(column) = M::META.columns.iter().find(|column| column.field == field) else {
+        return Err(crate::error::fail(format!(
+            "`{}`'s {kind} field, `{field}`, isn't a column",
+            M::META.name
+        )));
+    };
+
+    __query::<M>()
+        .filter(col(format!("{}.{}", M::META.table, column.name)).eq(value.to_owned()))
+        .first()
+        .await
 }

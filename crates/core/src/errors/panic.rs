@@ -6,9 +6,11 @@ use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Once};
 
 use futures_util::FutureExt;
-use http::StatusCode;
 
-use crate::error::{Error, ErrorInternals as _, Result};
+use crate::error::{Error, Result, Trace};
+
+/// This file's path as compiled, for trimming panic-hook capture frames from stack traces.
+pub(crate) const FILE: &str = file!();
 
 thread_local! {
     /// The latest panic on this thread: where it happened, its message, and its backtrace.
@@ -23,7 +25,7 @@ thread_local! {
 struct Panicked {
     location: PanicLocation,
     message: Option<String>,
-    trace: Option<Arc<backtrace::Backtrace>>,
+    trace: Option<Arc<Trace>>,
 }
 
 pub fn capture_locations() {
@@ -41,7 +43,7 @@ pub fn capture_locations() {
                         column: location.column(),
                     },
                     message: info.payload_as_str().map(str::to_owned),
-                    trace: crate::error::wants_trace().then(|| Arc::new(backtrace::Backtrace::new_unresolved())),
+                    trace: crate::error::wants_trace().then(Trace::capture),
                 };
                 LATEST.with(|latest| *latest.borrow_mut() = Some(panicked));
             }
@@ -121,9 +123,7 @@ pub fn into_error(panic: &(dyn Any + Send)) -> Error {
         location,
     };
 
-    let mut error = Error::new(StatusCode::INTERNAL_SERVER_ERROR, panic).without_location();
-    error.set_trace(trace);
-    error
+    Error::from_panic(panic, trace)
 }
 
 #[derive(Debug)]
@@ -153,7 +153,7 @@ impl std::error::Error for Panic {}
 pub struct PanicLocation {
     pub file: String,
     pub line: u32,
-    column: u32,
+    pub column: u32,
 }
 
 impl fmt::Display for PanicLocation {

@@ -37,7 +37,7 @@ const BROWSER_COOKIE_LIMIT: usize = 4096;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StartSession;
 
-pub enum Backend {
+pub(super) enum Backend {
     Cookie,
     Store(Box<dyn ErasedStore>),
 }
@@ -137,12 +137,15 @@ impl Backend {
     ) -> Result<Session> {
         match self {
             Self::Store(store) => {
-                let id = id_or_new(incoming)?;
-                let payload = store.read(&id, *config.lifetime).await?;
-                let origin = if payload.is_some() { Write::Existing } else { Write::New };
-                let attributes = payload.map_or_else(Map::new, |payload| decode(&payload, encrypter));
+                let stored = match incoming.filter(|id| is_valid_id(id)) {
+                    Some(id) => store.read(&id, *config.lifetime).await?.map(|payload| (id, payload)),
+                    None => None,
+                };
 
-                Session::start(id, attributes, origin)
+                match stored {
+                    Some((id, payload)) => Session::start(id, decode(&payload, encrypter), Write::Existing),
+                    None => Session::start(try_random(ID_LENGTH)?, Map::new(), Write::New),
+                }
             }
             Self::Cookie => {
                 let (id, attributes) = match incoming.and_then(|cookie| unexpired(&cookie, now())) {
@@ -178,8 +181,8 @@ impl Backend {
                     .write(&saved.id, payload, lifetime, &identity, saved.write)
                     .await?;
 
-                // The password fingerprint already logs the other sessions out, so a failure here leaves them
-                // stored but unusable...
+                // The password fingerprint already logs the other sessions out...
+                // so a failure here leaves them stored but unusable...
                 if let Some(user_id) = &saved.destroy_others
                     && let Err(error) = store.destroy_others(user_id, &saved.id).await
                 {
@@ -208,10 +211,9 @@ impl Backend {
                     expires: now().saturating_add(lifetime.as_secs()),
                 };
                 let value = serde_json::to_string(&payload)?;
-                let encrypted = match encrypter {
-                    Some(encrypter) => Some(ensure_browsers_keep(&config.session.cookie, &value, encrypter, config)?),
-                    None => None,
-                };
+                let encrypted = encrypter
+                    .map(|encrypter| ensure_browsers_keep(&config.session.cookie, &value, encrypter, config))
+                    .transpose()?;
 
                 Ok((value, encrypted))
             }

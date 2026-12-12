@@ -34,7 +34,6 @@ mod drivers;
 mod fake;
 mod providers;
 
-use crate::session::SessionInternals as _;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
@@ -56,7 +55,7 @@ use crate::config::social::{Credentials, Social};
 use crate::context::{Context, Internals};
 use crate::http::Redirect;
 use crate::http::client::Client;
-use crate::session::Session;
+use crate::session::{Session, SessionInternals as _};
 use crate::time::Timestamp;
 
 static CLIENT: LazyLock<Client> = LazyLock::new(Client::for_provider);
@@ -141,8 +140,10 @@ impl fmt::Display for Provider {
 
 #[cfg(feature = "database")]
 mod database {
+    use std::borrow::Cow;
+
     use super::Provider;
-    use crate::db::{AnyRow, Decode, JsonElement, Nullable, Value};
+    use crate::db::{Decode, JsonElement, Nullable, Row, Value};
 
     impl JsonElement for Provider {}
 
@@ -160,18 +161,18 @@ mod database {
 
     impl<'a> From<&'a Provider> for Value<'a> {
         fn from(provider: &'a Provider) -> Self {
-            Self::Text(Some(std::borrow::Cow::Borrowed(provider.as_str())))
+            Self::Text(Some(Cow::Borrowed(provider.as_str())))
         }
     }
 
     impl<'a> From<&&'a Provider> for Value<'a> {
         fn from(provider: &&'a Provider) -> Self {
-            Self::Text(Some(std::borrow::Cow::Borrowed(provider.as_str())))
+            (*provider).into()
         }
     }
 
     impl Decode for Provider {
-        fn decode(row: &AnyRow, index: usize) -> crate::Result<Self> {
+        fn decode(row: &Row, index: usize) -> crate::Result<Self> {
             String::decode(row, index).map(Self::from)
         }
     }
@@ -378,7 +379,7 @@ impl PendingRedirect {
     #[track_caller]
     pub fn redirect(self) -> crate::Result<Redirect> {
         let context = Context::expect("laravel::auth::social::redirect()");
-        let driver = registration(&context, &self.provider)?;
+        let registration = registration(&context, &self.provider)?;
         if let Some(fake) = Fakes::of(&context).active() {
             let url = format!("https://social.fake/{}/authorize", self.provider);
             fake.record_redirect(self.provider);
@@ -386,7 +387,7 @@ impl PendingRedirect {
         }
 
         let social = &context.config().social;
-        let credentials = credentials(social, &self.provider, &driver.label)?;
+        let credentials = credentials(social, &self.provider, &registration.label)?;
         let session = Session::of(&context).ok_or_else(|| {
             crate::error::fail("social login needs a session: use it in routes of the `web` group, which start one")
         })?;
@@ -395,7 +396,7 @@ impl PendingRedirect {
             verifier: crate::str::random(64),
             callback_url: callback_url(&self.provider, credentials),
         };
-        let url = self.authorize_url(driver, credentials, &login)?;
+        let url = self.authorize_url(registration, credentials, &login)?;
 
         session.put(&session_key(&self.provider), &login);
         Ok(leave_for(&context, url))
@@ -404,7 +405,7 @@ impl PendingRedirect {
     /// The provider's authorization URL for the login, with the driver's scopes and then these.
     fn authorize_url(
         &self,
-        driver: &Registration,
+        Registration { label, driver }: &Registration,
         credentials: &Credentials,
         login: &PendingLogin,
     ) -> Result<String, Error> {
@@ -417,7 +418,7 @@ impl PendingRedirect {
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(login.verifier.as_bytes()));
 
         let mut url = Url::parse(&driver.authorize_url())
-            .map_err(|error| Error::Provider(format!("{}'s authorization URL is invalid: {error}", driver.label)))?;
+            .map_err(|error| Error::Provider(format!("{label}'s authorization URL is invalid: {error}")))?;
         url.query_pairs_mut()
             .append_pair("client_id", &credentials.client_id)
             .append_pair("redirect_uri", &login.callback_url)
@@ -463,24 +464,24 @@ fn leave_for(context: &Context, url: String) -> Redirect {
 pub async fn user(provider: impl Into<Provider>) -> Result<User, Error> {
     let provider = provider.into();
     let context = Context::expect("laravel::auth::social::user()");
-    let driver = registration(&context, &provider)?;
+    let registration = registration(&context, &provider)?;
     if let Some(fake) = Fakes::of(&context).active() {
         return fake.user(&provider);
     }
 
-    let config = context.config();
-    let credentials = credentials(&config.social, &provider, &driver.label)?;
-    let (login, code) = callback(&context, &provider, &driver.label)?;
+    let Registration { label, driver } = registration;
+    let credentials = credentials(&context.config().social, &provider, label)?;
+    let (login, code) = callback(&context, &provider, label)?;
 
-    let response = exchange(driver, credentials, &login, &code).await?;
+    let response = exchange(registration, credentials, &login, &code).await?;
     let tokens = Tokens {
-        label: &driver.label,
+        label,
         client_id: &credentials.client_id,
         response: &response,
     };
     let profile = driver.user(&tokens).await?;
     if profile.id.is_empty() {
-        return Err(Error::Provider(format!("{}'s profile has no ID", driver.label)));
+        return Err(Error::Provider(format!("{label}'s profile has no ID")));
     }
 
     Ok(User {
@@ -490,7 +491,7 @@ pub async fn user(provider: impl Into<Provider>) -> Result<User, Error> {
         nickname: profile.nickname,
         email: profile.email,
         avatar: profile.avatar,
-        token: response.token(),
+        token: response.into_token(),
         raw: profile.raw,
     })
 }
@@ -510,7 +511,7 @@ fn callback(context: &Context, provider: &Provider, label: &str) -> Result<(Pend
         panic!("social login needs a session: use it in routes of the `web` group, which start one");
     };
     let login: Option<PendingLogin> = session.pull(&session_key(provider));
-    let query: HashMap<String, String> = context.request().map_or_else(HashMap::new, |request| {
+    let mut query: HashMap<String, String> = context.request().map_or_else(HashMap::new, |request| {
         url::form_urlencoded::parse(request.query().as_bytes())
             .into_owned()
             .collect()
@@ -536,19 +537,18 @@ fn callback(context: &Context, provider: &Provider, label: &str) -> Result<(Pend
                 .is_some_and(|state| bool::from(state.as_bytes().ct_eq(login.state.as_bytes())))
         })
         .ok_or(Error::InvalidState)?;
-    let code = query.get("code").cloned().ok_or(Error::InvalidState)?;
+    let code = query.remove("code").ok_or(Error::InvalidState)?;
 
     Ok((login, code))
 }
 
 /// Exchanges the callback's code for the provider's tokens.
 async fn exchange(
-    driver: &Registration,
+    Registration { label, driver }: &Registration,
     credentials: &Credentials,
     login: &PendingLogin,
     code: &str,
 ) -> Result<TokenResponse, Error> {
-    let label = &driver.label;
     let response = CLIENT
         .post(driver.token_url())
         .accept_json()
@@ -599,7 +599,7 @@ struct TokenResponse {
 }
 
 impl TokenResponse {
-    fn token(&self) -> Token {
+    fn into_token(self) -> Token {
         let expires_at = self.expires_in.and_then(|seconds| {
             crate::now()
                 .timestamp()
@@ -608,8 +608,8 @@ impl TokenResponse {
         });
 
         Token {
-            access: self.access_token.clone(),
-            refresh: self.refresh_token.clone(),
+            access: self.access_token,
+            refresh: self.refresh_token,
             expires_at,
             scopes: self
                 .scope

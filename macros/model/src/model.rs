@@ -231,7 +231,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
                     }
                 })
                 .collect();
-            // A mark's error leaves the model declared, so the code that uses it reports nothing more.
+            // A mark's error leaves the model declared, so the code that uses it reports nothing more...
             Some(
                 crate::search::expand(name, vis, &table, searchable, &marked, key)
                     .unwrap_or_else(syn::Error::into_compile_error),
@@ -358,7 +358,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
         });
     }
     let required = required(&columns, &embeds, &relations, key);
-    // A `creating` hook may set the columns that a create leaves out, so `create!` checks none.
+    // A `creating` hook may set the columns that a create leaves out, so `create!` checks none...
     let create_required = if options.hooks {
         quote!(::core::option::Option::None)
     } else {
@@ -411,10 +411,6 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
         }))
         .unzip();
     let unloaded: Vec<TokenStream> = relations.iter().map(|relation| relation.unloaded(name)).collect();
-    let loaded_flags: Vec<Ident> = relation_idents
-        .iter()
-        .map(|ident| format_ident!("__loaded_{}", ident.unraw()))
-        .collect();
     let result = quote!(::laravel::Result);
     let future = quote!(impl ::core::future::Future);
     let send = quote!(::core::marker::Send);
@@ -627,7 +623,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
         #(#into_keys)*
 
         impl ::laravel::db::FromRow for #name {
-            fn from_row(__laravel_row: &::laravel::db::AnyRow) -> #result<Self> {
+            fn from_row(__laravel_row: &::laravel::db::Row) -> #result<Self> {
                 ::core::result::Result::Ok(Self { #(#decoded),* })
             }
 
@@ -731,7 +727,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
             /// transaction. `found_or_created()` reports whether this call inserted the row.
             #[track_caller]
             #vis fn first_or_create(
-                condition: impl ::laravel::db::IntoCondition,
+                condition: impl ::core::convert::Into<::laravel::db::Condition>,
                 values: impl ::laravel::model::IntoCreate<Self>,
             ) -> ::laravel::model::FindOrCreate<Self> {
                 ::laravel::model::__first_or_create(condition, values)
@@ -747,7 +743,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
             /// `found_or_created()` reports whether this call inserted the row.
             #[track_caller]
             #vis fn update_or_create(
-                condition: impl ::laravel::db::IntoCondition,
+                condition: impl ::core::convert::Into<::laravel::db::Condition>,
                 values: impl ::laravel::model::IntoCreate<Self>,
             ) -> ::laravel::model::FindOrCreate<Self> {
                 ::laravel::model::__update_or_create(condition, values)
@@ -784,7 +780,8 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
             /// Start updating the model.
             ///
             /// Set the columns on the returned builder, then await the builder to write the columns that
-            /// changed. If the write fails, the model keeps the changes, and `refresh` reloads its row.
+            /// changed. If the `updating` hook or the write fails, the model keeps its previous values.
+            /// After the write succeeds, it holds the new values even if an `Updated` listener fails.
             #[track_caller]
             #vis fn update(&mut self) -> #update_builder<'_> {
                 #update_builder(::laravel::model::UpdateBuilder::new(self))
@@ -835,16 +832,18 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
             /// If the row is gone, this fails with `ModelNotFound` and leaves the model as it was.
             #[track_caller]
             #vis fn refresh(&mut self) -> #future<Output = #result<()>> + #send + '_ {
-                let __laravel_fresh = ::laravel::model::__refresh(self);
-                #(let #loaded_flags = self.#relation_idents.is_loaded();)*
-                async move {
-                    let mut __laravel_fresh = __laravel_fresh.await?;
+                let __laravel_fresh = ::laravel::model::__refresh(self, &|__laravel_query| {
                     #(
-                        if #loaded_flags {
-                            __laravel_fresh.load(Self::#relation_idents).await?;
-                        }
+                        let __laravel_query = if self.#relation_idents.is_loaded() {
+                            __laravel_query.with(Self::#relation_idents)
+                        } else {
+                            __laravel_query
+                        };
                     )*
-                    *self = __laravel_fresh;
+                    __laravel_query
+                });
+                async move {
+                    *self = __laravel_fresh.await?;
                     ::core::result::Result::Ok(())
                 }
             }
@@ -989,6 +988,14 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
         }
 
         #(#route_scopes)*
+
+        ::laravel::__inventory::submit! {
+            ::laravel::model::__RouteBinding {
+                parameter: #parameter,
+                model: ::core::stringify!(#name),
+                matches_extractor: ::laravel::model::__matches_extractor::<#name>,
+            }
+        }
 
         impl<S: #send + ::core::marker::Sync> ::laravel::axum::extract::FromRequestParts<S> for #name {
             type Rejection = ::laravel::Error;

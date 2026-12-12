@@ -2,6 +2,7 @@
 //! and `update_join_row`.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::panic::Location;
@@ -9,11 +10,11 @@ use std::panic::Location;
 use futures_util::future::BoxFuture;
 
 use super::join_row::{JoinItem, JoinRow, JoinValues, Joined, JoinedQuery};
-
 use super::relation::{AnyRelation, JoinMorph, JoinTable};
 use super::{__create_many, CreateBuilder, CreateMany, IntoCreate, Model, Timestamps};
 use crate::Result;
 use crate::db::{Builder, Condition, Source, Values, col};
+use crate::error::ErrorInternals as _;
 use crate::str::Str;
 
 /// The related models of one parent through a `#[belongs_to_many]` relation, such as
@@ -202,7 +203,7 @@ impl<P: Model, N: Model, J: JoinItem<N>> ManyToMany<P, N, J> {
             if let Some(error) = missing {
                 return Err(error);
             }
-            for rows in runs(rows) {
+            for rows in super::write::runs(rows) {
                 table.insert(rows).await?;
             }
             Ok(())
@@ -282,19 +283,23 @@ impl<P: Model, N: Model, J: JoinItem<N>> ManyToMany<P, N, J> {
         related: K,
     ) -> impl Future<Output = Result<SyncChanges<N::Key>>> + Send + use<P, N, J, K> {
         let wanted = join_rows(related).distinct();
-        self.change(wanted, move |wanted, linked| {
+        self.change(wanted, |wanted, linked| {
             let keep: HashSet<&N::Key> = wanted.iter().map(|(key, _)| key).collect();
             let detached = linked.iter().filter(|key| !keep.contains(key)).cloned().collect();
             let linked: HashSet<N::Key> = linked.into_iter().collect();
-            let (kept, attached): (Vec<_>, Vec<_>) = wanted.iter().partition(|(key, _)| linked.contains(key));
+            let (mut attached, mut updated) = (Vec::new(), Vec::new());
+            for (key, values) in wanted {
+                if !linked.contains(key) {
+                    attached.push(key.clone());
+                } else if values.as_ref().is_some_and(|values| values.len() > 0) {
+                    updated.push(key.clone());
+                }
+            }
+
             SyncChanges {
-                attached: attached.into_iter().map(|(key, _)| key.clone()).collect(),
+                attached,
                 detached,
-                updated: kept
-                    .into_iter()
-                    .filter(|(_, values)| values.is_some())
-                    .map(|(key, _)| key.clone())
-                    .collect(),
+                updated,
             }
         })
     }
@@ -313,7 +318,7 @@ impl<P: Model, N: Model, J: JoinItem<N>> ManyToMany<P, N, J> {
         related: K,
     ) -> impl Future<Output = Result<SyncChanges<N::Key>>> + Send + use<P, N, J, K> {
         let wanted = join_rows(related).distinct();
-        self.change(wanted, move |wanted, linked| {
+        self.change(wanted, |wanted, linked| {
             let linked: HashSet<N::Key> = linked.into_iter().collect();
             let (detached, attached) = wanted
                 .iter()
@@ -518,8 +523,8 @@ impl<P: Model, N: Model, J> Clone for ManyToMany<P, N, J> {
     }
 }
 
-impl<P: Model, N: Model, J> std::fmt::Debug for ManyToMany<P, N, J> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<P: Model, N: Model, J> fmt::Debug for ManyToMany<P, N, J> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ManyToMany")
             .field("table", &self.table)
@@ -608,8 +613,8 @@ fn join_values(filter: &Condition, table: &JoinTable) -> Values {
 #[doc(hidden)]
 pub struct JoinRows<N: Model>(Vec<(N::Key, Option<Values>)>);
 
-impl<N: Model> std::fmt::Debug for JoinRows<N> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<N: Model> fmt::Debug for JoinRows<N> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_tuple("JoinRows").field(&self.0.len()).finish()
     }
 }
@@ -735,16 +740,4 @@ fn join_rows<N: Model, V>(related: impl IntoKeys<N, V>) -> JoinRows<N> {
     let mut rows = JoinRows(Vec::new());
     related.__push_keys(&mut rows);
     rows
-}
-
-/// Splits `rows` into runs of rows with the same columns, so one insert can write each run.
-pub(super) fn runs(rows: Vec<Values>) -> Vec<Vec<Values>> {
-    let mut runs: Vec<Vec<Values>> = Vec::new();
-    for row in rows {
-        match runs.last_mut() {
-            Some(run) if run[0].same_columns(&row) => run.push(row),
-            _ => runs.push(vec![row]),
-        }
-    }
-    runs
 }

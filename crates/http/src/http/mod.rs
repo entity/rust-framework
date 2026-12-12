@@ -34,7 +34,9 @@ pub use self::json::Json;
 pub use self::middleware::pipeline::shared;
 #[doc(hidden)]
 pub use self::middleware::pipeline::{__MiddlewareResult, __extract};
-pub use self::middleware::pipeline::{Around, AroundLayer, AroundService, call_next};
+pub use self::middleware::pipeline::{
+    Around, AroundLayer, AroundService, ChainLayer, MiddlewareGroupInternals, call_next,
+};
 pub use self::middleware::pipeline::{
     IntoMiddleware, Layer, Middleware, MiddlewareConfig, MiddlewareGroup, Next, layer,
 };
