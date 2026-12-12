@@ -599,35 +599,35 @@ route
 <a name="events"></a>
 ## Events
 
-You may want to record when a user logs in or notify them when they reset their password. Laravel provides the following [events](events.md) in `laravel::auth::events`. For events that carry a user, replace `U` with your user type, such as `Login<User>`:
+You may want to record when a user logs in or notify them when they reset their password. Laravel provides the following [events](events.md) in `laravel::auth::events`. For events that carry a user, replace `U` with your user type, such as `LoggedIn<User>`:
 
 | Event | Dispatched when |
 | --- | --- |
 | `Registered<U>` | Your registration handler dispatches this event after creating an account. |
-| `Lockout` | The login attempt exceeds the limit set by `throttle`. |
-| `Attempting` | `attempt` is about to check the credentials. |
-| `Validated<U>` | `attempt` or `validate` finds the credentials valid, before the user is logged in. |
-| `Failed<U>` | `attempt` fails because the credentials are wrong. |
-| `Login<U>` | `login` or `attempt` logs a user in, or a "remember me" cookie logs them back in. |
-| `Authenticated<U>` | A request loads its user from the session, and after `login` or `attempt` logs a user in. |
-| `Logout<U>` | `logout` logs a user out. |
-| `CurrentDeviceLogout<U>` | `logout_current_device` logs a user out, or a session stops logging its user in because they changed their password elsewhere. |
-| `OtherDeviceLogout<U>` | `update_password` logs a user out of their other devices. |
+| `LoginThrottled` | The login attempt exceeds the limit set by `throttle`. |
+| `AttemptingLogin` | `attempt` is about to check the credentials. |
+| `CredentialsValidated<U>` | `attempt` or `validate` finds the credentials valid, before the user is logged in. |
+| `LoginFailed<U>` | `attempt` fails because the credentials are wrong. |
+| `LoggedIn<U>` | `login` or `attempt` logs a user in, or a "remember me" cookie logs them back in. |
+| `UserAuthenticated<U>` | A request loads its user from the session, and after `login` or `attempt` logs a user in. |
+| `LoggedOut<U>` | `logout` logs a user out. |
+| `CurrentDeviceLoggedOut<U>` | `logout_current_device` logs a user out, or a session stops logging its user in because they changed their password elsewhere. |
+| `OtherDevicesLoggedOut<U>` | `update_password` logs a user out of their other devices. |
 | `PasswordResetLinkSent<U>` | Laravel queues the reset email or your custom sender succeeds. |
 | `PasswordReset<U>` | `Passwords::reset` resets a password using a valid token. |
-| `Verified<U>` | `EmailVerification::verify` verifies a previously unverified address. |
+| `EmailVerified<U>` | `EmailVerification::verify` verifies a previously unverified address. |
 
 For example, if you've added a `last_login_at` column to your `users` table and `User` model, you may define a [listener](events.md#defining-listeners) in `src/listeners/` to update it each time a user logs in:
 
 ```rust
-use laravel::auth::events::Login;
+use laravel::auth::events::LoggedIn;
 use laravel::event::{Event, listener};
 use laravel::model::update;
 
 use crate::models::User;
 
 #[listener]
-pub async fn record_last_login(event: Event<Login<User>>) -> laravel::Result<()> {
+pub async fn record_last_login(event: Event<LoggedIn<User>>) -> laravel::Result<()> {
     let mut user = event.user.clone();
 
     update!(user { last_login_at: laravel::now() }).await?;
@@ -636,11 +636,11 @@ pub async fn record_last_login(event: Event<Login<User>>) -> laravel::Result<()>
 }
 ```
 
-`Login` includes `event.remember`, which is `true` when a "remember me" cookie logged the user back in.
+`LoggedIn` includes `event.remember`, which is `true` when a "remember me" cookie logged the user back in.
 
-`Attempting`, `Failed`, and `Lockout` include `event.login`, the email address or other login the user entered, but never the password. On `Failed`, `event.user` contains the matching user or `None` if the provider found no match.
+`AttemptingLogin`, `LoginFailed`, and `LoginThrottled` include `event.login`, the email address or other login the user entered, but never the password. On `LoginFailed`, `event.user` contains the matching user or `None` if the provider found no match.
 
-A throttled attempt fires `Lockout` instead of `Attempting` and `Failed`. Its `ip` and `retry_after` fields tell you which client reached the limit and how long they must wait.
+A throttled attempt fires `LoginThrottled` instead of `AttemptingLogin` and `LoginFailed`. Its `ip` and `retry_after` fields tell you which client reached the limit and how long they must wait.
 
 Laravel [reports](errors.md#reporting-errors) listener errors without interrupting authentication, even when listeners run [after a transaction commits](events.md#database-transactions). If the transaction rolls back, Laravel discards the pending events.
 
@@ -655,10 +655,7 @@ laravel::event::dispatch(Registered { user: user.clone() }).await?;
 Authenticating a user with a [request guard](#request-guards) or setting a user with `acting_as` in a test doesn't fire login events.
 
 > [!WARNING]
-> A `Failed` listener that does slow work only when `event.user` is `Some` makes failed logins for real accounts take longer, which tells an attacker which email addresses have accounts.
-
-> [!NOTE]
-> The prelude's `Authenticated` extractor shares its name with the `Authenticated` event, so import the module and refer to the event as `events::Authenticated<User>`.
+> A `LoginFailed` listener that does slow work only when `event.user` is `Some` makes failed logins for real accounts take longer, which tells an attacker which email addresses have accounts.
 
 <a name="testing"></a>
 ## Testing

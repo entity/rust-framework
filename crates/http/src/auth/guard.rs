@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
 use super::events::{
-    self, Attempting, CurrentDeviceLogout, Failed, Lockout, Login, Logout, OtherDeviceLogout, Validated,
+    AttemptingLogin, CredentialsValidated, CurrentDeviceLoggedOut, LoggedIn, LoggedOut, LoginFailed, LoginThrottled,
+    OtherDevicesLoggedOut, UserAuthenticated,
 };
 use super::{Ability, Authenticatable, ErasedGuard, Provider, Registry, ResolveProvider, SESSION_KEY};
 use crate::context::Internals;
@@ -652,7 +653,7 @@ impl<U: Authenticatable> Auth<U> {
 
         self.log_out(state)?;
         if let Some(user) = user {
-            emit(Logout { user }).await;
+            emit(LoggedOut { user }).await;
         }
 
         Ok(())
@@ -672,7 +673,7 @@ impl<U: Authenticatable> Auth<U> {
 
         self.log_out(state)?;
         if let Some(user) = user {
-            emit(CurrentDeviceLogout { user }).await;
+            emit(CurrentDeviceLoggedOut { user }).await;
         }
 
         Ok(())
@@ -735,7 +736,7 @@ impl<U: Authenticatable> Auth<U> {
             self.queue_remember_cookie(state, &user, token)?;
         }
         self.set_user(Loaded::User(Arc::new(user.clone())));
-        emit(OtherDeviceLogout { user }).await;
+        emit(OtherDevicesLoggedOut { user }).await;
 
         Ok(())
     }
@@ -759,12 +760,12 @@ impl<U: Authenticatable> Auth<U> {
 
         self.set_user(Loaded::User(Arc::new(user.clone())));
         self.current().via_remember = false;
-        emit(Login {
+        emit(LoggedIn {
             user: user.clone(),
             remember,
         })
         .await;
-        emit(events::Authenticated { user: user.clone() }).await;
+        emit(UserAuthenticated { user: user.clone() }).await;
 
         Ok(())
     }
@@ -790,7 +791,7 @@ impl<U: Authenticatable> Auth<U> {
             user = rehashed;
         }
 
-        emit(Validated { user: user.clone() }).await;
+        emit(CredentialsValidated { user: user.clone() }).await;
 
         Ok(Checked::Valid(user))
     }
@@ -827,7 +828,7 @@ impl<U: Authenticatable> Auth<U> {
                     state.session.invalidate()?;
                     self.forget_remember_cookie(state);
                     if let Some(user) = stale {
-                        emit(CurrentDeviceLogout { user }).await;
+                        emit(CurrentDeviceLoggedOut { user }).await;
                     }
 
                     return Ok(None);
@@ -835,7 +836,7 @@ impl<U: Authenticatable> Auth<U> {
             };
 
             self.set_user(Loaded::User(Arc::new(user.clone())));
-            emit(events::Authenticated { user: user.clone() }).await;
+            emit(UserAuthenticated { user: user.clone() }).await;
 
             return Ok(Some(user));
         }
@@ -864,7 +865,7 @@ impl<U: Authenticatable> Auth<U> {
                     current.via_remember = true;
                 }
                 self.set_user(Loaded::User(Arc::new(user.clone())));
-                emit(Login {
+                emit(LoggedIn {
                     user: user.clone(),
                     remember: true,
                 })
@@ -1075,7 +1076,7 @@ impl<U: Authenticatable> PendingAttempt<'_, U> {
             let key = format!("login:{}|{ip}", self.login.trim().to_lowercase());
 
             if let Err(error) = rate_limit::attempt(&key, limit).await? {
-                emit(Lockout {
+                emit(LoginThrottled {
                     login: self.login.to_owned(),
                     ip,
                     retry_after: error.retry_after(),
@@ -1094,7 +1095,7 @@ impl<U: Authenticatable> PendingAttempt<'_, U> {
             None
         };
 
-        emit(Attempting {
+        emit(AttemptingLogin {
             login: self.login.to_owned(),
             remember: self.remember,
         })
@@ -1103,7 +1104,7 @@ impl<U: Authenticatable> PendingAttempt<'_, U> {
         let user = match Auth::check_credentials(state, self.login, self.password).await? {
             Checked::Valid(user) => user,
             Checked::Invalid(user) => {
-                emit(Failed {
+                emit(LoginFailed {
                     user,
                     login: self.login.to_owned(),
                 })

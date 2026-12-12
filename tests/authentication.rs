@@ -1681,43 +1681,43 @@ fn configure_with_events(users: &Arc<Users>) -> ApplicationBuilder {
         .with_events(|events, _| {
             events
                 .listen(
-                    |event: Event<events::Attempting>, dispatched: Inject<Dispatched>| async move {
+                    |event: Event<events::AttemptingLogin>, dispatched: Inject<Dispatched>| async move {
                         dispatched.push(format!("attempting {} {}", event.login, event.remember));
                     },
                 )
                 .listen(
-                    |event: Event<events::Validated<User>>, dispatched: Inject<Dispatched>| async move {
+                    |event: Event<events::CredentialsValidated<User>>, dispatched: Inject<Dispatched>| async move {
                         dispatched.push(format!("validated {}", event.user.id));
                     },
                 )
                 .listen(
-                    |event: Event<events::Failed<User>>, dispatched: Inject<Dispatched>| async move {
+                    |event: Event<events::LoginFailed<User>>, dispatched: Inject<Dispatched>| async move {
                         let user = event.user.as_ref().map(|user| user.id);
                         dispatched.push(format!("failed {} {user:?}", event.login));
                     },
                 )
                 .listen(
-                    |event: Event<events::Login<User>>, dispatched: Inject<Dispatched>| async move {
+                    |event: Event<events::LoggedIn<User>>, dispatched: Inject<Dispatched>| async move {
                         dispatched.push(format!("login {} {}", event.user.id, event.remember));
                     },
                 )
                 .listen(
-                    |event: Event<events::Authenticated<User>>, dispatched: Inject<Dispatched>| async move {
+                    |event: Event<events::UserAuthenticated<User>>, dispatched: Inject<Dispatched>| async move {
                         dispatched.push(format!("authenticated {}", event.user.id));
                     },
                 )
                 .listen(
-                    |event: Event<events::Logout<User>>, dispatched: Inject<Dispatched>| async move {
+                    |event: Event<events::LoggedOut<User>>, dispatched: Inject<Dispatched>| async move {
                         dispatched.push(format!("logout {}", event.user.id));
                     },
                 )
                 .listen(
-                    |event: Event<events::CurrentDeviceLogout<User>>, dispatched: Inject<Dispatched>| async move {
+                    |event: Event<events::CurrentDeviceLoggedOut<User>>, dispatched: Inject<Dispatched>| async move {
                         dispatched.push(format!("current device logout {}", event.user.id));
                     },
                 )
                 .listen(
-                    |event: Event<events::OtherDeviceLogout<User>>, dispatched: Inject<Dispatched>| async move {
+                    |event: Event<events::OtherDevicesLoggedOut<User>>, dispatched: Inject<Dispatched>| async move {
                         dispatched.push(format!("other device logout {}", event.user.id));
                     },
                 );
@@ -1736,7 +1736,7 @@ async fn with_taylor_and_events() -> (Application, Arc<Users>, Inject<Dispatched
 }
 
 #[tokio::test]
-async fn a_throttled_login_dispatches_lockout_instead_of_checking_credentials() {
+async fn a_throttled_login_skips_the_credential_check_and_reports_the_wait() {
     let (app, _) = with_taylor().await;
     app.freeze_time();
     for _ in 0..2 {
@@ -1754,17 +1754,17 @@ async fn a_throttled_login_dispatches_lockout_instead_of_checking_credentials() 
         .await
         .assert_invalid(&["email"]);
 
-    fake.assert_not_dispatched::<events::Attempting>()
-        .assert_not_dispatched::<events::Failed<User>>()
-        .assert_dispatched_times::<events::Lockout>(1);
-    let lockout = &fake.dispatched::<events::Lockout>()[0];
-    assert_eq!(lockout.login, "TAYLOR@example.com");
-    assert_eq!(lockout.ip, std::net::IpAddr::from([203, 0, 113, 9]));
-    assert_eq!(lockout.retry_after, 30.seconds());
+    fake.assert_not_dispatched::<events::AttemptingLogin>()
+        .assert_not_dispatched::<events::LoginFailed<User>>()
+        .assert_dispatched_times::<events::LoginThrottled>(1);
+    let throttled = &fake.dispatched::<events::LoginThrottled>()[0];
+    assert_eq!(throttled.login, "TAYLOR@example.com");
+    assert_eq!(throttled.ip, std::net::IpAddr::from([203, 0, 113, 9]));
+    assert_eq!(throttled.retry_after, 30.seconds());
 }
 
 #[tokio::test]
-async fn attempts_dispatch_attempting_validated_login_and_authenticated() {
+async fn successful_attempts_dispatch_login_events_in_order() {
     let (app, _, dispatched) = with_taylor_and_events().await;
 
     log_in(&app, "secret-password", false)
@@ -1783,7 +1783,7 @@ async fn attempts_dispatch_attempting_validated_login_and_authenticated() {
 }
 
 #[tokio::test]
-async fn failed_attempts_dispatch_attempting_and_failed_with_the_user_they_found() {
+async fn failed_attempts_report_the_user_the_provider_found() {
     let (app, _, dispatched) = with_taylor_and_events().await;
 
     log_in(&app, "wrong-password", true).await.assert_invalid(&["email"]);
@@ -1806,12 +1806,12 @@ async fn failed_attempts_dispatch_attempting_and_failed_with_the_user_they_found
 }
 
 #[tokio::test]
-async fn attempts_that_upgrade_the_hash_dispatch_validated_with_the_new_hash() {
+async fn credentials_validated_carries_the_upgraded_hash() {
     let users = Arc::new(Users::default());
     let app = configure_with_events(&users)
         .with_events(|events, _| {
             events.listen(
-                |event: Event<events::Validated<User>>, dispatched: Inject<Dispatched>| async move {
+                |event: Event<events::CredentialsValidated<User>>, dispatched: Inject<Dispatched>| async move {
                     let hash = event.user.password.as_ref().map_or("", |hash| &hash.as_str()[..7]);
                     dispatched.push(format!("validated with {hash}"));
                 },
@@ -1843,7 +1843,7 @@ async fn attempts_that_upgrade_the_hash_dispatch_validated_with_the_new_hash() {
 }
 
 #[tokio::test]
-async fn validating_credentials_dispatches_only_validated() {
+async fn validation_dispatches_only_credentials_validated() {
     let (app, _, dispatched) = with_taylor_and_events().await;
 
     app.post("/validate")
@@ -1862,7 +1862,7 @@ async fn validating_credentials_dispatches_only_validated() {
 }
 
 #[tokio::test]
-async fn logging_in_a_user_dispatches_login_and_authenticated() {
+async fn logging_in_dispatches_logged_in_then_user_authenticated() {
     let (app, _, dispatched) = with_taylor_and_events().await;
 
     app.post("/sessions/taylor@example.com").await.assert_redirect();
@@ -1871,7 +1871,7 @@ async fn logging_in_a_user_dispatches_login_and_authenticated() {
 }
 
 #[tokio::test]
-async fn the_session_dispatches_authenticated_once_per_request() {
+async fn the_session_dispatches_user_authenticated_once_per_request() {
     let (app, _, dispatched) = with_taylor_and_events().await;
     let response = log_in(&app, "secret-password", false).await;
     dispatched.take();
@@ -1884,7 +1884,7 @@ async fn the_session_dispatches_authenticated_once_per_request() {
 }
 
 #[tokio::test]
-async fn the_session_dispatches_authenticated_to_a_fake_without_listeners() {
+async fn the_session_dispatches_user_authenticated_to_a_fake_without_listeners() {
     let (app, users) = with_taylor().await;
     let response = log_in(&app, "secret-password", false).await;
 
@@ -1892,8 +1892,8 @@ async fn the_session_dispatches_authenticated_to_a_fake_without_listeners() {
         let fake = laravel::event::fake();
         app.get("/dashboard").with_cookies_from(&response).await.assert_ok();
 
-        fake.assert_dispatched_times::<events::Authenticated<User>>(1);
-        let user = &fake.dispatched::<events::Authenticated<User>>()[0].user;
+        fake.assert_dispatched_times::<events::UserAuthenticated<User>>(1);
+        let user = &fake.dispatched::<events::UserAuthenticated<User>>()[0].user;
         assert_eq!(user.email, users.get("taylor@example.com").email);
     })
     .await;
@@ -1934,7 +1934,7 @@ async fn logging_out_dispatches_the_logout_for_how_the_user_logged_out() {
 }
 
 #[tokio::test]
-async fn a_password_changed_elsewhere_dispatches_current_device_logout() {
+async fn a_password_changed_elsewhere_dispatches_current_device_logged_out() {
     let (app, users, dispatched) = with_taylor_and_events().await;
     let response = log_in(&app, "secret-password", false).await;
     dispatched.take();
@@ -1950,7 +1950,7 @@ async fn a_password_changed_elsewhere_dispatches_current_device_logout() {
 }
 
 #[tokio::test]
-async fn changing_a_password_dispatches_other_device_logout() {
+async fn changing_a_password_dispatches_other_devices_logged_out() {
     let (app, _, dispatched) = with_taylor_and_events().await;
     let response = log_in(&app, "secret-password", false).await;
     dispatched.take();
@@ -2010,16 +2010,16 @@ async fn a_failing_login_listener_after_commit_does_not_interrupt_authentication
 }
 
 /// Fails, as a listener whose audit log is down would.
-async fn fail_to_audit(_: Event<events::Login<User>>) -> laravel::Result<()> {
+async fn fail_to_audit(_: Event<events::LoggedIn<User>>) -> laravel::Result<()> {
     Err(std::io::Error::other("the audit log is down").into())
 }
 
 /// Panics, as a listener with a bug would.
-async fn panic_while_auditing(_: Event<events::Logout<User>>) {
+async fn panic_while_auditing(_: Event<events::LoggedOut<User>>) {
     panic!("the audit log panicked");
 }
 
-/// An application whose `Login` listener fails and whose `Logout` listener panics, and the
+/// An application whose `LoggedIn` listener fails and whose `LoggedOut` listener panics, and the
 /// messages of the errors it reported.
 async fn with_failing_listeners() -> (Application, Arc<Mutex<Vec<String>>>) {
     let users = Arc::new(Users::default());
@@ -2449,7 +2449,7 @@ async fn verification_link(app: &Application, session: &TestResponse) -> String 
 async fn unverified_users_verify_their_email_and_arrive_at_the_page_they_wanted() {
     let (app, users) = with_taylor().await;
     let fake = app
-        .scope(async || laravel::event::fake().only::<events::Verified<User>>())
+        .scope(async || laravel::event::fake().only::<events::EmailVerified<User>>())
         .await;
     let session = log_in(&app, "secret-password", false).await;
 
@@ -2472,7 +2472,7 @@ async fn unverified_users_verify_their_email_and_arrive_at_the_page_they_wanted(
         .await
         .assert_redirect_to("http://localhost/settings?tab=profile");
     assert!(users.get("taylor@example.com").email_verified_at.is_some());
-    fake.assert_dispatched_where::<events::Verified<User>>(|event| {
+    fake.assert_dispatched_where::<events::EmailVerified<User>>(|event| {
         event.user.id == 1 && event.user.has_verified_email()
     });
 
@@ -2492,7 +2492,7 @@ async fn unverified_users_verify_their_email_and_arrive_at_the_page_they_wanted(
         .with_cookies_from(&session)
         .await
         .assert_redirect_to("http://localhost/dashboard");
-    fake.assert_dispatched_times::<events::Verified<User>>(1);
+    fake.assert_dispatched_times::<events::EmailVerified<User>>(1);
 }
 
 #[tokio::test]

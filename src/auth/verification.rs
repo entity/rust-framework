@@ -9,7 +9,7 @@ use laravel_core::event::emit;
 use sha1::{Digest, Sha1};
 use subtle::ConstantTimeEq;
 
-use super::events::Verified;
+use super::events::EmailVerified;
 use super::{Auth, MustVerifyEmail, Provider, Registry};
 use crate::error::{Error, Result};
 use crate::http::Request;
@@ -204,7 +204,7 @@ impl<U: MustVerifyEmail> EmailVerification<U> {
             .find(&user.auth_id())
             .await?
             .ok_or_else(super::unauthenticated)?;
-        emit(Verified { user: user.clone() }).await;
+        emit(EmailVerified { user: user.clone() }).await;
 
         Ok(user)
     }

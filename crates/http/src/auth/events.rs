@@ -13,14 +13,14 @@
 //! #     fn remember_token(&self) -> Option<&str> { None }
 //! # }
 //! use laravel::Application;
-//! use laravel::auth::events::{Failed, Login};
+//! use laravel::auth::events::{LoggedIn, LoginFailed};
 //! use laravel::event::Event;
 //!
 //! Application::configure().with_events(|events, _| {
-//!     events.listen(|event: Event<Login<User>>| async move {
+//!     events.listen(|event: Event<LoggedIn<User>>| async move {
 //!         tracing::info!(email = %event.user.email, remember = event.remember, "A user logged in");
 //!     });
-//!     events.listen(|event: Event<Failed<User>>| async move {
+//!     events.listen(|event: Event<LoginFailed<User>>| async move {
 //!         tracing::warn!(login = %event.login, "A login failed");
 //!     });
 //! });
@@ -53,7 +53,7 @@ pub struct Registered<U> {
 /// Dispatched when [`PendingAttempt::throttle`](super::PendingAttempt::throttle) blocks a login
 /// before the guard checks the credentials.
 #[derive(Clone, Debug)]
-pub struct Lockout {
+pub struct LoginThrottled {
     /// The login the user entered.
     pub login: String,
     /// The client IP address used to limit attempts.
@@ -64,7 +64,7 @@ pub struct Lockout {
 
 /// Dispatched just before [`Auth::attempt`](super::Auth::attempt) checks the credentials.
 #[derive(Clone, Debug)]
-pub struct Attempting {
+pub struct AttemptingLogin {
     /// The login the user entered, such as their email address. The event doesn't hold the
     /// password.
     pub login: String,
@@ -75,7 +75,7 @@ pub struct Attempting {
 /// Dispatched when [`Auth::attempt`](super::Auth::attempt) or [`Auth::validate`](super::Auth::validate)
 /// finds that the credentials are valid, before the user is logged in.
 #[derive(Clone, Debug)]
-pub struct Validated<U> {
+pub struct CredentialsValidated<U> {
     /// The user whose credentials are valid.
     pub user: U,
 }
@@ -86,7 +86,7 @@ pub struct Validated<U> {
 /// A listener that does slow work only when `user` is `Some` makes failed logins for existing
 /// accounts take longer, which tells an attacker which logins have accounts.
 #[derive(Clone, Debug)]
-pub struct Failed<U> {
+pub struct LoginFailed<U> {
     /// The user that the login belongs to, or `None` when no user has it.
     pub user: Option<U>,
     /// The login the user entered, such as their email address. The event doesn't hold the
@@ -97,7 +97,7 @@ pub struct Failed<U> {
 /// Dispatched when a user logs in through [`Auth::login`](super::Auth::login) or
 /// [`Auth::attempt`](super::Auth::attempt), or when a remember cookie logs them back in.
 #[derive(Clone, Debug)]
-pub struct Login<U> {
+pub struct LoggedIn<U> {
     /// The user who logged in.
     pub user: U,
     /// Whether the user is remembered with a cookie. A login through a remember cookie is `true`.
@@ -106,18 +106,15 @@ pub struct Login<U> {
 
 /// Dispatched when a request loads its user from the session, and after
 /// [`Auth::login`](super::Auth::login) or [`Auth::attempt`](super::Auth::attempt) logs a user in.
-///
-/// The [`Authenticated`](super::Authenticated) extractor has the same name, so refer to the event
-/// as `events::Authenticated`.
 #[derive(Clone, Debug)]
-pub struct Authenticated<U> {
+pub struct UserAuthenticated<U> {
     /// The logged-in user.
     pub user: U,
 }
 
 /// Dispatched when [`Auth::logout`](super::Auth::logout) logs a user out.
 #[derive(Clone, Debug)]
-pub struct Logout<U> {
+pub struct LoggedOut<U> {
     /// The user who logged out.
     pub user: U,
 }
@@ -126,7 +123,7 @@ pub struct Logout<U> {
 /// user out of the current device, or when a session's user changed their password elsewhere, so
 /// the session no longer logs them in.
 #[derive(Clone, Debug)]
-pub struct CurrentDeviceLogout<U> {
+pub struct CurrentDeviceLoggedOut<U> {
     /// The user who logged out.
     pub user: U,
 }
@@ -134,7 +131,7 @@ pub struct CurrentDeviceLogout<U> {
 /// Dispatched when [`Auth::update_password`](super::Auth::update_password) logs a user out of
 /// their other devices.
 #[derive(Clone, Debug)]
-pub struct OtherDeviceLogout<U> {
+pub struct OtherDevicesLoggedOut<U> {
     /// The user, with their new password hash.
     pub user: U,
 }
@@ -155,7 +152,7 @@ pub struct PasswordReset<U> {
 
 /// Dispatched when a user verifies a previously unverified email address.
 #[derive(Clone, Debug)]
-pub struct Verified<U> {
+pub struct EmailVerified<U> {
     /// The user with their verified email address.
     pub user: U,
 }
