@@ -1296,6 +1296,8 @@ fn assemble(
         app: Arc::clone(&shared),
         proxies: middleware.proxies.on_laravel_cloud(shared.config.app.laravel_cloud),
         health: health_path,
+        #[cfg(feature = "opentelemetry")]
+        continue_incoming_traces: log_layers.continues_incoming_traces(),
     };
     let router = kernel::wrap(router, kernel, boundary, global_chain);
 
