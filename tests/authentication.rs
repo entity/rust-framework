@@ -747,6 +747,108 @@ async fn remember_cookies_log_users_in_until_they_log_out() {
 }
 
 #[tokio::test]
+async fn via_remember_reports_whether_the_remember_cookie_authenticated_this_request() {
+    async fn status(auth: Auth<User>) -> laravel::Result<String> {
+        // Call `via_remember` before `user` to verify it loads the user lazily too.
+        let via_remember = auth.via_remember().await?;
+        let email = auth.user().await?.map_or_else(|| "guest".to_owned(), |user| user.email);
+
+        Ok(format!("{via_remember}:{email}"))
+    }
+
+    async fn log_in_and_check(auth: Auth<User>, form: Valid<Login>) -> laravel::Result<String> {
+        let before = auth.via_remember().await?;
+        auth.attempt(&form.email, &form.password)
+            .remember(form.remember)
+            .await?;
+        let after = auth.via_remember().await?;
+
+        Ok(format!("{before}->{after}"))
+    }
+
+    async fn log_out_and_check(auth: Auth<User>) -> laravel::Result<String> {
+        let before = auth.via_remember().await?;
+        auth.logout_current_device().await?;
+        let after = auth.via_remember().await?;
+
+        Ok(format!("{before}->{after}"))
+    }
+
+    let users = Arc::new(Users::default());
+    let app = configure(&users)
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.get("/via-remember", status);
+                route.post("/via-remember/login", log_in_and_check);
+                route.post("/via-remember/logout", log_out_and_check);
+            });
+            routing.api(|route| {
+                route
+                    .get("/via-remember", status)
+                    .middleware(Authenticate::via::<EmailTokens>());
+            });
+        })
+        .create();
+    let password = app.scope(async || hash::make("secret-password").await).await.unwrap();
+    users.add("taylor@example.com", Some(password));
+    let taylor = users.get("taylor@example.com");
+
+    // Guests, acting_as, and request guards are never authenticated via a remember cookie.
+    app.get("/via-remember").await.assert_ok().assert_see("false:guest");
+    app.get("/via-remember")
+        .acting_as(&taylor)
+        .await
+        .assert_ok()
+        .assert_see("false:taylor@example.com");
+    app.get("/api/via-remember")
+        .header("authorization", "Bearer taylor@example.com")
+        .await
+        .assert_ok()
+        .assert_see("false:taylor@example.com");
+
+    // Logging in with `remember(true)` sets the cookie, but this request logged in directly.
+    let logged_in = app
+        .post("/via-remember/login")
+        .form(json!({ "email": "taylor@example.com", "password": "secret-password", "remember": true }))
+        .await;
+    logged_in.assert_ok().assert_see("false->false");
+    let remember = logged_in.cookie("remember_web").expect("a remember cookie");
+
+    // A request carrying both the active session and the remember cookie loads from the session.
+    app.get("/via-remember")
+        .with_cookies_from(&logged_in)
+        .await
+        .assert_ok()
+        .assert_see("false:taylor@example.com");
+
+    // A request with only the remember cookie authenticates via the cookie and starts a session.
+    let remembered = app.get("/via-remember").cookie("remember_web", &remember).await;
+    remembered.assert_ok().assert_see("true:taylor@example.com");
+
+    // The follow-up request uses that new session, even when the remember cookie is still sent.
+    app.get("/via-remember")
+        .with_cookies_from(&remembered)
+        .cookie("remember_web", &remember)
+        .await
+        .assert_ok()
+        .assert_see("false:taylor@example.com");
+
+    // Logging in or logging out on a remembered request clears `via_remember`.
+    app.post("/via-remember/login")
+        .cookie("remember_web", &remember)
+        .form(json!({ "email": "taylor@example.com", "password": "secret-password", "remember": true }))
+        .await
+        .assert_ok()
+        .assert_see("true->false");
+
+    app.post("/via-remember/logout")
+        .cookie("remember_web", &remember)
+        .await
+        .assert_ok()
+        .assert_see("true->false");
+}
+
+#[tokio::test]
 async fn users_are_guests_once_their_session_and_remember_cookies_expire() {
     let (app, _) = with_taylor().await;
     app.freeze_time();

@@ -212,6 +212,14 @@ auth.attempt(&form.email, &form.password)
 
 A remembered user receives an encrypted cookie that lasts 400 days. After their session expires, the cookie signs them back in automatically on their next visit.
 
+To check whether the current request signed the user in through their remember cookie rather than an existing session, call `via_remember`:
+
+```rust
+if auth.via_remember().await? {
+    // The user was authenticated from their remember cookie on this request...
+}
+```
+
 If your application needs remembered logins to expire sooner, set the cookie's lifetime with `remember_for` when you register the session guard in `src/app.rs`:
 
 ```rust

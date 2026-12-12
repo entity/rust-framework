@@ -272,6 +272,7 @@ struct Stateful<U: Authenticatable> {
 struct Current<U> {
     user: Loaded<U>,
     remember_token: Option<String>,
+    via_remember: bool,
 }
 
 /// Whether the request has loaded its user yet. Holding the user in an `Arc` lets `Auth` clone it
@@ -451,6 +452,7 @@ impl<U: Authenticatable> Auth<U> {
             current: Mutex::new(Current {
                 user,
                 remember_token: None,
+                via_remember: false,
             }),
         })))
     }
@@ -493,6 +495,23 @@ impl<U: Authenticatable> Auth<U> {
     /// Fails as [`user`](Self::user) does.
     pub async fn check(&self) -> Result<bool> {
         Ok(self.user().await?.is_some())
+    }
+
+    /// Whether the current request authenticated the user from a remember cookie rather than an
+    /// existing session or a login during this request.
+    ///
+    /// Returns `false` for a guest, for a user loaded from the session (even if the browser also
+    /// sent a remember cookie), after [`login`](Self::login) or [`logout`](Self::logout) runs on
+    /// the same request, and for a user authenticated by a [`RequestGuard`](super::RequestGuard)
+    /// or [`TestRequest::acting_as`](crate::testing::TestRequest::acting_as).
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`user`](Self::user) does.
+    pub async fn via_remember(&self) -> Result<bool> {
+        self.user().await?;
+
+        Ok(self.current().via_remember)
     }
 
     /// Whether the policy method allows the logged-in user to perform the action, checked the
@@ -723,6 +742,7 @@ impl<U: Authenticatable> Auth<U> {
         }
 
         self.set_user(Loaded::User(Arc::new(user.clone())));
+        self.current().via_remember = false;
 
         Ok(())
     }
@@ -745,6 +765,7 @@ impl<U: Authenticatable> Auth<U> {
             Current {
                 user: Loaded::Guest,
                 remember_token: None,
+                via_remember: false,
             },
         );
         // Drop the logged-out user after the lock, since the user type's `Drop` is application code...
@@ -790,7 +811,9 @@ impl<U: Authenticatable> Auth<U> {
         match user {
             Some(user) => {
                 self.start_session(state, &user)?;
-                self.current().remember_token = Some(remembered.token.clone());
+                let mut current = self.current();
+                current.remember_token = Some(remembered.token.clone());
+                current.via_remember = true;
                 Ok(Some(user))
             }
             None => {
