@@ -239,6 +239,90 @@ async fn create_table() -> laravel::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn instance_update_applies_arithmetic_to_assigned_embedded_columns() -> laravel::Result<()> {
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, db::Embed)]
+    pub struct Dimensions {
+        pub width: i64,
+        pub height: i64,
+    }
+
+    #[model(table = "parcels")]
+    pub struct Parcel {
+        pub id: i64,
+        #[embed]
+        pub size: Dimensions,
+    }
+
+    #[derive(Fill)]
+    #[fills(Parcel)]
+    struct OptionalParcel {
+        size: laravel::validation::Sometimes<Dimensions>,
+    }
+
+    let app = Application::configure()
+        .replace_env(laravel::config::Env::from_iter([("DATABASE_URL", "sqlite::memory:")]))
+        .create();
+
+    app.scope(async || {
+        db::default_connection()?
+            .schema()
+            .create("parcels", |table| {
+                table.id();
+                table.big_integer("size_width");
+                table.big_integer("size_height");
+            })
+            .await?;
+
+        let mut parcel = create!(Parcel {
+            size: (Dimensions { width: 10, height: 11 })
+        })
+        .await?;
+        let mut stale = parcel.clone();
+
+        parcel
+            .update()
+            .size(Dimensions { width: 20, height: 30 })
+            .increment(Parcel::size.height, 5)
+            .await?;
+
+        assert_eq!(parcel.size, Dimensions { width: 20, height: 35 });
+        assert_eq!(parcel.fresh().await?.expect("the parcel").size, parcel.size);
+
+        parcel
+            .update()
+            .size(Dimensions { width: 25, height: 40 })
+            .decrement(Parcel::size.height, 3)
+            .await?;
+
+        assert_eq!(parcel.size, Dimensions { width: 25, height: 37 });
+        assert_eq!(parcel.fresh().await?.expect("the parcel").size, parcel.size);
+
+        // Without an explicit assignment, arithmetic stays database-relative...
+        stale.update().increment(Parcel::size.height, 2).await?;
+        assert_eq!(stale.size, Dimensions { width: 10, height: 13 });
+        assert_eq!(
+            parcel.fresh().await?.expect("the parcel").size,
+            Dimensions { width: 25, height: 39 }
+        );
+
+        let error = Parcel::create()
+            .fill(OptionalParcel {
+                size: laravel::validation::Sometimes::Missing,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "can't create a `Parcel` without `size_width` and `size_height`; the request left out the `Sometimes` \
+             field for `size_width` and `size_height`, so declare a field that a create needs without `Sometimes`"
+        );
+
+        Ok(())
+    })
+    .await
+}
+
 async fn columns_structs_write_each_column(app: Application) -> laravel::Result<()> {
     app.scope(async || {
         create_table().await?;

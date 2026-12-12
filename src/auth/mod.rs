@@ -51,7 +51,7 @@
 //! To authenticate requests by something other than the session, such as an API key, implement
 //! [`RequestGuard`] and protect routes with [`Authenticate::via`].
 //!
-//! The session guard dispatches the [events] in `laravel::auth::events` as users log in and out.
+//! Listen for [events] when users log in, log out, reset passwords, or verify email addresses.
 
 mod passwords;
 pub mod social;

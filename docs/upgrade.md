@@ -11,6 +11,10 @@ When upgrading across multiple versions, apply each version section between your
 
 ### Breaking API changes
 
+#### Models now have a `load_where` method
+
+If a `#[model]` struct defines a field or method named `load_where`, rename it to avoid a conflict with the new [relationship loader](model-relationships.md#loading-into-models-you-already-have). For a database column named `load_where`, add `#[column("load_where")]` to the renamed field. You don't need to rename the column.
+
 #### `laravel::str::Ulid` is a lowercase type of its own
 
 `laravel::str::Ulid` no longer re-exports the `ulid` crate's `Ulid`. It displays, serializes, and is stored in lowercase, as Laravel's ULIDs are, and it parses either case. Besides `timestamp_ms()`, it has no methods of its own:
@@ -26,6 +30,12 @@ When upgrading across multiple versions, apply each version section between your
 Only `laravel::str::Ulid` implements `ModelKey` and converts to and from database values. A model keyed by `ulid::Ulid` should use `laravel::str::Ulid` instead.
 
 Keys that earlier versions stored are in uppercase, and a `Ulid` is now bound in lowercase. On PostgreSQL and SQLite, which compare text by case, `find`, route model binding, and `where` clauses on those columns no longer match the uppercase rows. Lowercase the stored values in a migration, both the keys and the columns that reference them, such as `UPDATE posts SET id = lower(id)` and `UPDATE comments SET post_id = lower(post_id)`. Where a foreign key constraint checks those columns, drop it before the updates and add it back after them. MySQL's default collations ignore case, so rows there still match.
+
+---
+
+### Behavioral changes and optional cleanups
+
+- **Remember me.** Laravel now checks the expiration date in each "remember me" cookie. Cookies from earlier versions have no expiration date in their contents, so users who selected "remember me" will need to sign in again when their sessions expire.
 
 ---
 

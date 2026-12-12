@@ -236,7 +236,9 @@ impl<'a, M: Model> IntoFuture for UpdateBuilder<'a, M> {
             let mut updated = model.clone();
             let mut set = Vec::new();
             for value in values.resolve().await? {
-                set.push(value.column());
+                if !arithmetic.is_empty() {
+                    value.columns(&mut set);
+                }
                 value.apply(&mut updated);
             }
             for parent in parents {

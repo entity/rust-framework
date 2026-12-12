@@ -1,4 +1,4 @@
-//! Events that the session guard dispatches as users log in and out.
+//! Events for registration, authentication, password resets, and email verification.
 //!
 //! The events that carry a user are generic over the user type, so a listener names its own:
 //!
@@ -26,15 +26,43 @@
 //! });
 //! ```
 //!
-//! A user that a [`RequestGuard`](super::RequestGuard) authenticates, or that
-//! [`TestRequest::acting_as`](crate::testing::TestRequest::acting_as) sets, doesn't dispatch these
-//! events. When a listener fails, the error handler reports the error, and the login or logout
-//! goes on. Inside a database transaction, the listeners run after it commits, as the
-//! [events guide](https://github.com/laravel/rust-framework/blob/0.x/docs/events.md#database-transactions)
-//! describes.
+//! Authenticating through a [`RequestGuard`](super::RequestGuard) or setting a user with
+//! [`TestRequest::acting_as`](crate::testing::TestRequest::acting_as) doesn't fire login events.
+//! For events Laravel dispatches automatically, it reports listener errors and panics without
+//! interrupting authentication. This also applies to listeners that run after a transaction commits.
 
-/// Dispatched when [`Auth::attempt`](super::Auth::attempt) starts, before it checks the
-/// credentials.
+use std::net::IpAddr;
+
+use crate::time::ExactDuration;
+
+/// Dispatch this event in your registration handler after creating the account.
+///
+/// ```no_run
+/// use laravel::auth::events::Registered;
+///
+/// # async fn registered<U: laravel::auth::Authenticatable>(user: U) -> laravel::Result<()> {
+/// laravel::event::dispatch(Registered { user }).await?;
+/// # Ok(()) }
+/// ```
+#[derive(Clone, Debug)]
+pub struct Registered<U> {
+    /// The newly registered user.
+    pub user: U,
+}
+
+/// Dispatched when [`PendingAttempt::throttle`](super::PendingAttempt::throttle) blocks a login
+/// before the guard checks the credentials.
+#[derive(Clone, Debug)]
+pub struct Lockout {
+    /// The login the user entered.
+    pub login: String,
+    /// The client IP address used to limit attempts.
+    pub ip: IpAddr,
+    /// How long the user must wait before trying again.
+    pub retry_after: ExactDuration,
+}
+
+/// Dispatched just before [`Auth::attempt`](super::Auth::attempt) checks the credentials.
 #[derive(Clone, Debug)]
 pub struct Attempting {
     /// The login the user entered, such as their email address. The event doesn't hold the
@@ -108,5 +136,26 @@ pub struct CurrentDeviceLogout<U> {
 #[derive(Clone, Debug)]
 pub struct OtherDeviceLogout<U> {
     /// The user, with their new password hash.
+    pub user: U,
+}
+
+/// Dispatched after Laravel sends a password reset link or queues the email.
+#[derive(Clone, Debug)]
+pub struct PasswordResetLinkSent<U> {
+    /// The user who requested the link.
+    pub user: U,
+}
+
+/// Dispatched after a user resets their password with a reset token.
+#[derive(Clone, Debug)]
+pub struct PasswordReset<U> {
+    /// The user with their new password hash.
+    pub user: U,
+}
+
+/// Dispatched when a user verifies a previously unverified email address.
+#[derive(Clone, Debug)]
+pub struct Verified<U> {
+    /// The user with their verified email address.
     pub user: U,
 }

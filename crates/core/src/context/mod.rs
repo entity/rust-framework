@@ -652,8 +652,9 @@ pub trait Internals: Sized {
     /// A guard for background work, which shutdown waits for. `None` once shutdown no longer waits.
     fn background(&self) -> Option<Background>;
 
-    /// A guard for work that runs after a database transaction commits, which shutdown waits for.
-    #[cfg(feature = "database")]
+    /// A guard for work that must finish after what it follows already happened, such as callbacks
+    /// for a committed transaction or releasing a dropped cache lock. Admitted until the shutdown
+    /// cut-off, and awaited by shutdown.
     fn committed_work(&self) -> Option<Background>;
 
     /// The kind of process that runs the application, or `None` before a server, worker, or
@@ -793,7 +794,6 @@ impl Internals for Context {
         self.state.app.shutdown.background()
     }
 
-    #[cfg(feature = "database")]
     fn committed_work(&self) -> Option<Background> {
         self.state.app.shutdown.committed()
     }

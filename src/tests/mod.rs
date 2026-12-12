@@ -3,6 +3,7 @@
 
 mod auth_pages;
 mod broadcast_reverb;
+mod cache_lock;
 #[cfg(unix)]
 mod console_signals;
 mod event;

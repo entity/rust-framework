@@ -39,6 +39,9 @@ pub trait ColumnsOf<M>: Copy + Send + Sync + 'static {
     /// The name of the first column. A later value for the same name replaces an earlier one.
     fn __name(&self) -> &'static str;
 
+    /// Appends the name of each column to `names`.
+    fn __names(&self, names: &mut Vec<&'static str>);
+
     /// Inserts `value` into the columns of `draft`.
     fn __put(&self, value: Self::Value, draft: &mut Draft<M>);
 
@@ -51,6 +54,10 @@ impl<M: 'static, T: IntoExpr + Clone + Send + Sync + 'static> ColumnsOf<M> for C
 
     fn __name(&self) -> &'static str {
         self.name()
+    }
+
+    fn __names(&self, names: &mut Vec<&'static str>) {
+        names.push(self.name());
     }
 
     fn __put(&self, value: T, draft: &mut Draft<M>) {

@@ -228,9 +228,9 @@ pub async fn store(user: Authenticated<User>) -> laravel::Result<Redirect> {
 <a name="clearing-attempts"></a>
 ### Clearing attempts
 
-Sometimes a successful action should reset a client's rate limit. On a login form, for example, you want to throttle repeated wrong passwords and clear the counter once the user signs in. Call `attempt` before checking the password so concurrent requests can't slip past the limit while passwords are being verified, then call `clear` after login succeeds.
+Sometimes a successful action should reset a client's rate limit. On a login form, for example, [calling `throttle` on the login attempt](authentication.md#throttling-login-attempts) clears the count when the user signs in and reports any wait as a validation error.
 
-This login handler allows 5 failed attempts per minute per email address and IP address, clearing the counter once the user signs in:
+If you'd rather return a `429` response, you may manage the count yourself. Call `rate_limit::attempt` before checking the password so concurrent requests can't slip past the limit, then call `rate_limit::clear` after login succeeds:
 
 ```rust
 use laravel::auth::Auth;

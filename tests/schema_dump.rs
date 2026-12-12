@@ -150,6 +150,17 @@ async fn prune_deletes_the_migration_files_and_keeps_the_directory() -> laravel:
 }
 
 #[tokio::test]
+async fn programmatic_migrations_count_only_changes_after_the_dump() -> laravel::Result<()> {
+    let root = TempDir::new("schema-programmatic");
+    let app = application(&root, "sqlite::memory:", audits(), Some(embedded()));
+
+    assert_eq!(app.scope(db::migrate).await?, 1);
+    assert_eq!(app.scope(db::migrate).await?, 0);
+    assert_eq!(recorded(&app).await?, ran(&[(USERS, 1), (INDEX, 1), (AUDITS, 2)]));
+    Ok(())
+}
+
+#[tokio::test]
 async fn migrate_loads_the_dump_from_disk_into_a_new_database_then_runs_pending_migrations() -> laravel::Result<()> {
     let root = TempDir::with_files("schema-load-sqlite", &[("database/schema/primary-schema.sql", FIXTURE)]);
     let app = application(&root, &sqlite(&root), audits(), None);

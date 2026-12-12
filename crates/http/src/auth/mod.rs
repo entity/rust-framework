@@ -511,7 +511,7 @@ pub trait UserProvider: Send + Sync + 'static {
 /// impl RequestGuard for ApiKeys {
 ///     type User = User;
 ///
-///     async fn user(&self, request: &Request) -> laravel::Result<Option<User>> {
+///     async fn user(&self, request: &mut Request) -> laravel::Result<Option<User>> {
 ///         let Some(key) = request.bearer_token() else {
 ///             return Ok(None);
 ///         };
@@ -526,10 +526,14 @@ pub trait RequestGuard: Send + Sync + 'static {
 
     /// The user the request authenticates as, or `None` when it doesn't authenticate anyone.
     ///
+    /// Add verified credentials such as token scopes to [`Request::extensions_mut`] only when
+    /// returning `Some`. A fallback guard may authenticate a different user after `None`.
+    ///
     /// # Errors
     ///
-    /// Fails when the user can't be looked up, such as when the database is down.
-    fn user(&self, request: &Request) -> impl Future<Output = Result<Option<Self::User>>> + Send;
+    /// Return an error to reject the request or report a failed lookup. An error stops
+    /// authentication without trying fallback guards, even on routes that allow guests.
+    fn user(&self, request: &mut Request) -> impl Future<Output = Result<Option<Self::User>>> + Send;
 }
 
 /// The application's session guard and its pages, which

@@ -97,6 +97,7 @@ pub async fn index() -> laravel::Result<Json<Paginator<Post>>> {
     let posts = Post::query()
         .filter(Post::published.eq(true))
         .order_by(Post::created_at.desc())
+        .order_by(Post::id.desc())
         .paginate(15)
         .await?;
 
@@ -104,21 +105,31 @@ pub async fn index() -> laravel::Result<Json<Paginator<Post>>> {
 }
 ```
 
-Paginated model queries eager-load any relationships passed to [`with`](model-relationships.md), like `get`. If you want to transform each model before returning the paginator, such as into a smaller response struct, call `map`:
+Paginated model queries eager-load any relationships passed to [`with`](model-relationships.md), like `get`. If you want to expose only selected fields, call `map` and return the resulting paginator as JSON. Using the same `Post` model and imports, the handler becomes:
 
 ```rust
+use serde::Serialize;
+
 #[derive(Serialize)]
 pub struct PostSummary {
     id: i64,
     title: String,
 }
 
-let posts = Post::query()
-    .order_by(Post::id.desc())
-    .paginate(15)
-    .await?
-    .map(|post| PostSummary { id: post.id, title: post.title });
+pub async fn index() -> laravel::Result<Json<Paginator<PostSummary>>> {
+    let posts = Post::query()
+        .filter(Post::published.eq(true))
+        .order_by(Post::created_at.desc())
+        .order_by(Post::id.desc())
+        .paginate(15)
+        .await?
+        .map(|post| PostSummary { id: post.id, title: post.title });
+
+    Ok(Json(posts))
+}
 ```
+
+Each item in `data` now contains only `id` and `title`. Pagination fields such as `current_page` and `total` stay alongside `data` at the top level, and the pagination links are preserved.
 
 <a name="cursor-pagination"></a>
 ### Cursor pagination

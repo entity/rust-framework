@@ -72,9 +72,9 @@ use crate::validation::Sometimes;
 /// clauses of an eager load, `has_where`, and `with_count`.
 ///
 /// Writes take the row's values from [`joined!`](crate::model::joined), or from the builder that
-/// the attribute's `values()` method starts, such as `Membership::values()`. When `attach` or
-/// `sync` inserts a join row, a `created_at` or `updated_at` field gets `laravel::now()`. When
-/// `update_join_row` or `sync` changes a join row, `updated_at` gets a new value. In both cases,
+/// the attribute's `values()` method starts, such as `Membership::values()`. When Laravel inserts
+/// a join row, a `created_at` or `updated_at` field gets `laravel::now()`. When Laravel updates
+/// a join row, `updated_at` gets a new value. In both cases,
 /// a value that the write sets itself takes precedence.
 ///
 /// `attach` returns an error before running the query when a join row lacks a required column. A
@@ -326,7 +326,7 @@ impl<J> fmt::Debug for JoinValues<J> {
 /// Builds the [`JoinValues`] of a join row from `column: value` pairs.
 ///
 /// Use the values in the writes of a `#[belongs_to_many]` relation with that join row: `attach`,
-/// `sync`, `toggle`, `update_join_row`, and a factory's `has`. The compiler checks each column's
+/// `attach_missing`, `sync`, `toggle`, `update_join_row`, and a factory's `has`. The compiler checks each column's
 /// name and the type of its value, and a relation only accepts the values of its own join row. As
 /// in a struct literal, a variable with the same name as its column may stand alone, as `level`
 /// does here:

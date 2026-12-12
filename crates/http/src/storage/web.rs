@@ -67,6 +67,46 @@ impl FileResponse {
         self
     }
 
+    /// Signs a URL with this response's filename, disposition, and optional content type.
+    ///
+    /// ```no_run
+    /// # async fn example() -> laravel::Result<()> {
+    /// use laravel::prelude::*;
+    /// use laravel::storage;
+    ///
+    /// let url = storage::download("invoices/1.pdf")?
+    ///     .name("Invoice.pdf")
+    ///     .content_type("application/pdf")
+    ///     .temporary_url(5.minutes())
+    ///     .await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Fails for an invalid header value or if the disk can't sign the URL.
+    ///
+    /// # Panics
+    ///
+    /// On a local disk, panics outside an application context.
+    #[track_caller]
+    pub fn temporary_url(&self, expiration: impl Into<Moment>) -> impl Future<Output = crate::Result<String>> + Send {
+        let expires = expiration.into().time();
+        crate::error::returned_here(async move {
+            let disposition = self.disposition();
+            let operation = Operation::Download {
+                disposition: Some(disposition.to_str()?),
+                content_type: self.content_type.as_deref(),
+            };
+            let store = self.disk.read_store(&self.path).await?;
+            Ok(signed_request(store, &self.path, expires, operation).await?.url)
+        })
+    }
+
+    fn disposition(&self) -> HeaderValue {
+        content_disposition(if self.attachment { "attachment" } else { "inline" }, &self.name)
+    }
+
     pub(crate) async fn serve(&self, method: &Method, headers: &HeaderMap) -> crate::Result<Response> {
         // A file response names what the client asked for, so a missing file is the client's 404...
         let map_not_found = |error: crate::Error| {
@@ -111,11 +151,7 @@ impl FileResponse {
             HeaderValue::from_static("sandbox; default-src 'none'"),
         );
         response_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-        let disposition = if self.attachment { "attachment" } else { "inline" };
-        response_headers.insert(
-            header::CONTENT_DISPOSITION,
-            content_disposition(disposition, &self.name),
-        );
+        response_headers.insert(header::CONTENT_DISPOSITION, self.disposition());
 
         let (start, length) = match byte_range(range, size) {
             Err(()) => {
@@ -201,7 +237,8 @@ impl Disk {
     /// Returns a URL that downloads a file until `expiration`, which is a time or a span from
     /// now, such as `5.minutes()`. A local disk needs a mount, and the application signs the URL
     /// with its key. An S3 or Laravel Cloud disk returns a presigned URL to its bucket, which lasts
-    /// at most seven days on Laravel Cloud.
+    /// at most seven days on Laravel Cloud. To set a filename or content type, use
+    /// [`FileResponse::temporary_url`] instead.
     ///
     /// # Errors
     ///
@@ -222,7 +259,11 @@ impl Disk {
         crate::error::returned_here(async move {
             let path = normalize(path, false)?;
             let store = self.read_store(&path).await?;
-            Ok(signed_request(store, &path, expiration, false).await?.url)
+            let operation = Operation::Download {
+                disposition: None,
+                content_type: None,
+            };
+            Ok(signed_request(store, &path, expiration, operation).await?.url)
         })
     }
 
@@ -244,11 +285,50 @@ impl Disk {
         path: &str,
         expiration: impl Into<Moment>,
     ) -> impl Future<Output = crate::Result<SignedRequest>> + Send {
-        let expiration = expiration.into().time();
+        self.sign_upload(path, expiration.into().time(), None)
+    }
 
+    /// Like [`temporary_upload_url`](Self::temporary_upload_url), but requires the client to
+    /// send the specified `Content-Type` header. This doesn't check the file's contents.
+    ///
+    /// ```no_run
+    /// # async fn example() -> laravel::Result<()> {
+    /// use laravel::prelude::*;
+    /// use laravel::storage;
+    ///
+    /// let upload = storage::temporary_upload_url_with_type(
+    ///     "incoming/video.mp4", 5.minutes(), "video/mp4",
+    /// ).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Fails for an invalid path or header value, or if the disk can't sign the request.
+    ///
+    /// # Panics
+    ///
+    /// On a local disk, panics outside an application context.
+    #[track_caller]
+    pub fn temporary_upload_url_with_type(
+        &self,
+        path: &str,
+        expiration: impl Into<Moment>,
+        content_type: &str,
+    ) -> impl Future<Output = crate::Result<SignedRequest>> + Send {
+        self.sign_upload(path, expiration.into().time(), Some(content_type))
+    }
+
+    #[track_caller]
+    fn sign_upload(
+        &self,
+        path: &str,
+        expires: SystemTime,
+        content_type: Option<&str>,
+    ) -> impl Future<Output = crate::Result<SignedRequest>> + Send {
         crate::error::returned_here(async move {
             let path = normalize(path, false)?;
-            signed_request(self.write_store(), &path, expiration, true).await
+            signed_request(self.write_store(), &path, expires, Operation::Upload(content_type)).await
         })
     }
 
@@ -287,12 +367,82 @@ impl Disk {
     }
 }
 
-async fn signed_request(store: &Store, path: &str, expires: SystemTime, upload: bool) -> crate::Result<SignedRequest> {
-    let operation = if upload { "upload" } else { "download" };
-    let query = format!(
-        "expires={}&operation={operation}",
-        expires.duration_since(UNIX_EPOCH)?.as_secs()
-    );
+#[derive(Clone, Copy)]
+pub(super) enum Operation<'a> {
+    Download {
+        disposition: Option<&'a str>,
+        content_type: Option<&'a str>,
+    },
+    Upload(Option<&'a str>),
+}
+
+impl<'a> Operation<'a> {
+    pub(super) fn method(self) -> Method {
+        match self {
+            Self::Download { .. } => Method::GET,
+            Self::Upload(_) => Method::PUT,
+        }
+    }
+
+    pub(super) fn response_parameters(self) -> impl Iterator<Item = (&'static str, &'a str)> {
+        let (disposition, content_type) = match self {
+            Self::Download {
+                disposition,
+                content_type,
+            } => (disposition, content_type),
+            Self::Upload(_) => (None, None),
+        };
+        [
+            ("response-content-disposition", disposition),
+            ("response-content-type", content_type),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| Some((key, value?)))
+    }
+}
+
+async fn signed_request(
+    store: &Store,
+    path: &str,
+    expires: SystemTime,
+    operation: Operation<'_>,
+) -> crate::Result<SignedRequest> {
+    if let Operation::Download {
+        content_type: Some(value),
+        ..
+    }
+    | Operation::Upload(Some(value)) = operation
+    {
+        HeaderValue::try_from(value)?.to_str()?;
+        if value.is_empty() || value.trim() != value {
+            return Err(error::unsupported(
+                "Content-Type must be nonempty with no surrounding whitespace",
+            ));
+        }
+    }
+    match store {
+        #[cfg(feature = "s3")]
+        Store::S3(s3) => return s3.presign(path, expires, operation).await,
+        Store::LaravelCloud(cloud) => return cloud.presign(path, expires, operation),
+        Store::Local(_) => {}
+    }
+    let expires = expires.duration_since(UNIX_EPOCH)?.as_secs().to_string();
+    let mut query = vec![("expires", expires.as_str())];
+    let mut headers = HeaderMap::new();
+    match operation {
+        Operation::Download { .. } => {
+            query.push(("operation", "download"));
+            query.extend(operation.response_parameters());
+        }
+        Operation::Upload(content_type) => {
+            query.push(("operation", "upload"));
+            if let Some(value) = content_type {
+                query.push(("upload-content-type", value));
+                headers.insert(header::CONTENT_TYPE, HeaderValue::try_from(value)?);
+            }
+        }
+    }
+    let query = serde_urlencoded::to_string(query)?;
     let url = if let Some(mount) = store.local_mount() {
         let path = format!("{}/{}", mount.trim_end_matches('/'), encode(path));
         require_registered_mount(store, &path)?;
@@ -301,17 +451,12 @@ async fn signed_request(store: &Store, path: &str, expires: SystemTime, upload: 
     } else if let Some(name) = store.fake_without_mount() {
         crate::url::to(&format!("{}/{}?{query}", encode_segment(name), encode(path)))
     } else {
-        return match store {
-            #[cfg(feature = "s3")]
-            Store::S3(s3) => s3.presign(path, expires, upload).await,
-            Store::LaravelCloud(cloud) => cloud.presign(path, expires, upload),
-            Store::Local(_) => Err(error::unsupported("local disks use application-signed URLs")),
-        };
+        return Err(error::unsupported("local disks use application-signed URLs"));
     };
     Ok(SignedRequest {
         url,
-        method: if upload { Method::PUT } else { Method::GET },
-        headers: HeaderMap::new(),
+        method: operation.method(),
+        headers,
     })
 }
 
@@ -418,6 +563,16 @@ async fn serve_file(request: axum::extract::Request, disk: &str, public: bool, t
     let key = normalize(&key, false).map_err(|_| crate::abort(404))?;
     let disk = super::disk(disk)?;
     if upload {
+        if let Some((_, expected)) = query.iter().find(|(name, _)| name == "upload-content-type")
+            && !request
+                .headers()
+                .get_all(header::CONTENT_TYPE)
+                .iter()
+                .map(HeaderValue::as_bytes)
+                .eq([expected.as_bytes()])
+        {
+            return Err(crate::abort(403));
+        }
         // The body streams to disk, so it is held to the upload limit whatever its content type...
         let limit = crate::http::middleware::limits::max_upload(request.extensions());
         let body = match limit {
@@ -430,6 +585,18 @@ async fn serve_file(request: axum::extract::Request, disk: &str, public: bool, t
         Ok(StatusCode::NO_CONTENT.into_response())
     } else {
         let mut response = disk.response(&key)?.serve(&method, request.headers()).await?;
+        if !operations.is_empty() && response.status().is_success() {
+            for (name, value) in &query {
+                let header = match name.as_str() {
+                    "response-content-disposition" => header::CONTENT_DISPOSITION,
+                    "response-content-type" => header::CONTENT_TYPE,
+                    _ => continue,
+                };
+                response
+                    .headers_mut()
+                    .insert(header, HeaderValue::try_from(value.as_str())?);
+            }
+        }
         if !public {
             response
                 .headers_mut()

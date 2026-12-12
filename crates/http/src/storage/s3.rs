@@ -118,28 +118,38 @@ impl S3 {
         }
     }
 
-    pub async fn presign(&self, path: &str, expires: SystemTime, upload: bool) -> Result<super::web::SignedRequest> {
+    pub(super) async fn presign(
+        &self,
+        path: &str,
+        expires: SystemTime,
+        operation: super::web::Operation<'_>,
+    ) -> Result<super::web::SignedRequest> {
         let duration = expires
             .duration_since(SystemTime::now())
             .map_err(|_| error::unsupported("S3 can't sign a URL whose expiration has passed"))?;
         let config = aws_sdk_s3::presigning::PresigningConfig::expires_in(duration).map_err(backend)?;
         let client = self.client().await;
-        let request = if upload {
-            client
+        let request = match operation {
+            super::web::Operation::Upload(content_type) => client
                 .put_object()
                 .bucket(&self.config.bucket)
                 .key(path)
+                .set_content_type(content_type.map(str::to_owned))
                 .presigned(config)
                 .await
-                .map_err(backend)?
-        } else {
-            client
+                .map_err(backend)?,
+            super::web::Operation::Download {
+                disposition,
+                content_type,
+            } => client
                 .get_object()
                 .bucket(&self.config.bucket)
                 .key(path)
+                .set_response_content_disposition(disposition.map(str::to_owned))
+                .set_response_content_type(content_type.map(str::to_owned))
                 .presigned(config)
                 .await
-                .map_err(backend)?
+                .map_err(backend)?,
         };
         let mut headers = http::HeaderMap::new();
         for (name, value) in request.headers() {
@@ -150,7 +160,7 @@ impl S3 {
         }
         Ok(super::web::SignedRequest {
             url: request.uri().to_string(),
-            method: if upload { http::Method::PUT } else { http::Method::GET },
+            method: operation.method(),
             headers,
         })
     }

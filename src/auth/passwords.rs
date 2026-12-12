@@ -7,8 +7,10 @@ use axum::extract::FromRequestParts;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use http::request::Parts;
+use laravel_core::event::emit;
 use serde::{Deserialize, Serialize};
 
+use super::events::{PasswordReset, PasswordResetLinkSent};
 use super::{Authenticatable, Provider, Registry};
 use crate::cache::{CacheManager, Repository};
 use crate::crypt::{Encrypter, hmac};
@@ -209,7 +211,7 @@ impl<U: Authenticatable> Passwords<U> {
         };
         self.cache.put(&key, entry, LIFETIME).await?;
 
-        if let Err(error) = send(user, token).await {
+        if let Err(error) = send(user.clone(), token).await {
             if let Err(forget) = self.cache.forget(&key).await {
                 crate::foundation::telemetry::logging(
                     &forget,
@@ -218,6 +220,8 @@ impl<U: Authenticatable> Passwords<U> {
             }
             return Err(error);
         }
+
+        emit(PasswordResetLinkSent { user }).await;
 
         Ok(())
     }
@@ -282,6 +286,8 @@ impl<U: Authenticatable> Passwords<U> {
         if let Some(session) = &self.session {
             session.destroy_other_sessions(serde_json::to_value(user.auth_id())?);
         }
+
+        emit(PasswordReset { user: user.clone() }).await;
 
         Ok(user)
     }

@@ -174,6 +174,18 @@ pub(crate) fn has_loaded_input(extensions: &http::Extensions) -> bool {
     extensions.get::<LoadedInput>().is_some()
 }
 
+pub(crate) fn client_ip(extensions: &http::Extensions) -> IpAddr {
+    extensions
+        .get::<TrustedClient>()
+        .map(|client| client.0)
+        .or_else(|| {
+            extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|info| info.0.ip().to_canonical())
+        })
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+}
+
 pub(crate) enum JsonBody<'a> {
     Object(&'a InputObject),
     Value(InputValue),
@@ -671,13 +683,7 @@ impl Request {
     /// such as `::ffff:203.0.113.5`. When the server doesn't know the peer, such as for a request
     /// built by hand, the address is `0.0.0.0`.
     pub fn ip(&self) -> IpAddr {
-        self.extension::<TrustedClient>()
-            .map(|client| client.0)
-            .or_else(|| {
-                self.extension::<ConnectInfo<SocketAddr>>()
-                    .map(|info| info.0.ip().to_canonical())
-            })
-            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+        client_ip(&self.parts.extensions)
     }
 
     /// A cookie's value as the browser sent it. On routes in the `web` group, the value is already

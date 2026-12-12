@@ -318,6 +318,11 @@ impl Application {
         self.shared.shutdown.cut_off();
     }
 
+    #[cfg(test)]
+    pub(crate) async fn background_finished(&self) {
+        self.shared.shutdown.background_finished().await;
+    }
+
     /// The application's encrypter, built from `APP_KEY`, `APP_CIPHER`, and `APP_PREVIOUS_KEYS`.
     ///
     /// # Errors
@@ -1296,6 +1301,8 @@ fn assemble(
         app: Arc::clone(&shared),
         proxies: middleware.proxies.on_laravel_cloud(shared.config.app.laravel_cloud),
         health: health_path,
+        #[cfg(feature = "opentelemetry")]
+        continue_incoming_traces: log_layers.continues_incoming_traces(),
     };
     let router = kernel::wrap(router, kernel, boundary, global_chain);
 

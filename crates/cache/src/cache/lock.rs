@@ -357,14 +357,18 @@ impl Drop for ReleaseOnDrop<'_> {
         let lock = self.lock.clone();
 
         // The future was dropped mid-callback, so release in the background, under its context...
+        // Admit until the shutdown cut-off so a lock dropped during graceful shutdown isn't left
+        // held until its TTL expires...
         #[cfg(feature = "database")]
         let commits = Arc::clone(&self.commits);
-        self.context.clone().sync_scope(|| {
-            let _ = crate::task::background(async move {
-                #[cfg(feature = "database")]
-                commits.finished().await;
-                lock.release().await.map(drop)
-            });
+        let Ok((runtime, work)) = crate::task::admit(&self.context, Context::committed_work, "cache lock release")
+        else {
+            return;
+        };
+        crate::task::run_background(self.context.clone(), &runtime, work, async move {
+            #[cfg(feature = "database")]
+            commits.finished().await;
+            lock.release().await.map(drop)
         });
     }
 }

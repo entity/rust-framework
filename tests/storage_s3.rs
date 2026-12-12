@@ -133,9 +133,17 @@ async fn s3_and_laravel_cloud_buckets_stream_transfer_paginate_and_sign_without_
         );
 
         let upload = source
-            .temporary_upload_url("direct.txt", Duration::from_secs(60))
+            .temporary_upload_url_with_type("direct.txt", Duration::from_secs(60), "text/plain")
             .await
             .unwrap();
+        let rejected = reqwest::Client::new()
+            .put(&upload.url)
+            .header("content-type", "text/html")
+            .body("wrong type")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), 403);
         reqwest::Client::new()
             .put(upload.url)
             .headers(upload.headers)
@@ -146,20 +154,20 @@ async fn s3_and_laravel_cloud_buckets_stream_transfer_paginate_and_sign_without_
             .error_for_status()
             .unwrap();
         let download = source
-            .temporary_url("direct.txt", Duration::from_secs(60))
+            .download("direct.txt")
+            .unwrap()
+            .name("Q1 & Q2.csv")
+            .content_type("text/csv")
+            .temporary_url(Duration::from_secs(60))
             .await
             .unwrap();
+        let response = reqwest::get(download).await.unwrap().error_for_status().unwrap();
+        assert_eq!(response.headers()["content-type"], "text/csv");
         assert_eq!(
-            reqwest::get(download)
-                .await
-                .unwrap()
-                .error_for_status()
-                .unwrap()
-                .text()
-                .await
-                .unwrap(),
-            "direct upload"
+            response.headers()["content-disposition"],
+            "attachment; filename=\"Q1 & Q2.csv\""
         );
+        assert_eq!(response.text().await.unwrap(), "direct upload");
 
         stream::iter(0..1003)
             .map(|index| {

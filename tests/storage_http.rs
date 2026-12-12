@@ -193,6 +193,10 @@ async fn mounts_serve_public_files_and_protect_nested_private_files() {
         .await;
     assert_eq!(public, "http://localhost/media/hello%20world.txt");
     app.get(&public).await.assert_ok().assert_see("public contents");
+    app.get(format!("{public}?response-content-disposition=attachment"))
+        .await
+        .assert_ok()
+        .assert_header("content-disposition", "inline; filename=\"hello world.txt\"");
     app.get("/media/private/invoice.txt").await.assert_not_found();
     app.get(&private)
         .await
@@ -237,6 +241,46 @@ async fn parent_mount_cannot_issue_urls_for_a_nested_disk() {
         );
     })
     .await;
+}
+
+#[tokio::test]
+async fn temporary_urls_bind_the_filename_and_content_type() {
+    let root = tempfile::tempdir().unwrap();
+    let app = app(root.path());
+    let (upload, download) = app
+        .scope(async || {
+            let upload = storage::temporary_upload_url_with_type("report", Duration::from_secs(60), "application/json")
+                .await
+                .unwrap();
+            let download = storage::download("report")
+                .unwrap()
+                .name("Q1 & Q2.json")
+                .content_type("application/json")
+                .temporary_url(Duration::from_secs(60))
+                .await
+                .unwrap();
+            (upload, download)
+        })
+        .await;
+    assert_eq!(upload.headers["content-type"], "application/json");
+    app.put(&upload.url).await.assert_forbidden();
+    app.put(&upload.url)
+        .header("content-type", "text/plain")
+        .await
+        .assert_forbidden();
+    app.get(&download).await.assert_not_found();
+    app.put(&upload.url)
+        .json(serde_json::json!([42]))
+        .await
+        .assert_no_content();
+    app.get(&download)
+        .await
+        .assert_ok()
+        .assert_see("42")
+        .assert_header("content-type", "application/json")
+        .assert_header("content-disposition", "attachment; filename=\"Q1 & Q2.json\"")
+        .assert_header("cache-control", "private, no-store");
+    app.get(download.replace("Q1", "Q3")).await.assert_not_found();
 }
 
 #[tokio::test]

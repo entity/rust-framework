@@ -22,9 +22,9 @@ use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use super::Migrations;
 use super::database::drop_all;
 use super::schema_dump::{SchemaDumps, SchemaFile};
-use super::{Migrations, Migrator};
 use crate::Result;
 #[cfg(feature = "database-mysql")]
 use crate::config::database::MySqlOptions;
@@ -131,7 +131,7 @@ pub async fn refresh(
 
     let connection = Connection::new(Arc::clone(&entry));
     let Some(slot) = &refresh.slot else {
-        build(&connection, &target).await?;
+        migrations.apply(connection, target.dump.as_ref()).await?;
         manager.add_seeded(run_seed(seed).await?);
         return Ok(());
     };
@@ -165,21 +165,6 @@ pub async fn refresh(
 struct Build<'a> {
     migrations: &'a Migrations,
     dump: Option<SchemaFile>,
-}
-
-/// Load the schema dump into a new database, then run the pending migrations.
-async fn build(connection: &Connection, build: &Build<'_>) -> Result<()> {
-    let migrator = Migrator {
-        connection: connection.clone(),
-        migrations: build.migrations,
-    };
-    if let Some(dump) = &build.dump
-        && !migrator.has_run().await?
-    {
-        migrator.load_schema(dump).await?;
-    }
-    migrator.migrate(|_| {}).await?;
-    Ok(())
 }
 
 /// A hash of the builds of the crates that registered migrations, which changes whenever one of
@@ -269,7 +254,7 @@ async fn rebuild(
 ) -> Result<()> {
     #[cfg(any(feature = "database-postgres", feature = "database-mysql"))]
     {
-        let migrator = Migrator {
+        let migrator = super::Migrator {
             connection: connection.clone(),
             migrations: build.migrations,
         };
@@ -278,7 +263,7 @@ async fn rebuild(
         }
     }
     drop_all(connection).await?;
-    self::build(connection, build).await?;
+    build.migrations.apply(connection.clone(), build.dump.as_ref()).await?;
     let seeded = Vec::from_iter(run_seed(seed).await?).join(",");
     connection
         .query("CREATE TABLE refreshed_database (fingerprint VARCHAR(16) NOT NULL, seeded TEXT NOT NULL)")

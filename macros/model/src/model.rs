@@ -98,6 +98,7 @@ const GENERATED: &[&str] = &[
     "is",
     "is_not",
     "load",
+    "load_where",
     "load_missing",
     "load_count",
     "load_exists",
@@ -904,6 +905,24 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
                 relations: impl ::laravel::model::IntoEager<Self>,
             ) -> #loading {
                 ::laravel::model::__load(::core::slice::from_mut(self), relations)
+            }
+
+            /// Loads only related rows that meet `condition` into this model.
+            ///
+            /// # Errors
+            ///
+            /// Returns the same errors as `load`, including when no row matches a required relation.
+            ///
+            /// # Panics
+            ///
+            /// Panics when `relation` isn't a relation method that `#[model]` generated.
+            #[track_caller]
+            #vis fn load_where(
+                &mut self,
+                relation: impl ::laravel::model::Relation<Self>,
+                condition: impl ::laravel::db::IntoCondition,
+            ) -> #loading {
+                ::laravel::model::ModelList::load_where(::core::slice::from_mut(self), relation, condition)
             }
 
             /// Load `relations` into this model when it doesn't hold them yet, as

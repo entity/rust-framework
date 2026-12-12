@@ -29,6 +29,8 @@ pub(super) struct Kernel {
     pub(super) app: Arc<App>,
     pub(super) proxies: TrustProxies,
     pub(super) health: Option<String>,
+    #[cfg(feature = "opentelemetry")]
+    pub(super) continue_incoming_traces: bool,
 }
 
 /// Wrap the router in the kernel. The kernel's parts (and the fast global middleware chain when
@@ -385,7 +387,7 @@ where
         }
 
         let origin = lazy_origin(request.headers(), request.uri());
-        let span = request_span(&mut request, &id, origin.scheme_str());
+        let span = self.kernel.request_span(&mut request, &id, origin.scheme_str());
         if !span.is_disabled() {
             let (inner, kernel) = self.detach();
             return KernelFuture::Slow(Box::pin(async move {
@@ -486,7 +488,7 @@ where
     let span = if handling.health_check || handling.reload_stream {
         Span::none()
     } else {
-        request_span(&mut request, &id, origin.scheme_str())
+        kernel.request_span(&mut request, &id, origin.scheme_str())
     };
 
     respond(request, next, kernel, id, origin, span, handling).await
@@ -605,39 +607,43 @@ where
     .await
 }
 
-/// The request's span, which its handler, its log lines, and its OpenTelemetry trace run in.
-fn request_span(request: &mut axum::extract::Request, id: &RequestId, scheme: &str) -> Span {
-    let method = request.method().as_str();
-    let path = request.uri().path();
-    let otel_method = super::telemetry::http_method(method);
-    let span = tracing::info_span!(
-        target: REQUEST_TARGET,
-        "request",
-        id = id.as_str(),
-        method = method,
-        path = path,
-        route = tracing::field::Empty,
-        otel.name = otel_method.name,
-        otel.kind = "server",
-        sentry.name = otel_method.name,
-        sentry.op = "http.server",
-        otel.status_code = tracing::field::Empty,
-        http.request.method = otel_method.attribute,
-        http.request.method_original = otel_method.original,
-        http.route = tracing::field::Empty,
-        http.response.status_code = tracing::field::Empty,
-        url.path = path,
-        url.scheme = scheme,
-    );
-    if !span.is_disabled() {
-        #[cfg(feature = "opentelemetry")]
-        super::telemetry::continue_trace(&span, request.headers());
-        request
-            .extensions_mut()
-            .insert(super::telemetry::RequestSpan(span.clone()));
-    }
+impl Kernel {
+    /// The request's span, which its handler, its log lines, and its OpenTelemetry trace run in.
+    fn request_span(&self, request: &mut axum::extract::Request, id: &RequestId, scheme: &str) -> Span {
+        let method = request.method().as_str();
+        let path = request.uri().path();
+        let otel_method = super::telemetry::http_method(method);
+        let span = tracing::info_span!(
+            target: REQUEST_TARGET,
+            "request",
+            id = id.as_str(),
+            method = method,
+            path = path,
+            route = tracing::field::Empty,
+            otel.name = otel_method.name,
+            otel.kind = "server",
+            sentry.name = otel_method.name,
+            sentry.op = "http.server",
+            otel.status_code = tracing::field::Empty,
+            http.request.method = otel_method.attribute,
+            http.request.method_original = otel_method.original,
+            http.route = tracing::field::Empty,
+            http.response.status_code = tracing::field::Empty,
+            url.path = path,
+            url.scheme = scheme,
+        );
+        if !span.is_disabled() {
+            #[cfg(feature = "opentelemetry")]
+            if self.continue_incoming_traces {
+                super::telemetry::continue_trace(&span, request.headers());
+            }
+            request
+                .extensions_mut()
+                .insert(super::telemetry::RequestSpan(span.clone()));
+        }
 
-    span
+        span
+    }
 }
 
 /// `499`, nginx's status for a client that closed the connection before the response was sent.

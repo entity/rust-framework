@@ -645,6 +645,36 @@ async fn s3_lookup_and_presigning_are_offline_and_acl_free(_app: laravel::Applic
     assert!(signed.url.contains("X-Amz-Signature="));
     assert!(!signed.headers.contains_key("x-amz-acl"));
     assert!(!signed.url.contains("x-amz-acl"));
+    assert_bucket_signing(&disk).await;
+}
+
+async fn assert_bucket_signing(disk: &Disk) {
+    let ttl = std::time::Duration::from_secs(60);
+    let upload = disk
+        .temporary_upload_url_with_type("report", ttl, "application/pdf")
+        .await
+        .unwrap();
+    assert_eq!(upload.headers["content-type"], "application/pdf");
+    let url = url::Url::parse(&upload.url).unwrap();
+    let query = url.query_pairs().collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(query["X-Amz-SignedHeaders"], "content-type;host");
+
+    let preview = disk
+        .response("report")
+        .unwrap()
+        .name("Q1 & Q2.pdf")
+        .content_type("application/pdf")
+        .temporary_url(ttl)
+        .await
+        .unwrap();
+    let url = url::Url::parse(&preview).unwrap();
+    let query = url.query_pairs().collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(
+        query["response-content-disposition"],
+        "inline; filename=\"Q1 & Q2.pdf\""
+    );
+    assert_eq!(query["response-content-type"], "application/pdf");
+    assert_eq!(query["X-Amz-SignedHeaders"], "host");
 }
 
 #[laravel::test(app = crate::storage::application)]
@@ -680,6 +710,7 @@ async fn laravel_cloud_disks_presign_offline_and_only_public_buckets_have_urls(_
         .await
         .unwrap();
     assert_ne!(download, upload.url);
+    assert_bucket_signing(&private).await;
     let too_long = private
         .temporary_url("folder/a b.txt", std::time::Duration::from_secs(8 * 24 * 60 * 60))
         .await

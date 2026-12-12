@@ -18,6 +18,7 @@ use laravel::foundation::ApplicationBuilder;
 use laravel::hash::{self, Password, PasswordHash};
 use laravel::http::NoContent;
 use laravel::mail::{self, Address};
+use laravel::rate_limit::Limit;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
@@ -227,6 +228,15 @@ async fn login(auth: Auth<User>, Valid(form): Valid<Login>) -> laravel::Result<R
     Ok(Redirect::intended(dashboard, ()))
 }
 
+async fn throttled_login(auth: Auth<User>, form: Valid<Login>) -> laravel::Result<Redirect> {
+    auth.attempt(&form.email, &form.password)
+        .remember(form.remember)
+        .throttle(Limit::per_minute(2))
+        .await?;
+
+    Ok(Redirect::intended(dashboard, ()))
+}
+
 #[auth::page(home)]
 async fn dashboard(user: Authenticated<User>) -> String {
     format!("Hello, {}", user.email)
@@ -422,7 +432,7 @@ struct EmailTokens {
 impl RequestGuard for EmailTokens {
     type User = User;
 
-    async fn user(&self, request: &Request) -> laravel::Result<Option<User>> {
+    async fn user(&self, request: &mut Request) -> laravel::Result<Option<User>> {
         let Some(token) = request.bearer_token() else {
             return Ok(None);
         };
@@ -467,6 +477,7 @@ fn configure(users: &Arc<Users>) -> ApplicationBuilder {
                     .middleware(RedirectIfAuthenticated)
                     .middleware(login_page::auth);
                 route.post("/login", login);
+                route.post("/throttled-login", throttled_login);
                 route.get("/dashboard", dashboard).middleware(Authenticate);
                 route.get("/billing", billing);
                 route
@@ -621,6 +632,64 @@ async fn failed_attempts_go_back_with_an_error_on_the_email_field() {
 }
 
 #[tokio::test]
+async fn login_attempts_are_throttled_per_login_and_ip_until_the_user_signs_in() {
+    let (app, _) = with_taylor().await;
+    app.freeze_time();
+    let credentials = json!({ "email": "taylor@example.com", "password": "secret-password", "remember": true });
+
+    // The provider matches case exactly, even though the limit ignores it...
+    for (email, password) in [
+        ("TAYLOR@example.com", "secret-password"),
+        ("taylor@example.com", "wrong-password"),
+    ] {
+        app.post("/throttled-login")
+            .json(json!({ "email": email, "password": password }))
+            .await
+            .assert_invalid_messages(&[("email", "These credentials do not match our records.")]);
+    }
+
+    app.travel(5_500.milliseconds());
+    app.post("/throttled-login")
+        .header("x-forwarded-for", "203.0.113.9")
+        .json(&credentials)
+        .await
+        .assert_status(422)
+        .assert_invalid_messages(&[("email", "Too many login attempts. Please try again in 25 seconds.")])
+        .assert_guest()
+        .assert_cookie_missing("remember_web");
+
+    app.post("/throttled-login")
+        .json(json!({ "email": "other@example.com", "password": "secret-password" }))
+        .await
+        .assert_invalid_messages(&[("email", "These credentials do not match our records.")]);
+    app.post("/throttled-login")
+        .with_ip([203, 0, 113, 9])
+        .json(&credentials)
+        .await
+        .assert_authenticated();
+    log_in(&app, "secret-password", false).await.assert_authenticated();
+
+    app.travel(24.seconds());
+    app.post("/throttled-login")
+        .header("referer", "http://localhost/login")
+        .form(&credentials)
+        .await
+        .assert_redirect_to("http://localhost/login")
+        .assert_invalid_messages(&[("email", "Too many login attempts. Please try again in 1 second.")]);
+
+    app.travel(500.milliseconds());
+    app.post("/throttled-login")
+        .json(&credentials)
+        .await
+        .assert_authenticated()
+        .assert_cookie_present("remember_web");
+    app.post("/throttled-login")
+        .json(&credentials)
+        .await
+        .assert_authenticated();
+}
+
+#[tokio::test]
 async fn guests_log_in_and_arrive_at_the_page_they_wanted() {
     let (app, _) = with_taylor().await;
 
@@ -731,12 +800,12 @@ async fn remember_cookies_log_users_in_until_they_log_out() {
     let remembered = app.get("/dashboard").cookie("remember_web", &remember).await;
     remembered.assert_ok().assert_see("Hello, taylor@example.com");
 
-    // The session alone keeps the user logged in, so a malformed remember cookie is ignored...
     app.get("/dashboard")
         .with_cookies_from(&remembered)
         .cookie("remember_web", "{}")
         .await
-        .assert_ok();
+        .assert_ok()
+        .assert_cookie_expired("remember_web");
 
     let logged_out = app.post("/logout").cookie("remember_web", &remember).await;
     logged_out.assert_redirect_to("/").assert_cookie_expired("remember_web");
@@ -745,6 +814,112 @@ async fn remember_cookies_log_users_in_until_they_log_out() {
         .cookie("remember_web", &remember)
         .await
         .assert_redirect_to("http://localhost/login");
+}
+
+#[tokio::test]
+async fn via_remember_reports_whether_the_remember_cookie_authenticated_this_request() {
+    async fn status(auth: Auth<User>) -> laravel::Result<String> {
+        let via_remember = auth.via_remember().await?;
+        let email = auth.user().await?.map_or_else(|| "guest".to_owned(), |user| user.email);
+
+        Ok(format!("{via_remember}:{email}"))
+    }
+
+    async fn log_in_and_check(auth: Auth<User>, form: Valid<Login>) -> laravel::Result<String> {
+        let before = auth.via_remember().await?;
+        auth.attempt(&form.email, &form.password)
+            .remember(form.remember)
+            .await?;
+        let after = auth.via_remember().await?;
+
+        Ok(format!("{before}->{after}"))
+    }
+
+    async fn log_out_and_check(auth: Auth<User>) -> laravel::Result<String> {
+        let before = auth.via_remember().await?;
+        auth.logout_current_device().await?;
+        let after = auth.via_remember().await?;
+
+        Ok(format!("{before}->{after}"))
+    }
+
+    let users = Arc::new(Users::default());
+    let app = configure(&users)
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                // Otherwise ShareUser loads the user before `via_remember` runs...
+                let status_route = route.get("/via-remember", status);
+                #[cfg(feature = "inertia")]
+                status_route.without_middleware::<ShareUser>();
+                let _ = status_route;
+
+                route.post("/via-remember/login", log_in_and_check);
+                route.post("/via-remember/logout", log_out_and_check);
+            });
+            routing.api(|route| {
+                route
+                    .get("/via-remember", status)
+                    .middleware(Authenticate::via::<EmailTokens>());
+            });
+        })
+        .create();
+    let password = app.scope(async || hash::make("secret-password").await).await.unwrap();
+    users.add("taylor@example.com", Some(password));
+    let taylor = users.get("taylor@example.com");
+
+    // Guests, acting_as, and request guards are never authenticated via a remember cookie.
+    app.get("/via-remember").await.assert_ok().assert_see("false:guest");
+    app.get("/via-remember")
+        .acting_as(&taylor)
+        .await
+        .assert_ok()
+        .assert_see("false:taylor@example.com");
+    app.get("/api/via-remember")
+        .header("authorization", "Bearer taylor@example.com")
+        .await
+        .assert_ok()
+        .assert_see("false:taylor@example.com");
+
+    // Logging in with `remember(true)` sets the cookie, but this request logged in directly.
+    let logged_in = app
+        .post("/via-remember/login")
+        .form(json!({ "email": "taylor@example.com", "password": "secret-password", "remember": true }))
+        .await;
+    logged_in.assert_ok().assert_see("false->false");
+    let remember = logged_in.cookie("remember_web").expect("a remember cookie");
+
+    // A request carrying both the active session and the remember cookie loads from the session.
+    app.get("/via-remember")
+        .with_cookies_from(&logged_in)
+        .await
+        .assert_ok()
+        .assert_see("false:taylor@example.com");
+
+    // A request with only the remember cookie authenticates via the cookie and starts a session.
+    let remembered = app.get("/via-remember").cookie("remember_web", &remember).await;
+    remembered.assert_ok().assert_see("true:taylor@example.com");
+
+    // The follow-up request uses that new session, even when the remember cookie is still sent.
+    app.get("/via-remember")
+        .with_cookies_from(&remembered)
+        .cookie("remember_web", &remember)
+        .await
+        .assert_ok()
+        .assert_see("false:taylor@example.com");
+
+    // Logging in or logging out on a remembered request clears `via_remember`.
+    app.post("/via-remember/login")
+        .cookie("remember_web", &remember)
+        .form(json!({ "email": "taylor@example.com", "password": "secret-password", "remember": true }))
+        .await
+        .assert_ok()
+        .assert_see("true->false");
+
+    app.post("/via-remember/logout")
+        .cookie("remember_web", &remember)
+        .await
+        .assert_ok()
+        .assert_see("true->false");
 }
 
 #[tokio::test]
@@ -766,6 +941,43 @@ async fn users_are_guests_once_their_session_and_remember_cookies_expire() {
         .with_cookies_from(&remembered)
         .await
         .assert_redirect_to("http://localhost/login");
+}
+
+#[tokio::test]
+async fn remember_cookies_without_an_expiry_are_forgotten() {
+    let (app, _) = with_taylor().await;
+    let remembered = log_in(&app, "secret-password", true).await;
+    let mut value: serde_json::Value =
+        serde_json::from_str(&remembered.cookie("remember_web").expect("a remember cookie")).unwrap();
+    value.as_object_mut().unwrap().remove("expires");
+    let unreadable = value.to_string();
+
+    app.get("/dashboard")
+        .cookie("remember_web", &unreadable)
+        .await
+        .assert_redirect_to("http://localhost/login")
+        .assert_cookie_expired("remember_web");
+
+    let session = log_in(&app, "secret-password", false).await;
+    app.post("/logout")
+        .with_cookies_from(&session)
+        .cookie("remember_web", &unreadable)
+        .await
+        .assert_redirect_to("/")
+        .assert_cookie_expired("remember_web");
+
+    let login = app
+        .post("/login")
+        .cookie("remember_web", &unreadable)
+        .form(json!({ "email": "taylor@example.com", "password": "secret-password", "remember": true }))
+        .await;
+    let replacement = login.cookie("remember_web").expect("a new remember cookie");
+
+    app.get("/dashboard")
+        .cookie("remember_web", &replacement)
+        .await
+        .assert_ok()
+        .assert_see("Hello, taylor@example.com");
 }
 
 #[tokio::test]
@@ -1193,6 +1405,67 @@ async fn request_guards_authenticate_routes_without_a_session() {
 }
 
 #[tokio::test]
+async fn request_guards_can_share_token_scopes_or_challenge_the_client() {
+    #[derive(Clone)]
+    struct Scope(&'static str);
+
+    struct AccessTokens(User);
+
+    impl RequestGuard for AccessTokens {
+        type User = User;
+
+        async fn user(&self, request: &mut Request) -> laravel::Result<Option<User>> {
+            match request.bearer_token() {
+                Some("reader") => {
+                    request.extensions_mut().insert(Scope("orders:read"));
+                    Ok(Some(self.0.clone()))
+                }
+                Some("limited") => {
+                    Err(laravel::abort(403).with_header("www-authenticate", r#"Bearer error="insufficient_scope""#))
+                }
+                _ => Err(laravel::abort(401).with_header("www-authenticate", r#"Bearer realm="orders""#)),
+            }
+        }
+    }
+
+    async fn orders(user: Authenticated<User>, request: Request) -> String {
+        format!("{} {}", user.email, request.extension::<Scope>().unwrap().0)
+    }
+
+    let users = Arc::new(Users::default());
+    users.add("taylor@example.com", None);
+    let taylor = users.get("taylor@example.com");
+    let app = configure(&users)
+        .with_services(move |app| {
+            app.instance(FailingTokens);
+            app.instance(AccessTokens(taylor));
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route
+                    .get("/orders", orders)
+                    .middleware(Authenticate::via::<FailingTokens>().or::<AccessTokens>());
+            });
+        })
+        .create();
+
+    app.get("/orders")
+        .header("authorization", "Bearer reader")
+        .await
+        .assert_ok()
+        .assert_see("taylor@example.com orders:read");
+    app.get("/orders")
+        .await
+        .assert_unauthorized()
+        .assert_header("www-authenticate", r#"Bearer realm="orders""#);
+    app.get("/orders")
+        .header("authorization", "Bearer limited")
+        .await
+        .assert_forbidden()
+        .assert_header("www-authenticate", r#"Bearer error="insufficient_scope""#);
+}
+
+#[tokio::test]
 async fn the_request_says_whether_a_user_is_logged_in() {
     let (app, users) = with_taylor().await;
 
@@ -1230,7 +1503,7 @@ async fn request_guards_nested_in_another_for_the_same_user_type_still_run() {
     impl RequestGuard for AdminTokens {
         type User = User;
 
-        async fn user(&self, request: &Request) -> laravel::Result<Option<User>> {
+        async fn user(&self, request: &mut Request) -> laravel::Result<Option<User>> {
             match request.header("x-admin-token") {
                 Some(token @ "taylor@example.com") => self.users.find_for_login(token).await,
                 _ => Ok(None),
@@ -1463,6 +1736,34 @@ async fn with_taylor_and_events() -> (Application, Arc<Users>, Inject<Dispatched
 }
 
 #[tokio::test]
+async fn a_throttled_login_dispatches_lockout_instead_of_checking_credentials() {
+    let (app, _) = with_taylor().await;
+    app.freeze_time();
+    for _ in 0..2 {
+        app.post("/throttled-login")
+            .with_ip([203, 0, 113, 9])
+            .json(json!({ "email": "taylor@example.com", "password": "wrong-password" }))
+            .await
+            .assert_invalid(&["email"]);
+    }
+
+    let fake = app.scope(async || laravel::event::fake()).await;
+    app.post("/throttled-login")
+        .with_ip([203, 0, 113, 9])
+        .json(json!({ "email": "TAYLOR@example.com", "password": "secret-password" }))
+        .await
+        .assert_invalid(&["email"]);
+
+    fake.assert_not_dispatched::<events::Attempting>()
+        .assert_not_dispatched::<events::Failed<User>>()
+        .assert_dispatched_times::<events::Lockout>(1);
+    let lockout = &fake.dispatched::<events::Lockout>()[0];
+    assert_eq!(lockout.login, "TAYLOR@example.com");
+    assert_eq!(lockout.ip, std::net::IpAddr::from([203, 0, 113, 9]));
+    assert_eq!(lockout.retry_after, 30.seconds());
+}
+
+#[tokio::test]
 async fn attempts_dispatch_attempting_validated_login_and_authenticated() {
     let (app, _, dispatched) = with_taylor_and_events().await;
 
@@ -1682,9 +1983,12 @@ async fn users_from_a_request_guard_or_acting_as_dispatch_nothing() {
 
 #[cfg(feature = "database-sqlite")]
 #[tokio::test]
-async fn logins_in_a_transaction_dispatch_once_it_commits() {
+async fn a_failing_login_listener_after_commit_does_not_interrupt_authentication() {
     let users = Arc::new(Users::default());
     let app = configure_with_events(&users)
+        .with_events(|events, _| {
+            events.listen(fail_to_audit);
+        })
         .with_config(|config, _| {
             let mut connection = laravel::config::database::ConnectionConfig::new("sqlite::memory:");
             connection.max_connections = 1;
@@ -1700,7 +2004,7 @@ async fn logins_in_a_transaction_dispatch_once_it_commits() {
         .await
         .assert_redirect_to("/dashboard")
         .assert_authenticated()
-        .assert_nothing_reported();
+        .assert_reported::<std::io::Error>();
 
     assert_eq!(dispatched.take(), ["committing", "login 1 false", "authenticated 1"]);
 }
@@ -1806,9 +2110,13 @@ const INVALID_TOKEN: &str = "This password reset token is invalid.";
 
 #[tokio::test]
 async fn reset_links_reset_the_password_once() {
-    let (app, _) = with_taylor().await;
+    let (app, users) = with_taylor().await;
+    let fake = app
+        .scope(async || laravel::event::fake().only::<events::PasswordReset<User>>())
+        .await;
     let (token, email) = reset_link(&app, "taylor@example.com").await.expect("a link is sent");
     assert_eq!(email, "taylor@example.com");
+    fake.assert_nothing_dispatched();
 
     let response = reset(&app, &token, &email, "new-password").await;
     response.assert_redirect_to("http://localhost/login");
@@ -1820,6 +2128,10 @@ async fn reset_links_reset_the_password_once() {
 
     let reused = reset(&app, &token, &email, "another-password").await;
     assert_eq!(reset_error(&reused).as_deref(), Some(INVALID_TOKEN));
+    fake.assert_dispatched_times::<events::PasswordReset<User>>(1);
+    let reset_user = &fake.dispatched::<events::PasswordReset<User>>()[0].user;
+    assert_eq!(reset_user.email, email);
+    assert_eq!(reset_user.password, users.get(&email).password);
     log_in(&app, "new-password", false)
         .await
         .assert_redirect_to("http://localhost/dashboard");
@@ -1990,13 +2302,23 @@ async fn reset_emails_need_a_reset_page() {
 #[tokio::test]
 async fn a_link_that_fails_to_send_can_be_sent_again_right_away() {
     let (app, _) = with_taylor().await;
+    let fake = app
+        .scope(async || laravel::event::fake().only::<events::PasswordResetLinkSent<User>>())
+        .await;
 
     app.post("/forgot-password-while-mail-is-down")
         .form(json!({ "email": "taylor@example.com" }))
         .await
         .assert_status(503);
 
+    assert!(reset_link(&app, "nobody@example.com").await.is_none());
+    fake.assert_nothing_dispatched();
     reset_link(&app, "taylor@example.com").await.expect("a link is sent");
+    assert!(reset_link(&app, "taylor@example.com").await.is_none());
+    fake.assert_dispatched_times::<events::PasswordResetLinkSent<User>>(1)
+        .assert_dispatched_where::<events::PasswordResetLinkSent<User>>(|event| {
+            event.user.email == "taylor@example.com"
+        });
 }
 
 #[tokio::test]
@@ -2126,6 +2448,9 @@ async fn verification_link(app: &Application, session: &TestResponse) -> String 
 #[tokio::test]
 async fn unverified_users_verify_their_email_and_arrive_at_the_page_they_wanted() {
     let (app, users) = with_taylor().await;
+    let fake = app
+        .scope(async || laravel::event::fake().only::<events::Verified<User>>())
+        .await;
     let session = log_in(&app, "secret-password", false).await;
 
     app.get("/settings?tab=profile")
@@ -2141,11 +2466,15 @@ async fn unverified_users_verify_their_email_and_arrive_at_the_page_they_wanted(
 
     let link = verification_link(&app, &session).await;
     assert!(link.starts_with("/verify-email/1/"), "{link}");
+    fake.assert_nothing_dispatched();
     app.get(&link)
         .with_cookies_from(&session)
         .await
         .assert_redirect_to("http://localhost/settings?tab=profile");
     assert!(users.get("taylor@example.com").email_verified_at.is_some());
+    fake.assert_dispatched_where::<events::Verified<User>>(|event| {
+        event.user.id == 1 && event.user.has_verified_email()
+    });
 
     app.get("/settings")
         .with_cookies_from(&session)
@@ -2163,6 +2492,7 @@ async fn unverified_users_verify_their_email_and_arrive_at_the_page_they_wanted(
         .with_cookies_from(&session)
         .await
         .assert_redirect_to("http://localhost/dashboard");
+    fake.assert_dispatched_times::<events::Verified<User>>(1);
 }
 
 #[tokio::test]
@@ -2445,7 +2775,7 @@ struct HeaderEmailTokens {
 impl RequestGuard for HeaderEmailTokens {
     type User = User;
 
-    async fn user(&self, request: &Request) -> laravel::Result<Option<User>> {
+    async fn user(&self, request: &mut Request) -> laravel::Result<Option<User>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let Some(email) = request.header("x-api-email") else {
             return Ok(None);
@@ -2460,7 +2790,7 @@ struct FailingTokens;
 impl RequestGuard for FailingTokens {
     type User = User;
 
-    async fn user(&self, request: &Request) -> laravel::Result<Option<User>> {
+    async fn user(&self, request: &mut Request) -> laravel::Result<Option<User>> {
         if request.header("x-fail-guard").is_some() {
             return Err(laravel::abort_with(503, "Token store unavailable."));
         }
@@ -2473,7 +2803,7 @@ struct MemberTokens;
 impl RequestGuard for MemberTokens {
     type User = Member;
 
-    async fn user(&self, request: &Request) -> laravel::Result<Option<Member>> {
+    async fn user(&self, request: &mut Request) -> laravel::Result<Option<Member>> {
         let Some(id) = request.header("x-member-id").and_then(|id| id.parse().ok()) else {
             return Ok(None);
         };

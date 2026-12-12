@@ -74,6 +74,21 @@ pub struct Migrations {
 }
 
 impl Migrations {
+    /// Load the initial schema, if any, then run the remaining migrations.
+    pub(super) async fn apply(&self, connection: Connection, dump: Option<&schema_dump::SchemaFile>) -> Result<usize> {
+        let migrator = Migrator {
+            connection,
+            migrations: self,
+        };
+        if let Some(dump) = dump
+            && !migrator.has_run().await?
+        {
+            migrator.load_schema(dump).await?;
+        }
+
+        migrator.migrate(|_| {}).await
+    }
+
     /// Add the migrations of another set, such as a package's migrations.
     ///
     /// ```

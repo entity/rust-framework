@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use comfy_table::Cell;
 use jiff::{SignedDuration, Timestamp};
 
@@ -74,7 +72,7 @@ struct Select {
     #[arg(long = "attribute", value_name = "NAME=VALUE", value_parser = parse_attribute)]
     attributes: Vec<(String, String)>,
     /// Select at most this many runs.
-    #[arg(long, default_value_t = 50, value_name = "COUNT")]
+    #[arg(long, default_value_t = super::DEFAULT_LIMIT, value_name = "COUNT")]
     limit: usize,
 }
 
@@ -116,35 +114,12 @@ struct List {
     json: bool,
 }
 
-/// A run as `workflow:list --json` prints it.
-#[derive(serde::Serialize)]
-struct Listed<'a> {
-    id: RunId,
-    workflow: &'a str,
-    status: Status,
-    attributes: &'a BTreeMap<String, String>,
-    wake_at: Option<Timestamp>,
-    created_at: Timestamp,
-    finished_at: Option<Timestamp>,
-}
-
 #[crate::console::command]
 impl List {
     async fn handle(self, console: &mut Console) -> Result<()> {
         let runs = store()?.list(self.select.filter()).await?;
         if self.json {
-            let listed: Vec<Listed<'_>> = runs
-                .iter()
-                .map(|run| Listed {
-                    id: run.id,
-                    workflow: &run.workflow,
-                    status: run.status,
-                    attributes: &run.attributes,
-                    wake_at: run.wake_at.filter(|_| !run.status.has_ended()),
-                    created_at: run.created_at,
-                    finished_at: run.finished_at,
-                })
-                .collect();
+            let listed: Vec<_> = runs.into_iter().map(super::RunSummary::new).collect();
             console.line(serde_json::to_string(&listed)?);
             return Ok(());
         }
@@ -288,12 +263,11 @@ impl Retry {
                 continue;
             };
             let id = run.id;
-            if !store.retry(id, now()).await? {
+            if !advance::retry(&*store, &run).await? {
                 console.error(format!("workflow run `{id}` hasn't failed, or its data was deleted"));
                 failing = true;
                 continue;
             }
-            advance::schedule(id, &run.workflow, &run.connection, &run.queue, None).await?;
             console.success(format!("Workflow run `{id}` retried."));
         }
 

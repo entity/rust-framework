@@ -56,7 +56,7 @@ struct IdTokens;
 impl RequestGuard for IdTokens {
     type User = User;
 
-    async fn user(&self, request: &Request) -> laravel::Result<Option<User>> {
+    async fn user(&self, request: &mut Request) -> laravel::Result<Option<User>> {
         Ok(request.bearer_token().and_then(|token| token.parse().ok()).map(user))
     }
 }
@@ -74,7 +74,7 @@ struct DeviceTokens;
 impl RequestGuard for DeviceTokens {
     type User = Device;
 
-    async fn user(&self, request: &Request) -> laravel::Result<Option<Device>> {
+    async fn user(&self, request: &mut Request) -> laravel::Result<Option<Device>> {
         Ok(request
             .bearer_token()
             .and_then(|token| token.parse().ok())

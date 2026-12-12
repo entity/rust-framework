@@ -376,6 +376,8 @@ pub struct Assignments<M> {
 pub(super) trait Assign<M>: Send {
     fn column(&self) -> &'static str;
 
+    fn columns(&self, columns: &mut Vec<&'static str>);
+
     fn duplicate(&self) -> Box<dyn Assign<M>>;
 
     fn put(self: Box<Self>, draft: &mut Draft<M>);
@@ -391,6 +393,10 @@ struct Assigned<M, C: ColumnsOf<M>> {
 impl<M: 'static, C: ColumnsOf<M>> Assign<M> for Assigned<M, C> {
     fn column(&self) -> &'static str {
         self.columns.__name()
+    }
+
+    fn columns(&self, columns: &mut Vec<&'static str>) {
+        self.columns.__names(columns);
     }
 
     fn duplicate(&self) -> Box<dyn Assign<M>> {
@@ -420,7 +426,7 @@ impl<M: Model> Assignments<M> {
     /// leaves the column unchanged when the request left the field out.
     pub fn __sometimes<C: ColumnsOf<M>, V: FillValue<C::Value>>(&mut self, column: C, value: Sometimes<V>) {
         match value {
-            Sometimes::Missing => self.left_out.push(column.__name()),
+            Sometimes::Missing => column.__names(&mut self.left_out),
             Sometimes::Present(value) => self.__set(column, value),
         }
     }

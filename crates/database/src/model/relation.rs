@@ -725,6 +725,52 @@ impl<M: Model> Builder<M> {
         relations.__with(self)
     }
 
+    /// Loads only related rows that meet `condition`, keeping parents even when no rows match.
+    /// Use [`Self::with_required_where`] to omit those parents.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `relation` isn't a relation method that `#[model]` generated.
+    #[track_caller]
+    pub fn with_where(self, relation: impl Relation<M>, condition: impl IntoCondition) -> Self {
+        self.with(relation.query(|query| query.filter(condition)))
+    }
+
+    /// Keeps parents with at least one related row and loads the relation, as in
+    /// `User::query().with_required(User::posts)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `relation` isn't a relation method that `#[model]` generated.
+    #[track_caller]
+    pub fn with_required(self, relation: impl IntoHas<M> + IntoEager<M> + Copy) -> Self {
+        self.has(relation).with(relation)
+    }
+
+    /// Keeps parents with at least one related row that meets `condition` and loads only matching rows.
+    ///
+    /// ```no_run
+    /// # use laravel::model::{HasMany, model};
+    /// # #[model] pub struct User { pub id: i64, #[has_many] pub posts: HasMany<Post> }
+    /// # #[model] pub struct Post { pub id: i64, pub user_id: i64, pub votes: i64 }
+    /// # async fn example() -> laravel::Result<()> {
+    /// let authors = User::query()
+    ///     .with_required_where(User::posts, Post::votes.gt(10))
+    ///     .get()
+    ///     .await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics when `relation` isn't a relation method that `#[model]` generated.
+    #[track_caller]
+    pub fn with_required_where(self, relation: impl Relation<M>, condition: impl IntoCondition) -> Self {
+        let condition = condition.into_condition();
+        self.filter(relation.exists_where(condition.clone()))
+            .with_where(relation, condition)
+    }
+
     /// Counts the related rows of a relation, or of each relation in a tuple, without loading
     /// them.
     ///
@@ -743,6 +789,17 @@ impl<M: Model> Builder<M> {
     #[track_caller]
     pub fn with_count(self, relations: impl IntoCount<M>) -> Self {
         relations.__aggregate(self, &Aggregate::Count)
+    }
+
+    /// Counts related rows that meet `condition` without loading them, as in
+    /// `User::query().with_count_where(User::posts, Post::votes.gt(10))`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `relation` isn't a relation method that `#[model]` generated.
+    #[track_caller]
+    pub fn with_count_where(self, relation: impl Relation<M>, condition: impl IntoCondition) -> Self {
+        self.with_count(relation.query(|query| query.filter(condition)))
     }
 
     /// Checks whether each model has related rows of a relation, or of each relation in a tuple,
@@ -1004,6 +1061,20 @@ pub trait ModelList<M: Model> {
     /// returns an error when a relation that isn't an `Option` finds no row, such as a
     /// `BelongsTo<User>` whose user was deleted.
     fn load(&mut self, relations: impl IntoEager<M>) -> BoxFuture<'_, Result<()>>;
+
+    /// Loads only related rows that meet `condition` into each model in the list.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::load`], including when no row matches a required relation.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `relation` isn't a relation method that `#[model]` generated.
+    #[track_caller]
+    fn load_where(&mut self, relation: impl Relation<M>, condition: impl IntoCondition) -> BoxFuture<'_, Result<()>> {
+        self.load(relation.query(|query| query.filter(condition)))
+    }
 
     /// Loads `relations` into the models that don't hold them yet, like `load`, and leaves the
     /// models that already hold them unchanged.

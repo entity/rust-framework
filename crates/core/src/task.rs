@@ -290,7 +290,9 @@ pub fn background(future: impl Future<Output = Result<()>> + Send + 'static) -> 
 }
 
 /// Find the runtime and admit background work with `admission`: `Context::background` for work
-/// that starts now, or `Context::committed_work` for work held until its transaction commits.
+/// that starts now, or `Context::committed_work` for cleanup or follow-up work that must finish
+/// after what it follows already happened (such as committed-transaction callbacks or releasing a
+/// dropped cache lock).
 ///
 /// # Errors
 ///

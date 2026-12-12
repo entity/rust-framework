@@ -96,7 +96,8 @@ fn remember_intended(request: &Request) {
 
 impl Authenticate {
     /// Lets through only requests that a [`RequestGuard`] authenticates, such as by an API key.
-    /// Other requests get the response that [`Authenticate`] gives a guest. The middleware
+    /// If the guard returns `Ok(None)`, the request gets the response that [`Authenticate`]
+    /// gives a guest by default. Errors from the guard reject the request directly. The middleware
     /// resolves the guard from the container, so register the guard as a service, such as with
     /// `#[singleton]`. On these routes, [`Auth`](super::Auth) returns the user that the guard
     /// found.
@@ -114,7 +115,7 @@ impl Authenticate {
     /// # struct ApiKeys;
     /// # impl RequestGuard for ApiKeys {
     /// #     type User = User;
-    /// #     async fn user(&self, _: &laravel::http::Request) -> laravel::Result<Option<User>> { Ok(None) }
+    /// #     async fn user(&self, _: &mut laravel::http::Request) -> laravel::Result<Option<User>> { Ok(None) }
     /// # }
     /// # async fn index() {}
     /// use laravel::auth::Authenticate;
@@ -133,7 +134,7 @@ impl Authenticate {
     }
 }
 
-type TryGuard<U> = fn(&Request) -> BoxFuture<'_, Result<Option<U>>>;
+type TryGuard<U> = fn(&mut Request) -> BoxFuture<'_, Result<Option<U>>>;
 
 #[derive(Clone)]
 struct FallbackGuard<U> {
@@ -174,12 +175,12 @@ impl<G: RequestGuard> AuthenticateVia<G> {
     /// # struct ApiTokens;
     /// # impl RequestGuard for ApiTokens {
     /// #     type User = User;
-    /// #     async fn user(&self, _: &laravel::http::Request) -> laravel::Result<Option<User>> { Ok(None) }
+    /// #     async fn user(&self, _: &mut laravel::http::Request) -> laravel::Result<Option<User>> { Ok(None) }
     /// # }
     /// # struct DeviceTokens;
     /// # impl RequestGuard for DeviceTokens {
     /// #     type User = User;
-    /// #     async fn user(&self, _: &laravel::http::Request) -> laravel::Result<Option<User>> { Ok(None) }
+    /// #     async fn user(&self, _: &mut laravel::http::Request) -> laravel::Result<Option<User>> { Ok(None) }
     /// # }
     /// # async fn index() {}
     /// # fn routes(route: &mut Router) {
@@ -210,12 +211,12 @@ impl<G: RequestGuard> AuthenticateVia<G> {
     /// # struct ApiTokens;
     /// # impl RequestGuard for ApiTokens {
     /// #     type User = User;
-    /// #     async fn user(&self, _: &laravel::http::Request) -> laravel::Result<Option<User>> { Ok(None) }
+    /// #     async fn user(&self, _: &mut laravel::http::Request) -> laravel::Result<Option<User>> { Ok(None) }
     /// # }
     /// # struct AdminTokens;
     /// # impl RequestGuard for AdminTokens {
     /// #     type User = Admin;
-    /// #     async fn user(&self, _: &laravel::http::Request) -> laravel::Result<Option<Admin>> { Ok(None) }
+    /// #     async fn user(&self, _: &mut laravel::http::Request) -> laravel::Result<Option<Admin>> { Ok(None) }
     /// # }
     /// let _ = Authenticate::via::<ApiTokens>().or::<AdminTokens>();
     /// ```
@@ -251,7 +252,7 @@ impl<G: RequestGuard> AuthenticateVia<G> {
     /// # struct ApiTokens;
     /// # impl RequestGuard for ApiTokens {
     /// #     type User = User;
-    /// #     async fn user(&self, _: &laravel::http::Request) -> laravel::Result<Option<User>> { Ok(None) }
+    /// #     async fn user(&self, _: &mut laravel::http::Request) -> laravel::Result<Option<User>> { Ok(None) }
     /// # }
     /// # async fn me() {}
     /// # fn routes(route: &mut Router) {
@@ -282,7 +283,7 @@ impl<G: RequestGuard> AuthenticateVia<G> {
     /// # struct ApiTokens;
     /// # impl RequestGuard for ApiTokens {
     /// #     type User = User;
-    /// #     async fn user(&self, _: &laravel::http::Request) -> laravel::Result<Option<User>> { Ok(None) }
+    /// #     async fn user(&self, _: &mut laravel::http::Request) -> laravel::Result<Option<User>> { Ok(None) }
     /// # }
     /// # async fn index() {}
     /// # fn routes(route: &mut Router) {
@@ -294,7 +295,7 @@ impl<G: RequestGuard> AuthenticateVia<G> {
         self
     }
 
-    async fn authenticate(&self, request: &Request) -> Result<Option<G::User>> {
+    async fn authenticate(&self, request: &mut Request) -> Result<Option<G::User>> {
         if let Some(user) = run_guard::<G>(request).await? {
             return Ok(Some(user));
         }
@@ -309,7 +310,7 @@ impl<G: RequestGuard> AuthenticateVia<G> {
     }
 }
 
-async fn run_guard<G: RequestGuard>(request: &Request) -> Result<Option<G::User>> {
+async fn run_guard<G: RequestGuard>(request: &mut Request) -> Result<Option<G::User>> {
     super::services(&request.parts().extensions)?
         .resolve::<G>()
         .await?
@@ -358,7 +359,7 @@ impl<G: RequestGuard> Middleware for AuthenticateVia<G> {
             .extension::<RequestUser<G::User>>()
             .is_some_and(|user| user.acting_as)
         {
-            match self.authenticate(&request).await? {
+            match self.authenticate(&mut request).await? {
                 Some(user) => {
                     forget_cached::<G::User>(&request);
                     RequestUser::insert(request.extensions_mut(), user);

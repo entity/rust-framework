@@ -184,6 +184,20 @@ pub async fn migrate(_tx: &mut Transaction<'_>) -> laravel::Result<()> {
 }
 
 #[tokio::test]
+async fn programmatic_migrations_only_change_the_selected_connection() -> laravel::Result<()> {
+    let app = application("production", [users()]);
+
+    let count = app
+        .scope(async || db::using_connection("reporting", db::migrate()).await)
+        .await?;
+
+    assert_eq!(count, 2);
+    assert_eq!(recorded(&app, "reporting").await?, ran(&[(USERS, 1), (INDEX, 1)]));
+    assert!(schema(&app, "primary").await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn migrate_runs_pending_migrations_in_name_order_as_one_batch() -> laravel::Result<()> {
     let app = application("testing", [users()]);
 
@@ -260,21 +274,19 @@ async fn framework_table_macros_create_each_drivers_tables_in_a_transaction() ->
 #[tokio::test]
 async fn a_failed_migration_keeps_neither_its_changes_nor_its_record() -> laravel::Result<()> {
     let app = application("testing", [users(), failing()]);
+    let expected = format!(
+        "migration `{POSTS}` failed: no such table: missing (Connection: primary, Driver: SQLite, \
+         SQL: INSERT INTO missing (id) VALUES (1))"
+    );
 
     let migrate = app.command("migrate").await;
     migrate.assert_failed();
-    assert_eq!(
-        migrate.error_output().lines().last(),
-        Some(
-            format!(
-                "migration `{POSTS}` failed: no such table: missing (Connection: primary, Driver: SQLite, \
-                 SQL: INSERT INTO missing (id) VALUES (1))"
-            )
-            .as_str()
-        )
-    );
+    assert_eq!(migrate.error_output().lines().last(), Some(expected.as_str()));
     assert_eq!(recorded(&app, "primary").await?, ran(&[(USERS, 1), (INDEX, 1)]));
     assert!(!schema(&app, "primary").await?.contains(&"posts".to_owned()));
+
+    let error = app.scope(db::migrate).await.unwrap_err();
+    assert_eq!(error.to_string(), expected);
 
     let status = app.command("migrate:status").await;
     assert_eq!(status_line(status.output(), POSTS), format!("{POSTS} pending"));

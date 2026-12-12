@@ -14,7 +14,7 @@ use super::job::__Registration;
 use super::payload::{ContextValues, Outcome, Payload, Place, Ran, unix_now};
 use super::{ErasedDriver, ErasedJob, Failed, HEARTBEAT, JobId, JobOptions, JobTimedOut, QueueManager, Reservation};
 use crate::context::{Context, Internals};
-use crate::errors::panic;
+use crate::event::emit;
 use crate::foundation::telemetry::untraced;
 use crate::rate_limit::TooManyAttempts;
 use crate::{Error, Result};
@@ -541,12 +541,6 @@ fn info(payload: &Payload, place: Place<'_>) -> JobInfo {
         connection: place.connection.to_owned(),
         queue: place.queue.to_owned(),
         attempt: place.number,
-    }
-}
-
-async fn emit<E: Send + Sync + 'static>(event: E) {
-    if let Err(error) = panic::catch(crate::event::dispatch(event)).await {
-        Context::expect("a queue event").report(error);
     }
 }
 

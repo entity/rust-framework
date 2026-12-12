@@ -18,7 +18,7 @@ use std::panic::Location;
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
-use laravel_core::event::Payload;
+use laravel_core::event::{Failure, Payload};
 
 use crate::Result;
 use crate::container::{__Injectable, CallbackResult, Inject, Services};
@@ -452,18 +452,19 @@ pub fn dispatch<E: Send + Sync + 'static>(event: E) -> impl Future<Output = Resu
     dispatch_with(event, crate::broadcast::Options::default())
 }
 
-/// Dispatch an event whose type the caller erased. The models dispatch theirs this way, because
-/// they sit below the dispatcher.
+/// Dispatch an event from a crate below the dispatcher.
 pub fn dispatch_erased_event(
     id: TypeId,
     name: &'static str,
     event: Payload,
+    failure: Failure,
     caller: &'static Location<'static>,
 ) -> BoxFuture<'static, Result<()>> {
     Box::pin(dispatch_erased(
         Kind { id, name },
         event,
         crate::broadcast::Options::default(),
+        failure,
         caller,
     ))
 }
@@ -473,7 +474,13 @@ fn dispatch_with<E: Send + Sync + 'static>(
     event: E,
     options: crate::broadcast::Options,
 ) -> impl Future<Output = Result<()>> + Send {
-    dispatch_erased(Kind::of::<E>(), Arc::new(event), options, Location::caller())
+    dispatch_erased(
+        Kind::of::<E>(),
+        Arc::new(event),
+        options,
+        Failure::Propagate,
+        Location::caller(),
+    )
 }
 
 // Resolves on first poll so `event::dispatch(...)` created outside a scope works when awaited in one...
@@ -481,14 +488,17 @@ async fn dispatch_erased(
     kind: Kind,
     event: Payload,
     options: crate::broadcast::Options,
+    failure: Failure,
     caller: &'static Location<'static>,
 ) -> Result<()> {
     let context = Context::expect_for("laravel::event::dispatch()", caller);
     let dispatcher = Dispatcher::of(context.services());
 
+    #[cfg(not(feature = "database"))]
+    let _ = failure;
     #[cfg(feature = "database")]
     if crate::db::callbacks::current().is_some() && !runs_at_dispatch(kind.id) {
-        return hold(dispatcher, kind, event, options).await;
+        return hold(dispatcher, kind, event, options, failure).await;
     }
 
     dispatcher.run(kind, event, options).await
@@ -500,21 +510,25 @@ async fn hold(
     kind: Kind,
     event: Payload,
     options: crate::broadcast::Options,
+    failure: Failure,
 ) -> Result<()> {
     // A fake records the event at the commit, so a rolled-back event isn't recorded...
     if dispatcher.fakes.records(kind.id) {
-        return crate::db::after_commit(move || async move { dispatcher.run(kind, event, options).await }).await;
+        return failure
+            .after_commit(async move { dispatcher.run(kind, event, options).await })
+            .await;
     }
 
     dispatcher
         .run_listeners(kind.id, Arc::clone(&event), |listener| listener.at_dispatch)
         .await?;
-    crate::db::after_commit(move || async move {
-        dispatcher
-            .deliver(kind, event, options, |listener| !listener.at_dispatch)
-            .await
-    })
-    .await
+    failure
+        .after_commit(async move {
+            dispatcher
+                .deliver(kind, event, options, |listener| !listener.at_dispatch)
+                .await
+        })
+        .await
 }
 
 /// Dispatch an event in a background task, without waiting for its listeners.
