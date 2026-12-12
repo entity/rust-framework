@@ -555,6 +555,12 @@ The `order_by` method sorts query results by a given column. Passing a column na
 db::table("users").order_by(col("created_at").desc()).order_by("name");
 ```
 
+Chain `.nulls_first()` or `.nulls_last()` onto an ordering to place `NULL` values consistently across databases:
+
+```rust
+db::table("hotels").order_by(col("rating").desc().nulls_last()).order_by("id");
+```
+
 `latest` and `oldest` sort by a date column, newest or oldest first, which covers most feeds and activity logs:
 
 ```rust

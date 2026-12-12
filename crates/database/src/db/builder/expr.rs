@@ -1176,6 +1176,7 @@ impl Expr {
         Order {
             expr: self,
             direction,
+            nulls: None,
             nullable: false,
         }
     }
@@ -1942,14 +1943,42 @@ impl FromStr for Direction {
     }
 }
 
+/// Where `NULL` values sort relative to non-null values in an `ORDER BY` item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Nulls {
+    First,
+    Last,
+}
+
 /// One item of an `order by`, which is either a column name in ascending order or an expression
 /// with a direction.
 #[derive(Clone, Debug)]
 pub struct Order {
     pub(crate) expr: Expr,
     pub(crate) direction: Direction,
+    pub(crate) nulls: Option<Nulls>,
     /// Whether the ordered model column's type can hold NULL, which a cursor can't place.
     pub(crate) nullable: bool,
+}
+
+impl Order {
+    /// Place `NULL` values before non-null values in this ordering.
+    ///
+    /// PostgreSQL and SQLite emit `NULLS FIRST`; MySQL and MariaDB order by `IS NOT NULL` first.
+    #[must_use]
+    pub fn nulls_first(mut self) -> Self {
+        self.nulls = Some(Nulls::First);
+        self
+    }
+
+    /// Place `NULL` values after non-null values in this ordering.
+    ///
+    /// PostgreSQL and SQLite emit `NULLS LAST`; MySQL and MariaDB order by `IS NULL` first.
+    #[must_use]
+    pub fn nulls_last(mut self) -> Self {
+        self.nulls = Some(Nulls::Last);
+        self
+    }
 }
 
 impl From<&str> for Order {

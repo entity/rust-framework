@@ -458,6 +458,11 @@ mod query {
                         "`cursor_paginate` can't order by `{column}`, an `Option` column, because a cursor can't place a NULL; order by columns that can't be NULL"
                     ));
                 }
+                if order.nulls.is_some() {
+                    return Err(format!(
+                        "`cursor_paginate` can't order by `{column}` with `nulls_first` or `nulls_last`, because a cursor can't place a NULL"
+                    ));
+                }
                 // `WHERE` and `HAVING` can't name a select alias, so compare the expression...
                 let compared = aliased(query, &order.expr).unwrap_or_else(|| order.expr.clone());
                 let missing = missing(query, &column);

@@ -2628,3 +2628,96 @@ fn reversed_filter_order_and_negations_preserve_parentheses_across_dialects() {
         &[value(1_i64), text("[0.1,0.2]"), value(0.3_f64), text("%urgent%")],
     );
 }
+
+#[tokio::test]
+async fn order_by_places_nulls_first_or_last_across_drivers() -> laravel::Result<()> {
+    assert_sql(
+        &sqlite()
+            .table("hotels")
+            .order_by(col("rating").desc().nulls_last())
+            .order_by(col("price").asc().nulls_first()),
+        "select * from `hotels` order by `rating` desc nulls last, `price` asc nulls first",
+        &[],
+    );
+
+    #[cfg(feature = "database-postgres")]
+    assert_sql(
+        &postgres()
+            .table("hotels")
+            .order_by(col("rating").desc().nulls_last())
+            .order_by(col("price").asc().nulls_first()),
+        r#"select * from "hotels" order by "rating" desc nulls last, "price" asc nulls first"#,
+        &[],
+    );
+
+    #[cfg(feature = "database-mysql")]
+    for connection in [mysql(), mariadb()] {
+        assert_sql(
+            &connection
+                .table("hotels")
+                .order_by(col("rating").desc().nulls_last())
+                .order_by(col("price").asc().nulls_first()),
+            "select * from `hotels` order by `rating` is null, `rating` desc, `price` is not null, `price` asc",
+            &[],
+        );
+        assert_sql(
+            &connection
+                .table("hotels")
+                .order_by(db::raw!("rating = 5").desc().nulls_last()),
+            "select * from `hotels` order by (rating = 5) is null, rating = 5 desc",
+            &[],
+        );
+    }
+
+    // Unions strip table qualifiers consistently on both the null check and the ordered expression.
+    #[cfg(feature = "database-mysql")]
+    assert_sql(
+        &db::union([
+            mysql().table("hotels").select(["id", "rating"]),
+            mysql().table("villas").select(["id", "rating"]),
+        ])
+        .order_by(col("hotels.rating").asc().nulls_last()),
+        "(select `id`, `rating` from `hotels`) union (select `id`, `rating` from `villas`) order by `rating` is null, `rating` asc",
+        &[],
+    );
+
+    // Verify actual row order on SQLite for all four combinations.
+    let db = sqlite();
+    db.query("create table hotels (id integer primary key, rating integer)")
+        .statement()
+        .await?;
+    db.query("insert into hotels (id, rating) values (1, null), (2, 10), (3, 30), (4, 20), (5, null)")
+        .insert()
+        .await?;
+
+    let ids = |order: db::Order| {
+        let db = db.clone();
+        async move {
+            db.table("hotels")
+                .order_by(order)
+                .order_by("id")
+                .pluck::<i64>("id")
+                .await
+        }
+    };
+
+    assert_eq!(ids(col("rating").desc().nulls_last()).await?, vec![3, 4, 2, 1, 5]);
+    assert_eq!(ids(col("rating").desc().nulls_first()).await?, vec![1, 5, 3, 4, 2]);
+    assert_eq!(ids(col("rating").asc().nulls_last()).await?, vec![2, 4, 3, 1, 5]);
+    assert_eq!(ids(col("rating").asc().nulls_first()).await?, vec![1, 5, 2, 4, 3]);
+
+    // Cursor pagination rejects explicit null ordering because cursors can't place NULLs.
+    let error = db
+        .table("hotels")
+        .order_by(col("rating").desc().nulls_last())
+        .order_by("id")
+        .cursor_paginate::<(i64, Option<i64>)>(2)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("nulls_first"),
+        "expected cursor_paginate to reject nulls ordering, got: {error}"
+    );
+
+    Ok(())
+}

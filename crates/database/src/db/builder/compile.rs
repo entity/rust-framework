@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use super::expr::{
     Aggregate, Arithmetic, Case, ColumnName, ColumnRef, Condition, ConditionKind, Escape, Expr, ExprKind, Function,
-    JsonKey, JsonPath, List, Operator, Order, Raw, RawPart, Search, SearchMode, Selection, Source, SourceKind, Target,
-    Values, union_alias,
+    JsonKey, JsonPath, List, Nulls, Operator, Order, Raw, RawPart, Search, SearchMode, Selection, Source, SourceKind,
+    Target, Values, union_alias,
 };
 use super::{Direction, JoinKind, Lock, Select, Strength, Wait};
 use crate::Result;
@@ -271,33 +271,63 @@ impl Compiler<'_> {
     }
 
     /// A row without a vector has no distance, so it sorts after every row that has one, in both
-    /// directions. MariaDB sorts NULL first in ascending order, so it orders by `is null` first.
+    /// directions. MySQL and MariaDB have no `NULLS FIRST` / `NULLS LAST` syntax, so they order by
+    /// `is not null` / `is null` first.
     ///
     /// A union's ordering sorts the combined rows, which have no table, so a column such as a model's
     /// `"posts"."id"` loses its table there.
     fn order_by(&mut self, orders: &[Order], union: bool) -> Result<()> {
         for (index, order) in orders.iter().enumerate() {
             self.sql.push_str(if index == 0 { " order by " } else { ", " });
-            let distance = matches!(order.expr.0, ExprKind::CosineDistance(..));
-            if distance && self.driver == Driver::MariaDb {
-                self.expr(&order.expr)?;
-                self.sql.push_str(" is null, ");
+            let nulls = order.nulls.or_else(|| {
+                (matches!(order.expr.0, ExprKind::CosineDistance(..))
+                    && matches!(self.driver, Driver::Postgres | Driver::MariaDb))
+                .then_some(Nulls::Last)
+            });
+            if matches!(self.driver, Driver::MySql | Driver::MariaDb)
+                && let Some(nulls) = nulls
+            {
+                self.order_null_check(&order.expr, union, nulls == Nulls::First)?;
+                self.sql.push_str(", ");
             }
-            match &order.expr.0 {
-                ExprKind::Column(column) if union => self.column_name(&ColumnRef {
-                    qualifiers: Vec::new(),
-                    name: column.name.clone(),
-                }),
-                _ => self.expr(&order.expr)?,
-            }
+            self.order_expr(&order.expr, union)?;
             self.sql.push_str(match order.direction {
                 Direction::Asc => " asc",
                 Direction::Desc => " desc",
             });
-            if distance && self.driver == Driver::Postgres {
-                self.sql.push_str(" nulls last");
+            if matches!(self.driver, Driver::Postgres | Driver::Sqlite)
+                && let Some(nulls) = nulls
+            {
+                self.sql.push_str(match nulls {
+                    Nulls::First => " nulls first",
+                    Nulls::Last => " nulls last",
+                });
             }
         }
+
+        Ok(())
+    }
+
+    fn order_expr(&mut self, expr: &Expr, union: bool) -> Result<()> {
+        match &expr.0 {
+            ExprKind::Column(column) if union => {
+                self.column_name(&ColumnRef {
+                    qualifiers: Vec::new(),
+                    name: column.name.clone(),
+                });
+                Ok(())
+            }
+            _ => self.expr(expr),
+        }
+    }
+
+    fn order_null_check(&mut self, expr: &Expr, union: bool, nulls_first: bool) -> Result<()> {
+        if matches!(expr.0, ExprKind::Raw(_)) {
+            self.parenthesized(|compiler| compiler.order_expr(expr, union))?;
+        } else {
+            self.order_expr(expr, union)?;
+        }
+        self.sql.push_str(if nulls_first { " is not null" } else { " is null" });
 
         Ok(())
     }
