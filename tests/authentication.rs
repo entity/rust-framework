@@ -749,7 +749,6 @@ async fn remember_cookies_log_users_in_until_they_log_out() {
 #[tokio::test]
 async fn via_remember_reports_whether_the_remember_cookie_authenticated_this_request() {
     async fn status(auth: Auth<User>) -> laravel::Result<String> {
-        // Call `via_remember` before `user` to verify it loads the user lazily too.
         let via_remember = auth.via_remember().await?;
         let email = auth.user().await?.map_or_else(|| "guest".to_owned(), |user| user.email);
 
@@ -778,7 +777,12 @@ async fn via_remember_reports_whether_the_remember_cookie_authenticated_this_req
     let app = configure(&users)
         .with_routing(|routing, _| {
             routing.web(|route| {
-                route.get("/via-remember", status);
+                // Otherwise ShareUser loads the user before `via_remember` runs...
+                let status_route = route.get("/via-remember", status);
+                #[cfg(feature = "inertia")]
+                status_route.without_middleware::<ShareUser>();
+                let _ = status_route;
+
                 route.post("/via-remember/login", log_in_and_check);
                 route.post("/via-remember/logout", log_out_and_check);
             });
