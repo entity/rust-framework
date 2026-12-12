@@ -654,9 +654,6 @@ laravel::event::dispatch(Registered { user: user.clone() }).await?;
 
 Authenticating a user with a [request guard](#request-guards) or setting a user with `acting_as` in a test doesn't fire login events.
 
-> [!WARNING]
-> A `LoginFailed` listener that does slow work only when `event.user` is `Some` makes failed logins for real accounts take longer, which tells an attacker which email addresses have accounts.
-
 <a name="testing"></a>
 ## Testing
 
