@@ -77,6 +77,8 @@ pub struct Registrar {
     pub(crate) search: crate::search::Drivers,
     pub(crate) routing: Routing,
     pub(crate) middleware: MiddlewareConfig,
+    #[cfg(feature = "reverb")]
+    pub(crate) reverb: crate::reverb::ReverbConfig,
     pub(crate) views: ViewConfig,
     pub(crate) logging: LogLayers,
     pub(crate) errors: Errors,
@@ -114,6 +116,8 @@ impl Registrar {
             search: crate::search::Drivers::default(),
             routing: Routing::default(),
             middleware: MiddlewareConfig::default(),
+            #[cfg(feature = "reverb")]
+            reverb: crate::reverb::ReverbConfig::default(),
             logging: LogLayers::default(),
             errors: Errors::default(),
             head: HeadConfig::default(),

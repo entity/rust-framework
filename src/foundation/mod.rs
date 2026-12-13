@@ -651,6 +651,39 @@ impl ApplicationBuilder {
         self.registration(|app, config| configure(app.middleware(), config))
     }
 
+    /// Configure the Reverb server that `reverb:start` runs, such as the middleware in front of it.
+    ///
+    /// The middleware runs on every request to Reverb, before the WebSocket upgrade and the HTTP
+    /// API. It takes the same `#[middleware]` functions as
+    /// [`with_middleware`](Self::with_middleware), so one function can guard both. The callback
+    /// runs after every service provider's registrations and receives the final configuration.
+    ///
+    /// For example, behind a proxy that adds a secret header, this refuses requests that skip the
+    /// proxy, and every request while `PROXY_SECRET` is unset or empty:
+    ///
+    /// ```
+    /// use laravel::Application;
+    /// use laravel::http::{Next, Request, Response, middleware};
+    ///
+    /// #[middleware]
+    /// async fn ensure_proxied(request: Request, next: Next) -> laravel::Result<Response> {
+    ///     let secret = std::env::var("PROXY_SECRET").ok().filter(|secret| !secret.is_empty());
+    ///     laravel::abort_unless(secret.is_some() && request.header("x-proxy-secret") == secret.as_deref(), 403)?;
+    ///
+    ///     Ok(next.run(request).await)
+    /// }
+    ///
+    /// Application::configure()
+    ///     .with_reverb(|reverb, _| {
+    ///         reverb.middleware(ensure_proxied);
+    ///     })
+    ///     # ;
+    /// ```
+    #[cfg(feature = "reverb")]
+    pub fn with_reverb(self, configure: impl FnOnce(&mut crate::reverb::ReverbConfig, &Config) + 'static) -> Self {
+        self.registration(|app, config| configure(&mut app.reverb, config))
+    }
+
     /// Send log events to any `tracing` layer, such as Sentry's, alongside the configured channels.
     ///
     /// The callback runs after every service provider has added its own layers, and it receives the
@@ -1196,6 +1229,8 @@ fn assemble(
         errors,
         head,
         commands,
+        #[cfg(feature = "reverb")]
+        reverb,
         mut parts,
         ..
     } = registrar;
@@ -1241,6 +1276,8 @@ fn assemble(
         parts.insert(head);
         parts.insert(crate::task::ticks::Ticking::default());
         parts.insert(AuthProblems(auth_problems));
+        #[cfg(feature = "reverb")]
+        parts.insert(crate::reverb::front(reverb, Arc::clone(handler.reporter())));
 
         let reporter = Arc::clone(handler.reporter());
         parts.insert_shared(handler);
