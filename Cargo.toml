@@ -103,7 +103,7 @@ database-postgres = ["database", "laravel_core/database-postgres", "laravel_data
 ## MySQL and MariaDB database connections.
 database-mysql = ["database", "laravel_core/database-mysql", "laravel_database/database-mysql", "laravel_cache/database-mysql", "laravel_http/database-mysql", "laravel_queue/database-mysql", "laravel_events/database-mysql", "laravel_notifications/database-mysql", "laravel_workflow/database-mysql", "laravel_schedule/database-mysql", "laravel_feature/database-mysql", "laravel_search?/database-mysql"]
 ## Named, lazy Redis connections: `laravel::redis`, and the `redis` cache store, session driver and queue driver.
-redis = ["laravel_redis/redis", "laravel_cache/redis", "laravel_http/redis", "laravel_queue/redis"]
+redis = ["laravel_redis/redis", "laravel_cache/redis", "laravel_http/redis", "laravel_queue/redis", "laravel_reverb?/redis"]
 ## A local Reverb WebSocket server, which the `reverb:start` command runs.
 reverb = ["dep:laravel_reverb"]
 ## Queue connections on Amazon SQS and Laravel Cloud's managed queues: the `sqs` and `cloud` queue drivers.

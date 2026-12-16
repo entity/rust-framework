@@ -5,17 +5,22 @@
 //! while queueing its messages keeps each change atomic: a new presence member either appears in
 //! a subscriber's member list or reaches it as `member_added`, never both, and the subscribers of
 //! a channel receive its messages in the order the server handled them.
+//!
+//! A server that [scales](super::scaling) queues those messages for every server of its cluster
+//! instead, once it lets go of the channel's lock. They keep their order, but a new subscriber may
+//! then receive the `member_added` of a member its list already has.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::channel::{Channel, Info, Kind, SocketId, Subscriber, vacant_info};
 use super::connection::Outbox;
 use super::frame::{self, Frame, PusherError};
 use super::message::{ClientEvent, Subscription};
+use super::scaling::{Envelope, Malformed, Relay};
 use super::shards::Shards;
 use super::{Activity, Log, Reason};
 use crate::config::reverb::{App as Settings, ClientEvents};
@@ -41,6 +46,9 @@ pub(super) struct App {
     connections: AtomicUsize,
     /// How many connections are subscribed to at least one channel.
     subscribed: AtomicUsize,
+    /// Where the application's messages go for every server of a cluster to deliver, rather than
+    /// straight to this server's connections. `None` unless the server scales.
+    relay: Option<Relay>,
     pub(super) log: Log,
 }
 
@@ -51,8 +59,16 @@ impl App {
             channels: Shards::new(),
             connections: AtomicUsize::new(0),
             subscribed: AtomicUsize::new(0),
+            relay: None,
             log,
         }
+    }
+
+    /// Sends the application's messages through `relay`, if there is one.
+    pub(super) fn relayed(mut self, relay: Option<Relay>) -> Self {
+        self.relay = relay;
+
+        self
     }
 
     /// Admits a new connection, whose messages go to `outbox`, and queues its
@@ -129,14 +145,24 @@ impl App {
     /// member's last connection leaves, and forgets the channel once it's empty.
     fn leave(&self, socket: &SocketId, name: &str, channel: &SharedChannel) {
         let mut locked = lock(channel);
-        if let Some(Some(user_id)) = locked.unsubscribe(socket) {
-            locked.broadcast(&frame::member_removed(name, &user_id), None);
+        let left = locked.unsubscribe(socket).flatten();
+        if let Some(user_id) = &left
+            && self.relay.is_none()
+        {
+            locked.broadcast(&frame::member_removed(name, user_id), None);
         }
-        if !locked.is_empty() {
-            return;
-        }
-        let kind = locked.kind;
+        let emptied = locked.is_empty().then_some(locked.kind);
         drop(locked);
+        if let Some(user_id) = &left
+            && let Some(relay) = &self.relay
+        {
+            let data = frame::json(&json!({ "user_id": user_id }));
+            let member = Envelope::event(self, "pusher_internal:member_removed", &data, &[name.to_owned()], None);
+            relay.send(self, member);
+        }
+        let Some(kind) = emptied else {
+            return;
+        };
 
         // Lock the shard first, as everything else does, then check the channel is still empty...
         // and wasn't already forgotten and replaced...
@@ -171,6 +197,10 @@ impl App {
     /// Sends an event the application published to the subscribers of each channel, except the
     /// connection with the socket ID `except`.
     pub(super) fn publish(&self, event: &str, data: &str, channels: &[String], except: Option<&str>) {
+        if let Some(relay) = &self.relay {
+            return relay.send(self, Envelope::event(self, event, data, channels, except));
+        }
+
         // Cache channels replay the application's events, not the server's own...
         let remembered = !event.starts_with("pusher_internal:");
         for name in channels {
@@ -190,6 +220,55 @@ impl App {
                 recipients,
             });
         }
+    }
+
+    /// Sends a message that a server of the cluster published to the subscribers of its channel
+    /// on this server, except the connection with the socket ID `except`.
+    pub(super) fn deliver(&self, mut message: Map<String, Value>, except: Option<&str>) -> Result<(), Malformed> {
+        let Some(Value::String(event)) = message.get("event").cloned() else {
+            return Err(Malformed);
+        };
+        let channels = match message.remove("channels") {
+            Some(Value::Array(channels)) => channels,
+            Some(_) => return Err(Malformed),
+            None => vec![message.get("channel").cloned().ok_or(Malformed)?],
+        };
+        // Cache channels replay the application's events and client events, not the server's own...
+        let remembered = !event.starts_with("pusher_internal:");
+        let whisperer = except.filter(|_| event.starts_with("client-")).map(SocketId::from);
+
+        for name in channels {
+            let Value::String(name) = name else {
+                return Err(Malformed);
+            };
+            message.insert("channel".into(), name.as_str().into());
+            let frame = frame::client_event(&message);
+            let Some(recipients) = self.with(&name, |channel| {
+                if remembered {
+                    channel.remember(&frame);
+                }
+                channel.broadcast(&frame, except)
+            }) else {
+                continue;
+            };
+
+            match &whisperer {
+                Some(socket) => self.log.record(Activity::Whispered {
+                    socket,
+                    event: &event,
+                    channel: &name,
+                    recipients,
+                }),
+                None if remembered => self.log.record(Activity::Published {
+                    event: &event,
+                    channel: &name,
+                    recipients,
+                }),
+                None => {}
+            }
+        }
+
+        Ok(())
     }
 
     /// The details of each named channel.
@@ -235,8 +314,16 @@ impl App {
         self.subscribed.load(Ordering::Relaxed)
     }
 
-    /// Closes every connection subscribed as the user `user_id`.
+    /// Closes every connection subscribed as the user `user_id`, on every server of a cluster.
     pub(super) fn terminate_user(&self, user_id: &str) {
+        match &self.relay {
+            Some(relay) => relay.send(self, Envelope::terminate(self, user_id)),
+            None => self.close_user(user_id),
+        }
+    }
+
+    /// Closes every connection on this server that's subscribed as the user `user_id`.
+    pub(super) fn close_user(&self, user_id: &str) {
         self.channels.for_each(|_, channel| lock(channel).close_user(user_id));
     }
 }
@@ -257,6 +344,14 @@ pub(super) struct Session {
     channels: HashMap<String, Membership>,
     /// Why the connection closes, which is the browser's doing unless the server says otherwise.
     closing: Option<Reason>,
+}
+
+/// What tells a presence channel's other members that a member joined.
+enum Member {
+    /// A message for this server's connections.
+    Local(Frame),
+    /// A message for every server of a cluster to deliver.
+    Relayed(Envelope),
 }
 
 /// A connection's subscription to a channel, which keeps the channel open.
@@ -327,9 +422,19 @@ impl Session {
         };
 
         // Encode what the other members receive before taking the channel's lock...
-        let member = (kind == Kind::Presence).then(|| frame::member_added(&name, &data));
+        let member = (kind == Kind::Presence).then(|| match &self.app.relay {
+            Some(_) => Member::Relayed(Envelope::event(
+                &self.app,
+                "pusher_internal:member_added",
+                &frame::json(&data),
+                std::slice::from_ref(&name),
+                Some(self.id.as_str()),
+            )),
+            None => Member::Local(frame::member_added(&name, &data)),
+        });
         let subscriber = Subscriber::new(self.outbox.clone(), data);
         let user_id = subscriber.user_id().cloned();
+        let mut joined = None;
         let channel = self.app.enter(&name, |channel| {
             let joins = channel.subscribe(self.id.clone(), subscriber);
             self.outbox
@@ -337,10 +442,19 @@ impl Session {
             if let Some(replay) = channel.replay(&name) {
                 self.outbox.send(replay);
             }
-            if joins && let Some(member) = &member {
-                channel.broadcast(member, Some(self.id.as_str()));
+            match member {
+                Some(Member::Local(member)) if joins => {
+                    channel.broadcast(&member, Some(self.id.as_str()));
+                }
+                Some(Member::Relayed(member)) if joins => joined = Some(member),
+                _ => {}
             }
         });
+        if let Some(member) = joined
+            && let Some(relay) = &self.app.relay
+        {
+            relay.send(&self.app, member);
+        }
 
         if self.channels.is_empty() {
             self.app.subscribed.fetch_add(1, Ordering::Relaxed);
@@ -394,6 +508,11 @@ impl Session {
                 rebuilt
             }
         };
+
+        if let Some(relay) = &self.app.relay {
+            relay.send(&self.app, Envelope::message(&self.app, message, Some(self.id.as_str())));
+            return Ok(());
+        }
 
         let frame = frame::client_event(&message);
         let relay = |channel: &mut Channel| {

@@ -59,6 +59,22 @@ impl Start {
             .as_ref()
             .map(|tls| super::tls::config(tls, &crate::config().app.base_path))
             .transpose()?;
+        #[cfg(feature = "redis")]
+        let scaling = match &settings.scaling {
+            Some(scaling) => Some(super::scaling::Redis::new(
+                &crate::redis::manager(),
+                &crate::config().redis,
+                scaling,
+            )?),
+            None => None,
+        };
+        #[cfg(not(feature = "redis"))]
+        let scaling = if settings.scaling.is_some() {
+            console.error("scaling the Reverb server needs the `redis` feature");
+            return Ok(1);
+        } else {
+            None
+        };
         #[cfg(unix)]
         raise_open_file_limit();
         let mut stop = trap_stop(console)?;
@@ -94,8 +110,14 @@ impl Start {
         if let Some(metrics) = &metrics {
             console.info(format!("Metrics at `http://{}/metrics`.", metrics.local_addr()?));
         }
+        if let Some(scaling) = &settings.scaling {
+            console.info(format!(
+                "Scaling over the Redis connection `{}`, on the channel `{}`.",
+                scaling.connection, scaling.channel
+            ));
+        }
 
-        let server = serve(listener, &settings, tls, metrics, log, async move {
+        let server = serve(listener, &settings, tls, metrics, scaling, log, async move {
             let _ = stop.wait_for(|stopped| *stopped).await;
         });
         let mut server = std::pin::pin!(server);

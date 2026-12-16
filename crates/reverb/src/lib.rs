@@ -12,3 +12,6 @@ pub mod reverb;
 pub use laravel_console::console;
 #[doc(hidden)]
 pub use laravel_core::*;
+#[cfg(feature = "redis")]
+#[doc(hidden)]
+pub use laravel_redis::redis;

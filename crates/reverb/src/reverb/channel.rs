@@ -34,6 +34,12 @@ impl SocketId {
     }
 }
 
+impl From<&str> for SocketId {
+    fn from(id: &str) -> Self {
+        Self(id.into())
+    }
+}
+
 impl Borrow<str> for SocketId {
     fn borrow(&self) -> &str {
         &self.0

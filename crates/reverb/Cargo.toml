@@ -19,16 +19,19 @@ name = "laravel"
 doc = false
 
 [features]
+redis = ["dep:redis", "laravel_redis/redis"]
 
 [dependencies]
 laravel_core.workspace = true
 laravel_console.workspace = true
+laravel_redis.workspace = true
 axum = { workspace = true, features = ["ws"] }
 futures-util.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 indexmap.workspace = true
 md-5.workspace = true
+redis = { workspace = true, optional = true }
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true

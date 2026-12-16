@@ -41,6 +41,11 @@ pub struct Reverb {
     /// `REVERB_METRICS_HOST`, and `REVERB_METRICS_PORT`. `None`, the default, reports no metrics.
     #[env(with = metrics_from_env)]
     pub metrics: Option<Metrics>,
+    /// How the server shares events with the other servers of a cluster, read from
+    /// `REVERB_SCALING_ENABLED`, `REVERB_SCALING_CONNECTION`, and `REVERB_SCALING_CHANNEL`. `None`,
+    /// the default, runs one server on its own.
+    #[env(with = scaling_from_env)]
+    pub scaling: Option<Scaling>,
     /// The applications the server accepts connections and events for. `from_env` reads one
     /// application when `REVERB_APP_ID` is set, and none otherwise.
     #[env(with = apps_from_env)]
@@ -82,6 +87,29 @@ pub struct Metrics {
     pub host: String,
     /// The port to listen on, read from `REVERB_METRICS_PORT`. The default is 9464.
     pub port: u16,
+}
+
+fn scaling_from_env(env: &Env) -> Option<Scaling> {
+    env.get::<bool>("REVERB_SCALING_ENABLED")
+        .unwrap_or(false)
+        .then(|| Scaling {
+            connection: env.get("REVERB_SCALING_CONNECTION").unwrap_or_else(|| "default".into()),
+            channel: env.get("REVERB_SCALING_CHANNEL").unwrap_or_else(|| "reverb".into()),
+        })
+}
+
+/// How the Reverb servers of a cluster share events: each server publishes its events on one Redis
+/// channel, and delivers the events it receives there to its own connections. Scaling needs the
+/// `redis` feature.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scaling {
+    /// The name of the [Redis connection](super::redis) to publish and subscribe on, read from
+    /// `REVERB_SCALING_CONNECTION`. The default is `default`. A cluster connection can't subscribe,
+    /// so it can't be used.
+    pub connection: String,
+    /// The Redis channel the servers share, read from `REVERB_SCALING_CHANNEL`. The default is
+    /// `reverb`. Servers that share a channel must serve the same applications.
+    pub channel: String,
 }
 
 fn apps_from_env(env: &Env) -> Option<Vec<App>> {
@@ -358,6 +386,33 @@ mod tests {
             Some(Metrics {
                 host: "0.0.0.0".into(),
                 port: 9000,
+            })
+        );
+    }
+
+    #[test]
+    fn reads_scaling_from_the_environment_when_enabled() {
+        assert_eq!(
+            Reverb::from_env(&Env::from_iter([("REVERB_SCALING_CHANNEL", "realtime")])).scaling,
+            None
+        );
+        assert_eq!(
+            Reverb::from_env(&Env::from_iter([("REVERB_SCALING_ENABLED", "true")])).scaling,
+            Some(Scaling {
+                connection: "default".into(),
+                channel: "reverb".into(),
+            })
+        );
+        assert_eq!(
+            Reverb::from_env(&Env::from_iter([
+                ("REVERB_SCALING_ENABLED", "true"),
+                ("REVERB_SCALING_CONNECTION", "realtime"),
+                ("REVERB_SCALING_CHANNEL", "reverb:production"),
+            ]))
+            .scaling,
+            Some(Scaling {
+                connection: "realtime".into(),
+                channel: "reverb:production".into(),
             })
         );
     }

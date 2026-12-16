@@ -1,6 +1,9 @@
 //! The server end to end: browsers on real WebSocket connections, and the application through
 //! the signed HTTP API.
 
+#[cfg(feature = "redis")]
+mod scaling;
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,6 +21,7 @@ use tower::ServiceExt;
 
 use super::app::App;
 use super::connection::{OUTBOX_CAPACITY, WRITE_TIMEOUT, Writers};
+use super::scaling::{Redis, Relay};
 use super::{Log, Shared, TARGET, metrics, router};
 use crate::config::reverb::{App as Settings, RateLimit, Reverb};
 use crate::crypt::hmac;
@@ -61,6 +65,11 @@ struct Server {
 
 impl Server {
     async fn start(configure: impl FnOnce(&mut Settings)) -> Self {
+        Self::scaled(configure, None).await
+    }
+
+    /// A server that shares its events with the other servers on `scaling`'s channel.
+    async fn scaled(configure: impl FnOnce(&mut Settings), scaling: Option<Redis>) -> Self {
         let mut settings = Settings::new("app", "key", SECRET);
         configure(&mut settings);
         let reverb = Reverb {
@@ -68,12 +77,19 @@ impl Server {
             ..Reverb::default()
         };
         let log = Log::default().measured();
+        let scaling = scaling.map(|redis| (redis, Relay::new()));
+        let relay = scaling.as_ref().map(|(_, (relay, _))| relay.clone());
         let shared = Arc::new(Shared {
-            apps: vec![Arc::new(App::new(settings, log.clone()))],
+            apps: vec![Arc::new(App::new(settings, log.clone()).relayed(relay))],
             shutdown: tokio::sync::watch::Sender::new(false),
             writers: Arc::new(Writers::new(1, 0)),
             log: log.clone(),
+            #[cfg(feature = "redis")]
+            subscribed: tokio::sync::watch::Sender::new(None),
         });
+        if let Some((redis, (_, queued))) = scaling {
+            redis.start(&shared, queued);
+        }
         let router = router(shared, &reverb);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -614,6 +630,7 @@ async fn serves_secure_websockets_with_the_configured_certificate() {
             &settings,
             Some(tls),
             None,
+            None,
             Log::default(),
             std::future::pending(),
         )
@@ -980,7 +997,7 @@ async fn serves_metrics_on_their_own_address_until_the_server_stops() {
             let _ = stopped.await;
         };
 
-        super::serve(listener, &settings, None, Some(metrics), Log::default(), stopped).await
+        super::serve(listener, &settings, None, Some(metrics), None, Log::default(), stopped).await
     });
     let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}/app/key?protocol=7"))
         .await

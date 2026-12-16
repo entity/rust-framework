@@ -3,7 +3,8 @@
 //!
 //! The server keeps its connections and channels in memory, in one process. Browsers connect to
 //! `/app/{key}`, and applications publish events through the signed HTTP API under
-//! `/apps/{id}`, as they do with any Reverb server.
+//! `/apps/{id}`, as they do with any Reverb server. Several servers may share their events
+//! over Redis, so an event reaches the connections of each of them.
 
 mod api;
 mod app;
@@ -13,6 +14,7 @@ mod connection;
 mod frame;
 mod message;
 mod metrics;
+mod scaling;
 mod shards;
 #[cfg(test)]
 mod tests;
@@ -53,6 +55,9 @@ struct Shared {
     /// The turns connections take to write while a broadcast reaches many of them.
     writers: Arc<Writers>,
     log: Log,
+    /// Whether the server is subscribed to the scaling channel. `None` when scaling is off.
+    #[cfg(feature = "redis")]
+    subscribed: watch::Sender<Option<bool>>,
 }
 
 /// The server's [`Writers`]. Connections take turns once nearly every CPU is busy writing, which
@@ -74,27 +79,36 @@ impl Shared {
 }
 
 /// Serves `settings`' applications on `listener`, over TLS when `tls` is set, and the server's
-/// metrics on `metrics`, until `stop` completes, then closes every connection.
+/// metrics on `metrics`, until `stop` completes, then closes every connection. With `scaling`, the
+/// server shares its events with the other servers of its cluster.
 async fn serve(
     listener: TcpListener,
     settings: &Reverb,
     tls: Option<Arc<rustls::ServerConfig>>,
     metrics: Option<TcpListener>,
+    scaling: Option<scaling::Redis>,
     log: Log,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     let address = listener.local_addr()?;
     let log = if metrics.is_some() { log.measured() } else { log };
+    let scaling = scaling.map(|redis| (redis, scaling::Relay::new()));
+    let relay = scaling.as_ref().map(|(_, (relay, _))| relay.clone());
     let shared = Arc::new(Shared {
         apps: settings
             .apps
             .iter()
-            .map(|app| Arc::new(App::new(app.clone(), log.clone())))
+            .map(|app| Arc::new(App::new(app.clone(), log.clone()).relayed(relay.clone())))
             .collect(),
         shutdown: watch::Sender::new(false),
         writers: Arc::new(writers()),
         log,
+        #[cfg(feature = "redis")]
+        subscribed: watch::Sender::new(None),
     });
+    if let Some((redis, (_, queued))) = scaling {
+        redis.start(&shared, queued);
+    }
     let closing = Arc::clone(&shared);
     let router = router(Arc::clone(&shared), settings);
     let stopped = async move {
@@ -203,6 +217,13 @@ impl Log {
                 text: activity.to_string(),
                 failure: activity.is_failure(),
             });
+        }
+    }
+
+    /// Counts what `count` does on the server's scaling metrics, when the server serves metrics.
+    fn scaling(&self, count: impl FnOnce(&metrics::Scaling)) {
+        if let Some(metrics) = &self.metrics {
+            count(&metrics.scaling);
         }
     }
 

@@ -11,9 +11,11 @@ use axum::extract::State;
 use axum::http::header::CONTENT_TYPE;
 use axum::response::IntoResponse;
 use axum::routing::get;
+use tokio::sync::watch;
 
 use super::channel::Kind;
 use super::frame::PusherError;
+use super::scaling::Dropped;
 use super::{Activity, Reason};
 
 /// What has happened on the server since it started, across its applications.
@@ -30,6 +32,54 @@ pub(super) struct Metrics {
     whispered: AtomicU64,
     /// The errors reported to connections, for each [`PusherError`].
     errors: [AtomicU64; PusherError::ALL.len()],
+    pub(super) scaling: Scaling,
+}
+
+/// What a server that [scales](super::scaling) has shared with the other servers of its cluster.
+#[derive(Default)]
+pub(super) struct Scaling {
+    published: AtomicU64,
+    failed: AtomicU64,
+    received: AtomicU64,
+    /// The received messages the server ignored, for each [`Dropped`] reason.
+    dropped: [AtomicU64; Dropped::ALL.len()],
+    reconnects: AtomicU64,
+    /// Whether the server is subscribed to the scaling channel. `None` when scaling is off.
+    pub(super) connected: watch::Sender<Option<bool>>,
+}
+
+impl Scaling {
+    /// Counts `messages` that reached this server's connections only, since they couldn't be
+    /// published.
+    pub(super) fn failed(&self, messages: usize) {
+        self.failed.fetch_add(messages as u64, Ordering::Relaxed);
+    }
+}
+
+#[cfg(feature = "redis")]
+impl Scaling {
+    /// Counts `messages` the server published for the cluster.
+    pub(super) fn published(&self, messages: usize) {
+        self.published.fetch_add(messages as u64, Ordering::Relaxed);
+    }
+
+    /// Counts a message the server received from the cluster.
+    pub(super) fn received(&self) {
+        self.received.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn dropped(&self, reason: Dropped) {
+        self.dropped[reason as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts a subscription that replaces one the server lost.
+    pub(super) fn reconnected(&self) {
+        self.reconnects.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn connected(&self, connected: bool) {
+        self.connected.send_replace(Some(connected));
+    }
 }
 
 /// A counter that every connection's task adds to, on a cache line of its own so the CPUs adding
@@ -154,8 +204,63 @@ impl Metrics {
             "The messages the server has refused from connections over their rate limit.",
             [(String::new(), load(&self.errors[PusherError::RateLimited as usize]))],
         );
+        if let Some(connected) = *self.scaling.connected.borrow() {
+            self.scaling.render(&mut text, connected);
+        }
 
         text
+    }
+}
+
+impl Scaling {
+    fn render(&self, text: &mut String, connected: bool) {
+        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+
+        family(
+            text,
+            "reverb_scaling_connected",
+            "gauge",
+            "Whether the server is subscribed to the scaling channel.",
+            [(String::new(), u64::from(connected))],
+        );
+        family(
+            text,
+            "reverb_scaling_published_total",
+            "counter",
+            "The messages the server has published on the scaling channel.",
+            [(String::new(), load(&self.published))],
+        );
+        family(
+            text,
+            "reverb_scaling_publish_failures_total",
+            "counter",
+            "The messages the server couldn't publish, which reached its own connections only.",
+            [(String::new(), load(&self.failed))],
+        );
+        family(
+            text,
+            "reverb_scaling_received_total",
+            "counter",
+            "The messages the server has received on the scaling channel.",
+            [(String::new(), load(&self.received))],
+        );
+        family(
+            text,
+            "reverb_scaling_dropped_total",
+            "counter",
+            "The received messages the server ignored, by the reason it ignored them.",
+            Dropped::ALL
+                .iter()
+                .zip(&self.dropped)
+                .map(|(reason, dropped)| (format!("{{reason=\"{}\"}}", reason.as_str()), load(dropped))),
+        );
+        family(
+            text,
+            "reverb_scaling_reconnects_total",
+            "counter",
+            "The times the server has subscribed to the scaling channel again after losing its subscription.",
+            [(String::new(), load(&self.reconnects))],
+        );
     }
 }
 
