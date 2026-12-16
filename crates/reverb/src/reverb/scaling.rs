@@ -338,11 +338,13 @@ mod redis {
                     }
                     Err(error) => {
                         if !std::mem::replace(&mut warned, true) {
-                            tracing::warn!(
-                                target: TARGET,
-                                %error,
-                                "Reverb couldn't subscribe to the scaling channel, so it keeps trying"
-                            );
+                            crate::foundation::telemetry::logging(&error, || {
+                                tracing::warn!(
+                                    target: TARGET,
+                                    %error,
+                                    "Reverb couldn't subscribe to the scaling channel, so it keeps trying"
+                                );
+                            });
                         }
                     }
                 }
