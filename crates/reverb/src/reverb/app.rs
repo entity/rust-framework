@@ -17,7 +17,7 @@ use super::connection::Outbox;
 use super::frame::{self, Frame, PusherError};
 use super::message::{ClientEvent, Subscription};
 use super::shards::Shards;
-use super::{Activity, Log};
+use super::{Activity, Log, Reason};
 use crate::config::reverb::{App as Settings, ClientEvents};
 use crate::crypt::hmac;
 
@@ -79,13 +79,14 @@ impl App {
             id.as_str(),
             self.settings.activity_timeout.as_secs(),
         ));
-        self.log.record(|| Activity::Opened { socket: id.clone() });
+        self.log.record(Activity::Opened { socket: &id });
 
         Ok(Session {
             app: Arc::clone(self),
             id,
             outbox,
             channels: HashMap::new(),
+            closing: Reason::Client,
         })
     }
 
@@ -93,10 +94,13 @@ impl App {
     /// the channel.
     fn enter(&self, name: &str, f: impl FnOnce(&mut Channel)) -> SharedChannel {
         let mut shard = self.channels.lock(name);
+        let mut created = None;
         let channel = match shard.get(name) {
             Some(channel) => Arc::clone(channel),
             None => {
-                let channel = Arc::new(Mutex::new(Channel::new(name)));
+                let channel = Channel::new(name);
+                created = Some(channel.kind);
+                let channel = Arc::new(Mutex::new(channel));
                 shard.insert(name.to_owned(), Arc::clone(&channel));
                 channel
             }
@@ -106,6 +110,9 @@ impl App {
         drop(shard);
         f(&mut locked);
         drop(locked);
+        if let Some(kind) = created {
+            self.log.record(Activity::Created { channel: name, kind });
+        }
 
         channel
     }
@@ -128,6 +135,7 @@ impl App {
         if !locked.is_empty() {
             return;
         }
+        let kind = locked.kind;
         drop(locked);
 
         // Lock the shard first, as everything else does, then check the channel is still empty...
@@ -135,6 +143,8 @@ impl App {
         let mut shard = self.channels.lock(name);
         if shard.get(name).is_some_and(|current| Arc::ptr_eq(current, channel)) && lock(channel).is_empty() {
             shard.remove(name);
+            drop(shard);
+            self.log.record(Activity::Removed { channel: name, kind });
         }
     }
 
@@ -174,9 +184,9 @@ impl App {
                 continue;
             };
 
-            self.log.record(|| Activity::Published {
-                event: event.to_owned(),
-                channel: name.clone(),
+            self.log.record(Activity::Published {
+                event,
+                channel: name,
                 recipients,
             });
         }
@@ -245,6 +255,8 @@ pub(super) struct Session {
     id: SocketId,
     outbox: Outbox,
     channels: HashMap<String, Membership>,
+    /// Why the connection closes, which is the browser's doing unless the server says otherwise.
+    closing: Reason,
 }
 
 /// A connection's subscription to a channel, which keeps the channel open.
@@ -261,6 +273,11 @@ impl Session {
 
     pub(super) fn app(&self) -> &App {
         &self.app
+    }
+
+    /// Sets why the connection closes, which the server reports once it has.
+    pub(super) fn close(&mut self, reason: Reason) {
+        self.closing = reason;
     }
 
     /// Queues `frame` for this connection, behind the messages already waiting for it.
@@ -327,11 +344,11 @@ impl Session {
         if self.channels.is_empty() {
             self.app.subscribed.fetch_add(1, Ordering::Relaxed);
         }
-        self.channels.insert(name.clone(), Membership { channel, user_id });
-        self.app.log.record(|| Activity::Subscribed {
-            socket: self.id.clone(),
-            channel: name,
+        self.app.log.record(Activity::Subscribed {
+            socket: &self.id,
+            channel: &name,
         });
+        self.channels.insert(name, Membership { channel, user_id });
 
         Ok(())
     }
@@ -345,9 +362,9 @@ impl Session {
             self.app.subscribed.fetch_sub(1, Ordering::Relaxed);
         }
 
-        self.app.log.record(|| Activity::Unsubscribed {
-            socket: self.id.clone(),
-            channel: name.to_owned(),
+        self.app.log.record(Activity::Unsubscribed {
+            socket: &self.id,
+            channel: name,
         });
     }
 
@@ -390,10 +407,10 @@ impl Session {
             },
         };
 
-        self.app.log.record(|| Activity::Whispered {
-            socket: self.id.clone(),
-            event,
-            channel: name,
+        self.app.log.record(Activity::Whispered {
+            socket: &self.id,
+            event: &event,
+            channel: &name,
             recipients,
         });
 
@@ -411,8 +428,9 @@ impl Drop for Session {
         }
         self.app.connections.fetch_sub(1, Ordering::Relaxed);
 
-        self.app.log.record(|| Activity::Closed {
-            socket: self.id.clone(),
+        self.app.log.record(Activity::Closed {
+            socket: &self.id,
+            reason: self.closing,
         });
     }
 }

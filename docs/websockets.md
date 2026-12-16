@@ -11,9 +11,13 @@
     - [Connection timeouts and limits](#connection-timeouts-and-limits)
     - [Client events](#client-events)
     - [Rate limiting](#rate-limiting)
+    - [Metrics address](#metrics-address)
     - [Serving multiple applications](#serving-multiple-applications)
 - [Running the server](#running-the-server)
     - [Debugging](#debugging)
+- [Monitoring](#monitoring)
+    - [Logs](#logs)
+    - [Metrics](#metrics)
 - [Production](#production)
 
 <a name="introduction"></a>
@@ -173,6 +177,23 @@ REVERB_APP_RATE_LIMIT_TERMINATE=false
 
 Each window starts when a connection sends its first message and lasts for `REVERB_APP_RATE_LIMIT_DECAY_SECONDS` seconds (default `60`). Within that window, a connection may send up to `REVERB_APP_RATE_LIMIT_MAX_ATTEMPTS` messages (default `60`). When a connection exceeds the limit, Reverb replies with a rate-limit error and leaves the connection open by default. Set `REVERB_APP_RATE_LIMIT_TERMINATE=true` to close the connection instead.
 
+<a name="metrics-address"></a>
+### Metrics address
+
+Reverb can report [metrics](#metrics) about its connections, channels, and messages for Prometheus to scrape. Metrics are off by default. To turn them on, set `REVERB_METRICS_ENABLED` in your `.env` file:
+
+```ini
+REVERB_METRICS_ENABLED=true
+```
+
+Reverb serves its metrics on their own address rather than on the port browsers connect to, so you can expose the WebSocket port publicly while keeping the metrics private:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `REVERB_METRICS_ENABLED` | `false` | Serves Reverb's metrics at `/metrics` on the metrics address. |
+| `REVERB_METRICS_HOST` | `127.0.0.1` | The address the metrics listen on. Set it to an address your Prometheus server can reach, such as a private network interface. |
+| `REVERB_METRICS_PORT` | `9464` | The port the metrics listen on. |
+
 <a name="serving-multiple-applications"></a>
 ### Serving multiple applications
 
@@ -240,7 +261,73 @@ By default, Reverb prints only its startup address. When you troubleshoot a miss
 laravel reverb:start --debug
 ```
 
-With `--debug` enabled, Reverb prints connections opening and closing, channel subscriptions and unsubscriptions, whispers, published events with their recipient counts, and protocol errors.
+With `--debug` enabled, Reverb prints connections opening and closing, channels being created and removed, channel subscriptions and unsubscriptions, whispers, published events with their recipient counts, and protocol errors.
+
+<a name="monitoring"></a>
+## Monitoring
+
+<a name="logs"></a>
+### Logs
+
+Whether or not you pass `--debug`, Reverb writes what happens on the server to your application's [log](logging.md) under the `laravel::reverb` target. Most of these entries are emitted at the `debug` level, so they stay quiet under the default `info` level. To inspect them, raise the target's level in `LOG_LEVEL`:
+
+```ini
+LOG_LEVEL=info,laravel::reverb=debug
+```
+
+Each entry names the connection by its socket ID in `socket`, and the `channel` and `event` it concerns:
+
+| Message | Level | Fields |
+| --- | --- | --- |
+| `Reverb server started` | `info` | `address` |
+| `Reverb server stopped` | `info` | |
+| `Connection opened` | `debug` | `socket` |
+| `Connection closed` | `debug`, or `warn` when the `reason` is `slow` or `write_timeout` | `socket`, `reason` |
+| `Connection refused` | `debug` | `code`, `reason` |
+| `Connection received an error` | `debug` | `socket`, `code`, `reason` |
+| `Channel created` | `debug` | `channel` |
+| `Channel removed` | `debug` | `channel` |
+| `Connection subscribed` | `debug` | `socket`, `channel` |
+| `Connection unsubscribed` | `debug` | `socket`, `channel` |
+| `Event published` | `debug` | `event`, `channel`, `recipients` |
+| `Client event sent` | `debug` | `socket`, `event`, `channel`, `recipients` |
+| `Message received` | `trace` | `socket` |
+
+Reverb refuses a connection whose application key is unknown, whose origin isn't allowed, or whose application is over its connection limit. Each error Reverb reports to a browser, such as a failed channel authorization, is logged with its Pusher error `code` and the error's message as its `reason`.
+
+A closed connection's `reason` is one of the following:
+
+| Reason | Why the connection closed |
+| --- | --- |
+| `client` | The browser closed the connection, or its network connection failed. |
+| `stopped` | The server stopped. |
+| `terminated` | Your application terminated the user's connections. |
+| `slow` | The browser stopped reading, so too many messages were waiting for it. |
+| `rate_limited` | The connection went over a [rate limit](#rate-limiting) that closes connections. |
+| `pruned` | The connection didn't answer Reverb's ping. |
+| `write_timeout` | A write to the connection took longer than ten seconds. |
+
+Log entries never include an event's data, a presence member's details, a channel authorization signature, or your application's secret.
+
+<a name="metrics"></a>
+### Metrics
+
+Once you [turn metrics on](#metrics-address), Reverb serves them in the Prometheus text format at `/metrics` on the metrics address, which is `http://127.0.0.1:9464/metrics` by default. `reverb:start` prints the address when it starts. Reverb counts across all the applications it serves, starting from zero each time the server starts:
+
+| Metric | Type | Description |
+| --- | --- | --- |
+| `reverb_connections` | Gauge | Open connections. |
+| `reverb_channels` | Gauge | Channels with subscribers, by `type`: `public`, `private`, or `presence`. |
+| `reverb_connections_opened_total` | Counter | Connections opened. |
+| `reverb_connections_closed_total` | Counter | Connections closed, by [`reason`](#logs). |
+| `reverb_messages_received_total` | Counter | Messages browsers sent to Reverb. |
+| `reverb_messages_sent_total` | Counter | Messages Reverb wrote to connections. |
+| `reverb_events_published_total` | Counter | Events your application published, once for each channel with subscribers that received the event. |
+| `reverb_client_events_total` | Counter | Client events Reverb relayed. |
+| `reverb_errors_total` | Counter | Errors reported to browsers, by their Pusher error `code`. |
+| `reverb_rate_limited_total` | Counter | Messages refused because their connection was over its rate limit. |
+
+For example, `reverb_connections_closed_total{reason="slow"}` counts the connections Reverb closed because the browser stopped reading, and `reverb_errors_total{code="4004"}` counts the connections refused because an application was over `REVERB_APP_MAX_CONNECTIONS`.
 
 <a name="production"></a>
 ## Production

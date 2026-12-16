@@ -37,6 +37,10 @@ pub struct Reverb {
     /// and `REVERB_SERVER_TLS_KEY`. `None`, the default, serves plain `ws://` and `http://`.
     #[env(with = tls_from_env)]
     pub tls: Option<Tls>,
+    /// The address to report the server's metrics on, read from `REVERB_METRICS_ENABLED`,
+    /// `REVERB_METRICS_HOST`, and `REVERB_METRICS_PORT`. `None`, the default, reports no metrics.
+    #[env(with = metrics_from_env)]
+    pub metrics: Option<Metrics>,
     /// The applications the server accepts connections and events for. `from_env` reads one
     /// application when `REVERB_APP_ID` is set, and none otherwise.
     #[env(with = apps_from_env)]
@@ -59,6 +63,25 @@ pub struct Tls {
     /// The PEM file holding the certificate's private key. `None` reads the key from the
     /// certificate's file.
     pub key: Option<PathBuf>,
+}
+
+fn metrics_from_env(env: &Env) -> Option<Metrics> {
+    env.get::<bool>("REVERB_METRICS_ENABLED")
+        .unwrap_or(false)
+        .then(|| Metrics {
+            host: env.get("REVERB_METRICS_HOST").unwrap_or_else(|| "127.0.0.1".into()),
+            port: env.get("REVERB_METRICS_PORT").unwrap_or(9464),
+        })
+}
+
+/// The address the Reverb server reports its metrics on, at `/metrics`. It's separate from the
+/// address browsers connect to, so the metrics stay private while the server is public.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Metrics {
+    /// The address to listen on, read from `REVERB_METRICS_HOST`. The default is `127.0.0.1`.
+    pub host: String,
+    /// The port to listen on, read from `REVERB_METRICS_PORT`. The default is 9464.
+    pub port: u16,
 }
 
 fn apps_from_env(env: &Env) -> Option<Vec<App>> {
@@ -308,6 +331,33 @@ mod tests {
             Some(Tls {
                 certificate: "certs/localhost.pem".into(),
                 key: Some("certs/localhost-key.pem".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn reads_the_metrics_address_from_the_environment_when_enabled() {
+        assert_eq!(
+            Reverb::from_env(&Env::from_iter([("REVERB_METRICS_PORT", "9000")])).metrics,
+            None
+        );
+        assert_eq!(
+            Reverb::from_env(&Env::from_iter([("REVERB_METRICS_ENABLED", "true")])).metrics,
+            Some(Metrics {
+                host: "127.0.0.1".into(),
+                port: 9464,
+            })
+        );
+        assert_eq!(
+            Reverb::from_env(&Env::from_iter([
+                ("REVERB_METRICS_ENABLED", "true"),
+                ("REVERB_METRICS_HOST", "0.0.0.0"),
+                ("REVERB_METRICS_PORT", "9000"),
+            ]))
+            .metrics,
+            Some(Metrics {
+                host: "0.0.0.0".into(),
+                port: 9000,
             })
         );
     }

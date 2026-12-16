@@ -67,6 +67,14 @@ impl Start {
             .await
             .with_context(|| format!("failed to listen on `{}:{}`", settings.host, settings.port))?;
         let local = listener.local_addr()?;
+        let metrics = match &settings.metrics {
+            Some(metrics) => Some(
+                tokio::net::TcpListener::bind((metrics.host.as_str(), metrics.port))
+                    .await
+                    .with_context(|| format!("failed to listen on `{}:{}`", metrics.host, metrics.port))?,
+            ),
+            None => None,
+        };
         let (log, mut activities) = if self.debug {
             let (log, activities) = Log::new();
             (log, Some(activities))
@@ -83,7 +91,11 @@ impl Start {
             "Reverb running at `{scheme}://{local}{path}`. Press Ctrl+C to stop."
         ));
 
-        let server = serve(listener, &settings, tls, log, async move {
+        if let Some(metrics) = &metrics {
+            console.info(format!("Metrics at `http://{}/metrics`.", metrics.local_addr()?));
+        }
+
+        let server = serve(listener, &settings, tls, metrics, log, async move {
             let _ = stop.wait_for(|stopped| *stopped).await;
         });
         let mut server = std::pin::pin!(server);
@@ -94,10 +106,10 @@ impl Start {
                     break;
                 }
                 Some(activity) = async { activities.as_mut()?.recv().await } => {
-                    if activity.is_failure() {
-                        console.warn(activity.to_string());
+                    if activity.failure {
+                        console.warn(activity.text);
                     } else {
-                        console.info(activity.to_string());
+                        console.info(activity.text);
                     }
                 }
             }

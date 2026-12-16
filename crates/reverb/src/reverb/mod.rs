@@ -12,6 +12,7 @@ mod commands;
 mod connection;
 mod frame;
 mod message;
+mod metrics;
 mod shards;
 #[cfg(test)]
 mod tests;
@@ -29,14 +30,18 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
 use self::app::App;
-use self::channel::SocketId;
+use self::channel::{Kind, SocketId};
 pub use self::commands::register;
 use self::connection::Writers;
 use self::frame::PusherError;
+use self::metrics::Metrics;
 use crate::config::reverb::Reverb;
 
 /// How long connections may take to close once the server stops.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The target of the server's log lines.
+const TARGET: &str = "laravel::reverb";
 
 /// How many activity lines may wait to be printed before the server drops new ones.
 const LOG_CAPACITY: usize = 1024;
@@ -48,6 +53,7 @@ struct Shared {
     shutdown: watch::Sender<bool>,
     /// The turns connections take to write while a broadcast reaches many of them.
     writers: Arc<Writers>,
+    log: Log,
 }
 
 /// The server's [`Writers`]. Connections take turns once nearly every CPU is busy writing, which
@@ -68,15 +74,17 @@ impl Shared {
     }
 }
 
-/// Serves `settings`' applications on `listener`, over TLS when `tls` is set, until `stop`
-/// completes, then closes every connection.
+/// Serves `settings`' applications on `listener`, over TLS when `tls` is set, and the server's
+/// metrics on `metrics`, until `stop` completes, then closes every connection.
 async fn serve(
     listener: TcpListener,
     settings: &Reverb,
     tls: Option<Arc<rustls::ServerConfig>>,
+    metrics: Option<TcpListener>,
     log: Log,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    let address = listener.local_addr()?;
     let shared = Arc::new(Shared {
         apps: settings
             .apps
@@ -85,6 +93,7 @@ async fn serve(
             .collect(),
         shutdown: watch::Sender::new(false),
         writers: Arc::new(writers()),
+        log,
     });
     let closing = Arc::clone(&shared);
     let router = router(Arc::clone(&shared), settings);
@@ -93,22 +102,40 @@ async fn serve(
         closing.shutdown.send_replace(true);
     };
 
-    match tls {
-        None => {
-            // Send each message as soon as it's written, rather than wait to fill a packet...
-            let listener = listener.tap_io(|stream| {
-                let _ = stream.set_nodelay(true);
-            });
-            axum::serve(listener, router).with_graceful_shutdown(stopped).await?;
+    let mut shutdown = shared.shutdown.subscribe();
+    let metrics = async {
+        let Some(listener) = metrics else {
+            return Ok(());
+        };
+
+        axum::serve(listener, metrics::router(Arc::clone(&shared.log.metrics)))
+            .with_graceful_shutdown(async move {
+                let _ = shutdown.wait_for(|stopped| *stopped).await;
+            })
+            .await
+    };
+    let server = async {
+        match tls {
+            None => {
+                // Send each message as soon as it's written, rather than wait to fill a packet...
+                let listener = listener.tap_io(|stream| {
+                    let _ = stream.set_nodelay(true);
+                });
+                axum::serve(listener, router).with_graceful_shutdown(stopped).await
+            }
+            Some(config) => {
+                let listener = tls::TlsListener::new(listener, config)?;
+                axum::serve(listener, router).with_graceful_shutdown(stopped).await
+            }
         }
-        Some(config) => {
-            let listener = tls::TlsListener::new(listener, config)?;
-            axum::serve(listener, router).with_graceful_shutdown(stopped).await?;
-        }
-    }
+    };
+
+    tracing::info!(target: TARGET, %address, "Reverb server started");
+    tokio::try_join!(server, metrics)?;
 
     // Upgraded connections outlive the HTTP server, so wait for them to send their close frames...
     let _ = tokio::time::timeout(CLOSE_TIMEOUT, shared.shutdown.closed()).await;
+    tracing::info!(target: TARGET, "Reverb server stopped");
 
     Ok(())
 }
@@ -136,66 +163,206 @@ fn router(shared: Arc<Shared>, settings: &Reverb) -> Router {
     }
 }
 
-/// Where the server reports what happens on its connections, when `--debug` asks for it.
+/// Where the server reports what happens on its connections: to the application's log, to the
+/// server's metrics, and to the console when `--debug` asks for it.
 #[derive(Clone, Default)]
-struct Log(Option<mpsc::Sender<Activity>>);
+struct Log {
+    metrics: Arc<Metrics>,
+    console: Option<mpsc::Sender<Line>>,
+}
+
+/// An activity as `--debug` prints it.
+struct Line {
+    text: String,
+    failure: bool,
+}
 
 impl Log {
-    fn new() -> (Self, mpsc::Receiver<Activity>) {
+    fn new() -> (Self, mpsc::Receiver<Line>) {
         let (sender, receiver) = mpsc::channel(LOG_CAPACITY);
+        let log = Self {
+            metrics: Arc::default(),
+            console: Some(sender),
+        };
 
-        (Self(Some(sender)), receiver)
+        (log, receiver)
     }
 
-    /// Records the activity `describe` returns, which runs only when the log is on.
-    fn record(&self, describe: impl FnOnce() -> Activity) {
-        if let Some(sender) = &self.0 {
-            let _ = sender.try_send(describe());
+    fn record(&self, activity: Activity<'_>) {
+        self.metrics.count(&activity);
+        activity.log();
+        if let Some(console) = &self.console {
+            let _ = console.try_send(Line {
+                text: activity.to_string(),
+                failure: activity.is_failure(),
+            });
         }
+    }
+
+    /// Records a message from the connection `socket`, without its contents.
+    fn received(&self, socket: &SocketId) {
+        self.metrics.received();
+        tracing::trace!(target: TARGET, %socket, "Message received");
+    }
+
+    /// Records `messages` the server wrote to a connection.
+    fn sent(&self, messages: u64) {
+        self.metrics.sent(messages);
+    }
+}
+
+/// Why a connection closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reason {
+    /// The browser closed the connection, or its socket failed.
+    Client,
+    /// The server stopped.
+    Stopped,
+    /// The application terminated the user's connections.
+    Terminated,
+    /// The connection wasn't reading its messages, so too many were waiting for it.
+    Slow,
+    /// The connection went over a rate limit that closes the connections that do.
+    RateLimited,
+    /// The connection didn't answer the server's ping.
+    Pruned,
+    /// A write to the connection took too long.
+    WriteTimeout,
+}
+
+impl Reason {
+    const ALL: [Self; 7] = [
+        Self::Client,
+        Self::Stopped,
+        Self::Terminated,
+        Self::Slow,
+        Self::RateLimited,
+        Self::Pruned,
+        Self::WriteTimeout,
+    ];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Client => "client",
+            Self::Stopped => "stopped",
+            Self::Terminated => "terminated",
+            Self::Slow => "slow",
+            Self::RateLimited => "rate_limited",
+            Self::Pruned => "pruned",
+            Self::WriteTimeout => "write_timeout",
+        }
+    }
+
+    /// Whether the server closes the connection, rather than finding it gone.
+    fn by_server(self) -> bool {
+        !matches!(self, Self::Client | Self::WriteTimeout)
     }
 }
 
 /// Something that happened on the server.
-#[derive(Debug)]
-enum Activity {
+#[derive(Clone, Copy, Debug)]
+enum Activity<'a> {
     Opened {
-        socket: SocketId,
+        socket: &'a SocketId,
     },
     Closed {
-        socket: SocketId,
+        socket: &'a SocketId,
+        reason: Reason,
+    },
+    /// The server refused a connection before giving it a socket ID.
+    Refused {
+        error: PusherError,
+    },
+    /// A channel got its first subscriber.
+    Created {
+        channel: &'a str,
+        kind: Kind,
+    },
+    /// A channel lost its last subscriber.
+    Removed {
+        channel: &'a str,
+        kind: Kind,
     },
     Subscribed {
-        socket: SocketId,
-        channel: String,
+        socket: &'a SocketId,
+        channel: &'a str,
     },
     Unsubscribed {
-        socket: SocketId,
-        channel: String,
+        socket: &'a SocketId,
+        channel: &'a str,
     },
     Whispered {
-        socket: SocketId,
-        event: String,
-        channel: String,
+        socket: &'a SocketId,
+        event: &'a str,
+        channel: &'a str,
         recipients: usize,
     },
     Published {
-        event: String,
-        channel: String,
+        event: &'a str,
+        channel: &'a str,
         recipients: usize,
     },
     Failed {
-        socket: SocketId,
+        socket: &'a SocketId,
         error: PusherError,
     },
 }
 
-impl Activity {
+impl Activity<'_> {
     fn is_failure(&self) -> bool {
-        matches!(self, Self::Failed { .. })
+        matches!(self, Self::Refused { .. } | Self::Failed { .. })
+    }
+
+    /// Writes the activity to the application's log. A line names connections, channels, and
+    /// events, and never carries an event's data, a member's details, or a signature.
+    fn log(&self) {
+        match *self {
+            Self::Opened { socket } => tracing::debug!(target: TARGET, %socket, "Connection opened"),
+            // The server gave up on a connection it couldn't write to in time...
+            Self::Closed {
+                socket,
+                reason: reason @ (Reason::Slow | Reason::WriteTimeout),
+            } => tracing::warn!(target: TARGET, %socket, reason = reason.as_str(), "Connection closed"),
+            Self::Closed { socket, reason } => {
+                tracing::debug!(target: TARGET, %socket, reason = reason.as_str(), "Connection closed");
+            }
+            Self::Refused { error: refused } => tracing::debug!(
+                target: TARGET,
+                code = refused.code(),
+                reason = refused.message(),
+                "Connection refused"
+            ),
+            Self::Created { channel, .. } => tracing::debug!(target: TARGET, channel, "Channel created"),
+            Self::Removed { channel, .. } => tracing::debug!(target: TARGET, channel, "Channel removed"),
+            Self::Subscribed { socket, channel } => {
+                tracing::debug!(target: TARGET, %socket, channel, "Connection subscribed");
+            }
+            Self::Unsubscribed { socket, channel } => {
+                tracing::debug!(target: TARGET, %socket, channel, "Connection unsubscribed");
+            }
+            Self::Whispered {
+                socket,
+                event,
+                channel,
+                recipients,
+            } => tracing::debug!(target: TARGET, %socket, event, channel, recipients, "Client event sent"),
+            Self::Published {
+                event,
+                channel,
+                recipients,
+            } => tracing::debug!(target: TARGET, event, channel, recipients, "Event published"),
+            Self::Failed { socket, error: failed } => tracing::debug!(
+                target: TARGET,
+                %socket,
+                code = failed.code(),
+                reason = failed.message(),
+                "Connection received an error"
+            ),
+        }
     }
 }
 
-impl std::fmt::Display for Activity {
+impl std::fmt::Display for Activity<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let connections = |count: usize| match count {
             1 => "1 connection".to_owned(),
@@ -204,7 +371,10 @@ impl std::fmt::Display for Activity {
 
         match self {
             Self::Opened { socket } => write!(f, "Connection `{socket}` opened."),
-            Self::Closed { socket } => write!(f, "Connection `{socket}` closed."),
+            Self::Closed { socket, .. } => write!(f, "Connection `{socket}` closed."),
+            Self::Refused { error } => write!(f, "Connection refused with error {}: {}", error.code(), error.message()),
+            Self::Created { channel, .. } => write!(f, "Channel `{channel}` created."),
+            Self::Removed { channel, .. } => write!(f, "Channel `{channel}` removed."),
             Self::Subscribed { socket, channel } => write!(f, "Connection `{socket}` subscribed to `{channel}`."),
             Self::Unsubscribed { socket, channel } => {
                 write!(f, "Connection `{socket}` unsubscribed from `{channel}`.")

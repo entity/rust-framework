@@ -2,7 +2,7 @@
 //! the signed HTTP API.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
@@ -17,9 +17,9 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tower::ServiceExt;
 
 use super::app::App;
-use super::connection::Writers;
-use super::{Log, Shared, router};
-use crate::config::reverb::{App as Settings, Reverb};
+use super::connection::{OUTBOX_CAPACITY, WRITE_TIMEOUT, Writers};
+use super::{Log, Shared, TARGET, metrics, router};
+use crate::config::reverb::{App as Settings, RateLimit, Reverb};
 use crate::crypt::hmac;
 
 const SECRET: &str = "secret";
@@ -56,6 +56,7 @@ pub(super) fn signed_query(
 struct Server {
     address: std::net::SocketAddr,
     router: Router,
+    log: Log,
 }
 
 impl Server {
@@ -66,17 +67,19 @@ impl Server {
             apps: vec![settings.clone()],
             ..Reverb::default()
         };
+        let log = Log::default();
         let shared = Arc::new(Shared {
-            apps: vec![Arc::new(App::new(settings, Log::default()))],
+            apps: vec![Arc::new(App::new(settings, log.clone()))],
             shutdown: tokio::sync::watch::Sender::new(false),
             writers: Arc::new(Writers::new(1, 0)),
+            log: log.clone(),
         });
         let router = router(shared, &reverb);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(axum::serve(listener, router.clone()).into_future());
 
-        Self { address, router }
+        Self { address, router, log }
     }
 
     async fn connect(&self, key: &str) -> Browser {
@@ -98,6 +101,37 @@ impl Server {
         browser.id = established["data"]["socket_id"].as_str().unwrap().to_owned();
 
         browser
+    }
+
+    /// A browser with an established connection whose socket takes only a few kilobytes, so the
+    /// server's writes to it soon have to wait.
+    async fn stalled_browser(&self) -> Browser {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        let stream = socket.connect(self.address).await.unwrap();
+        let url = format!("ws://{}/app/key?protocol=7", self.address);
+        let (socket, _) = tokio_tungstenite::client_async(url, MaybeTlsStream::Plain(stream))
+            .await
+            .unwrap();
+        let mut stalled = Browser {
+            socket,
+            id: String::new(),
+        };
+        stalled.receive().await;
+
+        stalled
+    }
+
+    /// The content type and body of `GET /metrics`.
+    async fn metrics(&self) -> (String, String) {
+        let response = metrics::router(Arc::clone(&self.log.metrics))
+            .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let content_type = response.headers()["content-type"].to_str().unwrap().to_owned();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+
+        (content_type, String::from_utf8(body.to_vec()).unwrap())
     }
 
     async fn request(&self, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
@@ -157,6 +191,14 @@ impl Browser {
         assert!(next.is_err(), "expected no message, got {next:?}");
     }
 
+    /// Reads the connection's messages until the server has closed it.
+    async fn closed(&mut self) {
+        while let Some(Ok(_)) = tokio::time::timeout(Duration::from_secs(5), self.socket.next())
+            .await
+            .expect("the connection closes within five seconds")
+        {}
+    }
+
     async fn send(&mut self, message: Value) {
         self.socket.send(WsMessage::text(message.to_string())).await.unwrap();
     }
@@ -181,6 +223,65 @@ impl Browser {
         .await;
 
         self.receive().await
+    }
+}
+
+/// The lines the server logs while a test runs, as JSON.
+#[derive(Clone, Default)]
+struct Lines(Arc<Mutex<Vec<u8>>>);
+
+impl Lines {
+    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        // With one live thread-local subscriber, tracing decides whether a log line is enabled on whichever thread...
+        // reaches it first, so a test thread without one caches the line as disabled...
+        // A second subscriber, registered for the whole run, prevents that caching...
+        static REGISTERED: std::sync::LazyLock<tracing::Dispatch> = std::sync::LazyLock::new(|| {
+            let dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+            drop(tracing::dispatcher::set_default(&dispatch));
+            dispatch
+        });
+        std::sync::LazyLock::force(&REGISTERED);
+
+        let lines = Self::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .json()
+            .with_writer(lines.clone())
+            .finish();
+
+        (lines, tracing::subscriber::set_default(subscriber))
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+
+    /// The server's lines that say `message`.
+    fn logged(&self, message: &str) -> Vec<Value> {
+        self.text()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|line| line["target"] == TARGET && line["fields"]["message"] == message)
+            .collect()
+    }
+}
+
+impl std::io::Write for Lines {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Lines {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
     }
 }
 
@@ -475,20 +576,7 @@ async fn members_churning_on_a_channel_keep_one_consistent_member_list() {
 #[tokio::test]
 async fn a_connection_that_stops_reading_doesnt_hold_up_the_others() {
     let server = Server::start(|_| {}).await;
-    // The stalled browser's socket takes only a few kilobytes, so the server's writes to it soon...
-    // have to wait...
-    let socket = tokio::net::TcpSocket::new_v4().unwrap();
-    socket.set_recv_buffer_size(4096).unwrap();
-    let stream = socket.connect(server.address).await.unwrap();
-    let url = format!("ws://{}/app/key?protocol=7", server.address);
-    let (socket, _) = tokio_tungstenite::client_async(url, MaybeTlsStream::Plain(stream))
-        .await
-        .unwrap();
-    let mut stalled = Browser {
-        socket,
-        id: String::new(),
-    };
-    stalled.receive().await;
+    let mut stalled = server.stalled_browser().await;
     stalled.subscribe("orders", None).await;
     let mut reading = server.browser().await;
     reading.subscribe("orders", None).await;
@@ -520,9 +608,17 @@ async fn serves_secure_websockets_with_the_configured_certificate() {
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    tokio::spawn(
-        async move { super::serve(listener, &settings, Some(tls), Log::default(), std::future::pending()).await },
-    );
+    tokio::spawn(async move {
+        super::serve(
+            listener,
+            &settings,
+            Some(tls),
+            None,
+            Log::default(),
+            std::future::pending(),
+        )
+        .await
+    });
 
     let mut roots = rustls::RootCertStore::empty();
     roots
@@ -556,4 +652,329 @@ async fn serves_secure_websockets_with_the_configured_certificate() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn logs_activity_without_event_data_members_or_signatures() {
+    let (lines, _guard) = Lines::capture();
+    let server = Server::start(|_| {}).await;
+    let mut taylor = server.browser().await;
+    let mut jess = server.browser().await;
+    let member = json!({ "user_id": 7, "user_info": { "name": "PlantedMember" } });
+    let signature = taylor.auth("presence-chat", Some(&member.to_string()));
+    taylor.subscribe("presence-chat", Some(member)).await;
+    jess.subscribe("presence-chat", Some(json!({ "user_id": 8 }))).await;
+    taylor.receive().await;
+
+    server
+        .publish(json!({ "name": "OrderShipped", "channel": "presence-chat", "data": "{\"note\":\"PlantedData\"}" }))
+        .await;
+    taylor.receive().await;
+    jess.receive().await;
+    taylor
+        .send(json!({ "event": "client-typing", "channel": "presence-chat", "data": { "text": "PlantedWhisper" } }))
+        .await;
+    jess.receive().await;
+    jess.send(
+        json!({ "event": "pusher:subscribe", "data": { "channel": "private-orders", "auth": "key:PlantedAuth" } }),
+    )
+    .await;
+    assert_eq!(jess.receive().await["data"]["code"], 4009);
+    taylor.socket.close(None).await.unwrap();
+    assert_eq!(jess.receive().await["event"], "pusher_internal:member_removed");
+
+    let fields = |message: &str| -> Vec<Value> {
+        lines
+            .logged(message)
+            .into_iter()
+            .map(|mut line| {
+                line["fields"].as_object_mut().unwrap().remove("message");
+                line["fields"].take()
+            })
+            .collect()
+    };
+    assert_eq!(
+        fields("Connection opened"),
+        [json!({ "socket": taylor.id }), json!({ "socket": jess.id })]
+    );
+    assert_eq!(fields("Channel created"), [json!({ "channel": "presence-chat" })]);
+    assert_eq!(
+        fields("Connection subscribed"),
+        [
+            json!({ "socket": taylor.id, "channel": "presence-chat" }),
+            json!({ "socket": jess.id, "channel": "presence-chat" }),
+        ]
+    );
+    assert_eq!(
+        fields("Event published"),
+        [json!({ "event": "OrderShipped", "channel": "presence-chat", "recipients": 2 })]
+    );
+    assert_eq!(
+        fields("Client event sent"),
+        [json!({ "socket": taylor.id, "event": "client-typing", "channel": "presence-chat", "recipients": 1 })]
+    );
+    assert_eq!(
+        fields("Connection received an error"),
+        [json!({ "socket": jess.id, "code": 4009, "reason": "Connection is unauthorized" })]
+    );
+    assert_eq!(
+        fields("Connection closed"),
+        [json!({ "socket": taylor.id, "reason": "client" })]
+    );
+    assert_eq!(fields("Message received").len(), 4);
+    assert!(
+        lines.logged("Event published")[0]["level"] == "DEBUG"
+            && lines.logged("Message received")[0]["level"] == "TRACE"
+    );
+
+    let logged = lines.text();
+    let signature = signature.strip_prefix("key:").unwrap();
+    for planted in [
+        "PlantedMember",
+        "PlantedData",
+        "PlantedWhisper",
+        "PlantedAuth",
+        signature,
+        SECRET,
+    ] {
+        assert!(!logged.contains(planted), "`{planted}` is logged: {logged}");
+    }
+}
+
+#[tokio::test]
+async fn reports_metrics_in_the_prometheus_text_format() {
+    let server = Server::start(|app| app.max_connections = Some(2)).await;
+    let mut unknown = server.connect("wrong").await;
+    assert_eq!(unknown.receive().await["data"]["code"], 4001);
+    let mut first = server.browser().await;
+    let mut second = server.browser().await;
+    let mut third = server.connect("key").await;
+    assert_eq!(third.receive().await["data"]["code"], 4004);
+
+    first.subscribe("orders", None).await;
+    second.subscribe("orders", None).await;
+    second.subscribe("private-orders.1", None).await;
+    server
+        .publish(json!({ "name": "OrderShipped", "channels": ["orders", "nobody-listens"], "data": "{}" }))
+        .await;
+    first.receive().await;
+    second.receive().await;
+    first
+        .send(json!({ "event": "client-typing", "channel": "orders", "data": {} }))
+        .await;
+    second.receive().await;
+    second.socket.close(None).await.unwrap();
+    second.closed().await;
+
+    let (content_type, metrics) = server.metrics().await;
+    assert_eq!(content_type, "text/plain; version=0.0.4; charset=utf-8");
+    assert_eq!(
+        metrics,
+        "\
+# HELP reverb_connections The connections that are open.
+# TYPE reverb_connections gauge
+reverb_connections 1
+# HELP reverb_channels The channels that have subscribers.
+# TYPE reverb_channels gauge
+reverb_channels{type=\"public\"} 1
+reverb_channels{type=\"private\"} 0
+reverb_channels{type=\"presence\"} 0
+# HELP reverb_connections_opened_total The connections the server has opened.
+# TYPE reverb_connections_opened_total counter
+reverb_connections_opened_total 2
+# HELP reverb_connections_closed_total The connections that have closed, by the reason they closed.
+# TYPE reverb_connections_closed_total counter
+reverb_connections_closed_total{reason=\"client\"} 1
+reverb_connections_closed_total{reason=\"stopped\"} 0
+reverb_connections_closed_total{reason=\"terminated\"} 0
+reverb_connections_closed_total{reason=\"slow\"} 0
+reverb_connections_closed_total{reason=\"rate_limited\"} 0
+reverb_connections_closed_total{reason=\"pruned\"} 0
+reverb_connections_closed_total{reason=\"write_timeout\"} 0
+# HELP reverb_messages_received_total The messages connections have sent the server.
+# TYPE reverb_messages_received_total counter
+reverb_messages_received_total 4
+# HELP reverb_messages_sent_total The messages the server has written to connections.
+# TYPE reverb_messages_sent_total counter
+reverb_messages_sent_total 8
+# HELP reverb_events_published_total The events applications have published to channels that had subscribers.
+# TYPE reverb_events_published_total counter
+reverb_events_published_total 1
+# HELP reverb_client_events_total The client events the server has relayed.
+# TYPE reverb_client_events_total counter
+reverb_client_events_total 1
+# HELP reverb_errors_total The errors the server has reported to connections, by their Pusher code.
+# TYPE reverb_errors_total counter
+reverb_errors_total{code=\"4001\"} 1
+reverb_errors_total{code=\"4004\"} 1
+reverb_errors_total{code=\"4009\"} 0
+reverb_errors_total{code=\"4200\"} 0
+reverb_errors_total{code=\"4201\"} 0
+reverb_errors_total{code=\"4301\"} 0
+# HELP reverb_rate_limited_total The messages the server has refused from connections over their rate limit.
+# TYPE reverb_rate_limited_total counter
+reverb_rate_limited_total 0
+"
+    );
+}
+
+#[tokio::test]
+async fn closes_a_connection_over_a_rate_limit_that_terminates() {
+    let (lines, _guard) = Lines::capture();
+    let server = Server::start(|app| {
+        app.rate_limit = Some(RateLimit {
+            max_attempts: 1,
+            decay: Duration::from_secs(60).into(),
+            terminate: true,
+        });
+    })
+    .await;
+    let mut browser = server.browser().await;
+    browser.subscribe("orders", None).await;
+
+    browser.send(json!({ "event": "pusher:ping" })).await;
+    assert_eq!(browser.receive().await["data"]["code"], 4301);
+    browser.closed().await;
+
+    assert_eq!(lines.logged("Connection closed")[0]["fields"]["reason"], "rate_limited");
+    let (_, metrics) = server.metrics().await;
+    assert!(metrics.contains("reverb_rate_limited_total 1\n"), "{metrics}");
+    assert!(
+        metrics.contains("reverb_connections_closed_total{reason=\"rate_limited\"} 1\n"),
+        "{metrics}"
+    );
+}
+
+#[tokio::test]
+async fn closes_a_connection_that_stops_reading_once_its_queue_fills() {
+    let (lines, _guard) = Lines::capture();
+    let server = Server::start(|_| {}).await;
+    let mut browser = server.browser().await;
+    browser.subscribe("orders", None).await;
+
+    // The connection's task doesn't run between these, so its queue only fills...
+    for _ in 0..=OUTBOX_CAPACITY {
+        server
+            .publish(json!({ "name": "Tick", "channel": "orders", "data": "{}" }))
+            .await;
+    }
+    browser.closed().await;
+
+    let closed = &lines.logged("Connection closed")[0];
+    assert_eq!(
+        (&closed["level"], &closed["fields"]["reason"]),
+        (&json!("WARN"), &json!("slow"))
+    );
+    let (_, metrics) = server.metrics().await;
+    assert!(
+        metrics.contains("reverb_connections_closed_total{reason=\"slow\"} 1\n"),
+        "{metrics}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn prunes_a_connection_that_doesnt_answer_its_ping() {
+    let (lines, _guard) = Lines::capture();
+    let server = Server::start(|app| app.ping_interval = Duration::from_secs(1).into()).await;
+    let mut browser = server.browser().await;
+
+    assert_eq!(browser.receive().await["event"], "pusher:ping");
+    assert_eq!(browser.receive().await["data"]["code"], 4201);
+    browser.closed().await;
+
+    assert_eq!(lines.logged("Connection closed")[0]["fields"]["reason"], "pruned");
+    let (_, metrics) = server.metrics().await;
+    assert!(
+        metrics.contains("reverb_connections_closed_total{reason=\"pruned\"} 1\n"),
+        "{metrics}"
+    );
+    assert!(metrics.contains("reverb_errors_total{code=\"4201\"} 1\n"), "{metrics}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn closes_a_connection_whose_write_times_out() {
+    let (lines, _guard) = Lines::capture();
+    let server = Server::start(|_| {}).await;
+    let mut stalled = server.stalled_browser().await;
+    stalled.subscribe("orders", None).await;
+
+    // More than the stalled browser's socket takes, so the server's write to it has to wait...
+    let data = "x".repeat(9000);
+    for _ in 0..OUTBOX_CAPACITY - 1 {
+        server
+            .publish(json!({ "name": "Tick", "channel": "orders", "data": data }))
+            .await;
+    }
+    tokio::time::sleep(WRITE_TIMEOUT * 2).await;
+
+    let closed = &lines.logged("Connection closed")[0];
+    assert_eq!(
+        (&closed["level"], &closed["fields"]["reason"]),
+        (&json!("WARN"), &json!("write_timeout"))
+    );
+    let (_, metrics) = server.metrics().await;
+    assert!(
+        metrics.contains("reverb_connections_closed_total{reason=\"write_timeout\"} 1\n"),
+        "{metrics}"
+    );
+}
+
+#[tokio::test]
+async fn serves_metrics_on_their_own_address_until_the_server_stops() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let (lines, _guard) = Lines::capture();
+    let settings = Reverb {
+        apps: vec![Settings::new("app", "key", SECRET)],
+        ..Reverb::default()
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let metrics = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let metrics_address = metrics.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let stopped = async {
+            let _ = stopped.await;
+        };
+
+        super::serve(listener, &settings, None, Some(metrics), Log::default(), stopped).await
+    });
+    let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}/app/key?protocol=7"))
+        .await
+        .unwrap();
+    let mut browser = Browser {
+        socket,
+        id: String::new(),
+    };
+    browser.receive().await;
+
+    let get = async |address| {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        stream
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+
+        response
+    };
+    let response = get(metrics_address).await;
+    assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+    assert!(response.contains("\nreverb_connections 1\n"), "{response}");
+    assert!(get(address).await.starts_with("HTTP/1.1 404"));
+
+    stop.send(()).unwrap();
+    browser.closed().await;
+    server.await.unwrap().unwrap();
+    assert!(TcpStream::connect(metrics_address).await.is_err());
+
+    let started = &lines.logged("Reverb server started")[0];
+    assert_eq!(
+        (&started["level"], &started["fields"]["address"]),
+        (&json!("INFO"), &json!(address.to_string()))
+    );
+    assert_eq!(lines.logged("Connection closed")[0]["fields"]["reason"], "stopped");
+    assert_eq!(lines.logged("Reverb server stopped").len(), 1);
 }

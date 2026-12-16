@@ -2984,6 +2984,8 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite",
  "tower",
+ "tracing",
+ "tracing-subscriber",
  "url",
 ]
 

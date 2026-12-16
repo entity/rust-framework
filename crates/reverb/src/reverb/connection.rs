@@ -1,7 +1,7 @@
 //! A browser's WebSocket connection, from the upgrade until it closes.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
@@ -15,11 +15,11 @@ use tokio::time::{Instant, sleep_until, timeout};
 use super::app::{App, Session};
 use super::frame::{self, Frame, PusherError};
 use super::message::Message;
-use super::{Activity, Shared};
+use super::{Activity, Log, Reason, Shared};
 use crate::config::reverb::RateLimit;
 
 /// How many messages may wait for a connection before the server closes it as too slow.
-const OUTBOX_CAPACITY: usize = 1024;
+pub(super) const OUTBOX_CAPACITY: usize = 1024;
 
 /// How many waiting messages the server writes to a connection before flushing them.
 const WRITE_BATCH: usize = 64;
@@ -29,7 +29,7 @@ const WRITE_BATCH: usize = 64;
 const BUFFER_SIZE: usize = 4 * 1024;
 
 /// How long one write to a connection may take before the server closes it.
-const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The largest message accepted from a connection whose application key is unknown, which only
 /// waits to be told so.
@@ -59,13 +59,14 @@ pub(super) async fn upgrade(
         .on_upgrade(move |socket| async move {
             match app {
                 Some(app) => Connection::open(socket, app, origin.as_deref(), &shared).await,
-                None => refuse(socket, PusherError::UnknownApplication).await,
+                None => refuse(socket, PusherError::UnknownApplication, &shared.log).await,
             }
         })
 }
 
 /// Tells the browser why the server won't serve it, then closes the connection.
-async fn refuse(mut socket: WebSocket, error: PusherError) {
+async fn refuse(mut socket: WebSocket, error: PusherError, log: &Log) {
+    log.record(Activity::Refused { error });
     let _ = timeout(WRITE_TIMEOUT, socket.send(WsMessage::Text(error.frame()))).await;
     let _ = timeout(WRITE_TIMEOUT, socket.send(WsMessage::Close(None))).await;
 }
@@ -74,7 +75,15 @@ async fn refuse(mut socket: WebSocket, error: PusherError) {
 #[derive(Clone, Debug)]
 pub(super) struct Outbox {
     sender: mpsc::Sender<Frame>,
-    closer: Arc<Notify>,
+    closer: Arc<Closer>,
+}
+
+/// What asks a connection to close.
+#[derive(Debug, Default)]
+struct Closer {
+    asked: Notify,
+    /// Whether the connection's queue filled, so it closes as too slow.
+    slow: AtomicBool,
 }
 
 impl Outbox {
@@ -82,7 +91,7 @@ impl Outbox {
         let (sender, receiver) = mpsc::channel(OUTBOX_CAPACITY);
         let outbox = Self {
             sender,
-            closer: Arc::new(Notify::new()),
+            closer: Arc::default(),
         };
 
         (outbox, receiver)
@@ -92,13 +101,14 @@ impl Outbox {
     /// server closes it rather than buffer without limit.
     pub(super) fn send(&self, frame: Frame) {
         if let Err(mpsc::error::TrySendError::Full(_)) = self.sender.try_send(frame) {
+            self.closer.slow.store(true, Ordering::Relaxed);
             self.close();
         }
     }
 
     /// Asks the connection to close, after writing the messages already queued.
     pub(super) fn close(&self) {
-        self.closer.notify_one();
+        self.closer.asked.notify_one();
     }
 }
 
@@ -161,19 +171,11 @@ struct Connection {
     rate: Option<Window>,
 }
 
-/// Why a connection's loop ended.
-enum Closing {
-    /// The browser closed the connection, or it failed.
-    Gone,
-    /// The server is closing the connection.
-    Server,
-}
-
 impl Connection {
     async fn open(socket: WebSocket, app: Arc<App>, origin: Option<&str>, shared: &Shared) {
         let shutdown = shared.shutdown.subscribe();
         if !allows(&app.settings.allowed_origins, origin) {
-            refuse(socket, PusherError::OriginNotAllowed).await;
+            refuse(socket, PusherError::OriginNotAllowed, &app.log).await;
             return;
         }
 
@@ -182,7 +184,7 @@ impl Connection {
         let session = match app.open(outbox) {
             Ok(session) => session,
             Err(error) => {
-                refuse(socket, error).await;
+                refuse(socket, error, &app.log).await;
                 return;
             }
         };
@@ -197,52 +199,55 @@ impl Connection {
         connection.run(inbox, &closer, shutdown).await;
     }
 
-    async fn run(&mut self, mut inbox: mpsc::Receiver<Frame>, closer: &Notify, mut shutdown: watch::Receiver<bool>) {
+    async fn run(&mut self, mut inbox: mpsc::Receiver<Frame>, closer: &Closer, mut shutdown: watch::Receiver<bool>) {
         // Each wait outlives the loop's iterations, so a message doesn't register new ones...
         let stopped = async move {
             let _ = shutdown.wait_for(|stopped| *stopped).await;
         };
-        let closed = closer.notified();
+        let closed = closer.asked.notified();
         let check = sleep_until(self.liveness.deadline);
         tokio::pin!(stopped, closed, check);
 
-        let closing = loop {
+        let reason = loop {
             tokio::select! {
-                () = &mut stopped => break Closing::Server,
-                () = &mut closed => break Closing::Server,
+                () = &mut stopped => break Reason::Stopped,
+                () = &mut closed => {
+                    break if closer.slow.load(Ordering::Relaxed) { Reason::Slow } else { Reason::Terminated };
+                }
                 Some(frame) = inbox.recv() => {
-                    if !self.deliver(frame, &mut inbox).await {
-                        break Closing::Gone;
+                    if let Err(reason) = self.deliver(frame, &mut inbox).await {
+                        break reason;
                     }
                 }
                 received = self.socket.recv() => match received {
                     Some(Ok(message)) => {
-                        if let Some(closing) = self.receive(message) {
-                            break closing;
+                        if let Some(reason) = self.receive(message) {
+                            break reason;
                         }
                     }
-                    Some(Err(_)) | None => break Closing::Gone,
+                    Some(Err(_)) | None => break Reason::Client,
                 },
                 () = &mut check => {
                     // Activity since the timer started moved the deadline...
                     if Instant::now() >= self.liveness.deadline
-                        && let Some(closing) = self.check_liveness().await
+                        && let Some(reason) = self.check_liveness().await
                     {
-                        break closing;
+                        break reason;
                     }
                     check.as_mut().reset(self.liveness.deadline);
                 }
             }
         };
 
-        if let Closing::Server = closing {
+        self.session.close(reason);
+        if reason.by_server() {
             // Send what's already queued, such as an error that explains the close...
             while let Ok(frame) = inbox.try_recv() {
-                if !self.deliver(frame, &mut inbox).await {
+                if self.deliver(frame, &mut inbox).await.is_err() {
                     return;
                 }
             }
-            self.write(WsMessage::Close(None)).await;
+            let _ = self.write(WsMessage::Close(None)).await;
         }
     }
 
@@ -252,35 +257,53 @@ impl Connection {
     /// While many connections write at once, they take turns, as [`Writers`] describes. A
     /// connection whose socket can't take the whole batch at once gives up its turn and finishes
     /// writing without it, so a slow connection never holds up the others.
-    async fn deliver(&mut self, frame: Frame, inbox: &mut mpsc::Receiver<Frame>) -> bool {
+    ///
+    /// Fails with why the connection must close, when the messages can't be written.
+    async fn deliver(&mut self, frame: Frame, inbox: &mut mpsc::Receiver<Frame>) -> Result<(), Reason> {
         let delivery = self.writers.start().await;
         let socket = &mut self.socket;
         let write = async {
+            let mut messages = 1;
             socket.feed(WsMessage::Text(frame)).await?;
             for _ in 1..WRITE_BATCH {
                 let Ok(frame) = inbox.try_recv() else {
                     break;
                 };
                 socket.feed(WsMessage::Text(frame)).await?;
+                messages += 1;
             }
+            socket.flush().await?;
 
-            socket.flush().await
+            Ok(messages)
         };
         let mut write = std::pin::pin!(timeout(WRITE_TIMEOUT, write));
-        if let Some(written) = write.as_mut().now_or_never() {
-            return matches!(written, Ok(Ok(())));
-        }
-        drop(delivery);
+        let written = match write.as_mut().now_or_never() {
+            Some(written) => written,
+            None => {
+                drop(delivery);
+                write.await
+            }
+        };
+        self.session.app().log.sent(written_in_time(written)?);
 
-        matches!(write.await, Ok(Ok(())))
+        Ok(())
     }
 
-    async fn write(&mut self, message: WsMessage) -> bool {
-        matches!(timeout(WRITE_TIMEOUT, self.socket.send(message)).await, Ok(Ok(())))
+    async fn write(&mut self, message: WsMessage) -> Result<(), Reason> {
+        written_in_time(timeout(WRITE_TIMEOUT, self.socket.send(message)).await)
+    }
+
+    /// Tells the browser about `error`, and reports it.
+    fn fail(&self, error: PusherError) {
+        self.session.app().log.record(Activity::Failed {
+            socket: self.session.id(),
+            error,
+        });
+        self.session.send(error.frame());
     }
 
     /// Handles one message from the browser. Returns why the connection must close, if it must.
-    fn receive(&mut self, message: WsMessage) -> Option<Closing> {
+    fn receive(&mut self, message: WsMessage) -> Option<Reason> {
         let now = Instant::now();
         match message {
             WsMessage::Text(text) => self.receive_text(text.as_bytes(), now),
@@ -289,25 +312,22 @@ impl Connection {
                 self.liveness.touch(now, true);
                 None
             }
-            WsMessage::Close(_) => Some(Closing::Gone),
+            WsMessage::Close(_) => Some(Reason::Client),
         }
     }
 
-    fn receive_text(&mut self, text: &[u8], now: Instant) -> Option<Closing> {
+    fn receive_text(&mut self, text: &[u8], now: Instant) -> Option<Reason> {
         self.liveness.touch(now, false);
+        self.session.app().log.received(self.session.id());
         if let Some(window) = &mut self.rate
             && !window.allows(now)
         {
             let terminate = window.limit.terminate;
-            self.session.send(PusherError::RateLimited.frame());
-            return terminate.then_some(Closing::Server);
+            self.fail(PusherError::RateLimited);
+            return terminate.then_some(Reason::RateLimited);
         }
         if let Err(error) = Message::parse(text).and_then(|message| self.handle(message)) {
-            self.session.app().log.record(|| Activity::Failed {
-                socket: self.session.id().clone(),
-                error,
-            });
-            self.session.send(error.frame());
+            self.fail(error);
         }
 
         None
@@ -331,19 +351,28 @@ impl Connection {
 
     /// Pings a connection that has been silent for the ping interval, and closes one that stays
     /// silent for as long again.
-    async fn check_liveness(&mut self) -> Option<Closing> {
+    async fn check_liveness(&mut self) -> Option<Reason> {
         if self.liveness.pinged {
-            self.session.send(PusherError::PongNotReceived.frame());
-            return Some(Closing::Server);
+            self.fail(PusherError::PongNotReceived);
+            return Some(Reason::Pruned);
         }
 
         self.liveness.pinged();
         if self.liveness.control_frames {
-            return (!self.write(WsMessage::Ping(Default::default())).await).then_some(Closing::Gone);
+            return self.write(WsMessage::Ping(Default::default())).await.err();
         }
         self.session.send(frame::ping());
 
         None
+    }
+}
+
+/// What a write that had [`WRITE_TIMEOUT`] to finish returned, or why its connection must close.
+fn written_in_time<T>(written: Result<Result<T, axum::Error>, tokio::time::error::Elapsed>) -> Result<T, Reason> {
+    match written {
+        Ok(Ok(written)) => Ok(written),
+        Ok(Err(_)) => Err(Reason::Client),
+        Err(_) => Err(Reason::WriteTimeout),
     }
 }
 

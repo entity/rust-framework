@@ -58,6 +58,18 @@ pub(super) enum Kind {
     Presence,
 }
 
+impl Kind {
+    pub(super) const ALL: [Self; 3] = [Self::Public, Self::Private, Self::Presence];
+
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::Private => "private",
+            Self::Presence => "presence",
+        }
+    }
+}
+
 /// Whether a channel replays its latest event to new subscribers.
 #[derive(Debug)]
 enum Cache {
