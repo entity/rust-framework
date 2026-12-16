@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::{Map, Value, json};
 
-use super::channel::{Channel, Info, Kind, Node, SocketId, Subscriber, vacant_info};
+use super::channel::{Channel, Info, Kind, Node, SocketId, Subscriber, user_key, vacant_info};
 use super::cluster::{Answer, Question};
 use super::connection::Outbox;
 use super::frame::{self, Frame, PusherError};
@@ -49,6 +49,10 @@ pub(super) struct App {
     /// The channels with subscribers, by name. A channel's lock is only ever taken after its
     /// shard's, or with no shard locked.
     channels: Shards<String, SharedChannel>,
+    /// The connections that are subscribed with a user ID, by that user, each with how many of
+    /// its subscriptions name the user. Closing a user's connections looks them up here, rather
+    /// than in every channel.
+    users: Shards<String, HashMap<SocketId, (Outbox, usize)>>,
     /// How many connections are open.
     connections: AtomicUsize,
     /// How many connections are subscribed to at least one channel.
@@ -69,6 +73,7 @@ impl App {
             settings,
             node,
             channels: Shards::new(),
+            users: Shards::new(),
             connections: AtomicUsize::new(0),
             subscribed: AtomicUsize::new(0),
             elsewhere: AtomicUsize::new(0),
@@ -570,7 +575,41 @@ impl App {
 
     /// Closes every connection on this server that's subscribed as the user `user_id`.
     pub(super) fn close_user(&self, user_id: &str) {
-        self.channels.for_each(|_, channel| lock(channel).close_user(user_id));
+        if let Some(connections) = self.users.lock(user_id).get(user_id) {
+            for (outbox, _) in connections.values() {
+                outbox.close();
+            }
+        }
+    }
+
+    /// Notes that the connection `socket` has a subscription as the user `user`.
+    fn follow(&self, user: &Value, socket: &SocketId, outbox: &Outbox) {
+        let user = user_key(user);
+        let mut users = self.users.lock(&user);
+        let connection = users
+            .entry(user)
+            .or_default()
+            .entry(socket.clone())
+            .or_insert_with(|| (outbox.clone(), 0));
+        connection.1 += 1;
+    }
+
+    /// Notes that the connection `socket` lost a subscription as the user `user`.
+    fn unfollow(&self, user: &Value, socket: &SocketId) {
+        let user = user_key(user);
+        let mut users = self.users.lock(&user);
+        let Some(connections) = users.get_mut(&user) else {
+            return;
+        };
+        if let Some(connection) = connections.get_mut(socket) {
+            connection.1 -= 1;
+            if connection.1 == 0 {
+                connections.remove(socket);
+            }
+        }
+        if connections.is_empty() {
+            users.remove(&user);
+        }
     }
 }
 
@@ -718,7 +757,15 @@ impl Session {
             socket: &self.id,
             channel: &name,
         });
-        self.channels.insert(name, Membership { channel, user_id });
+        if let Some(user) = &user_id {
+            self.app.follow(user, &self.id, &self.outbox);
+        }
+        if let Some(Membership {
+            user_id: Some(user), ..
+        }) = self.channels.insert(name, Membership { channel, user_id })
+        {
+            self.app.unfollow(&user, &self.id);
+        }
 
         Ok(())
     }
@@ -728,6 +775,9 @@ impl Session {
             return;
         };
         self.app.leave(&self.id, name, &membership.channel);
+        if let Some(user) = &membership.user_id {
+            self.app.unfollow(user, &self.id);
+        }
         if self.channels.is_empty() {
             self.app.subscribed.fetch_sub(1, Ordering::Relaxed);
         }
@@ -746,6 +796,13 @@ impl Session {
             mut message,
         } = event;
         let membership = self.channels.get(&name);
+        if self.app.settings.client_events == ClientEvents::None {
+            return Err(PusherError::ClientEventsDisabled);
+        }
+        // Anyone may subscribe to a public channel, so nobody may send its subscribers events, as on Pusher...
+        if Channel::kind_of(&name) == Kind::Public {
+            return Err(PusherError::PublicClientEvent);
+        }
         let message = match self.app.settings.client_events {
             ClientEvents::None => return Err(PusherError::ClientEventsDisabled),
             ClientEvents::All => message,
@@ -765,7 +822,7 @@ impl Session {
         };
 
         if let Some(relay) = &self.app.relay {
-            relay.send(
+            relay.whisper(
                 &self.app,
                 Envelope::whisper(&self.app, &name, message, self.id.as_str()),
             );
@@ -803,6 +860,9 @@ impl Drop for Session {
         }
         for (name, membership) in self.channels.drain() {
             self.app.leave(&self.id, &name, &membership.channel);
+            if let Some(user) = &membership.user_id {
+                self.app.unfollow(user, &self.id);
+            }
         }
         self.app.connections.fetch_sub(1, Ordering::Relaxed);
 
@@ -848,6 +908,64 @@ mod tests {
         app.with("orders", |channel| {
             assert!(channel.user_ids().is_empty());
         });
+    }
+
+    #[tokio::test]
+    async fn closes_a_users_connections_without_looking_through_the_channels() {
+        let app = Arc::new(App::new(
+            Settings::new("app", "key", "secret"),
+            Arc::new(Node::new()),
+            Log::default(),
+        ));
+        let open = |channels: &[&str], user: u64| {
+            let (outbox, inbox) = Outbox::new();
+            let mut session = app.open(outbox.clone()).unwrap();
+            let member = format!(r#"{{"user_id":{user}}}"#);
+            for channel in channels {
+                let signature = hmac::sign(b"secret", [session.id().as_str(), ":", channel, ":", &member]);
+                session
+                    .subscribe(Subscription {
+                        channel: (*channel).to_owned(),
+                        auth: Some(format!("key:{signature}")),
+                        channel_data: Some(member.clone()),
+                    })
+                    .unwrap();
+            }
+
+            (session, outbox, inbox)
+        };
+        let asked = |outbox: &Outbox| futures_util::FutureExt::now_or_never(outbox.closing()).is_some();
+        let (mut tab, tab_outbox, _tab_inbox) = open(&["presence-room", "private-user.7"], 7);
+        let (phone, phone_outbox, _phone_inbox) = open(&["presence-room"], 7);
+        let (other, other_outbox, _other_inbox) = open(&["presence-room"], 8);
+        // Channels the user isn't on, which closing the user's connections never looks at...
+        let bystanders: Vec<_> = (0..200)
+            .map(|room| {
+                let mut session = app.open(Outbox::new().0).unwrap();
+                session.subscribe(subscription(&format!("room-{room}"))).unwrap();
+                session
+            })
+            .collect();
+        assert_eq!(app.users.lock("7").get("7").map(HashMap::len), Some(2));
+
+        app.close_user("7");
+        assert!(asked(&tab_outbox) && asked(&phone_outbox));
+        assert!(!asked(&other_outbox));
+
+        // A connection is the user's for as long as one of its subscriptions names them...
+        tab.unsubscribe("presence-room");
+        app.close_user("7");
+        assert!(asked(&tab_outbox) && asked(&phone_outbox));
+        tab.unsubscribe("private-user.7");
+        drop(phone);
+        assert!(app.users.lock("7").get("7").is_none());
+        app.close_user("7");
+        assert!(!asked(&tab_outbox) && !asked(&phone_outbox));
+
+        drop((tab, other, bystanders));
+        let mut users = 0;
+        app.users.for_each(|_, _| users += 1);
+        assert_eq!(users, 0);
     }
 
     #[test]

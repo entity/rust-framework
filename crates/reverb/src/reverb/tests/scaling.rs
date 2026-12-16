@@ -838,13 +838,13 @@ async fn a_client_event_reaches_its_own_channel_only_whatever_it_says() {
     let first = Server::scaled(accepting, Some(scaling(&redis(), &channel))).await;
     first.subscribed(true).await;
     let second = Server::node(&redis(), &channel).await;
-    let mut whisperer = first.subscriber("orders", None).await;
-    let mut far = second.subscriber("orders", None).await;
+    let mut whisperer = first.subscriber("private-orders", None).await;
+    let mut far = second.subscriber("private-orders", None).await;
     far.subscribe("news", None).await;
 
     // A browser can't name more channels for its event, nor make the servers drop it...
-    let spread = json!({ "event": "client-typing", "channel": "orders", "channels": ["news", "orders"], "data": {} });
-    let broken = json!({ "event": "client-typing", "channel": "orders", "channels": 5, "data": {} });
+    let spread = json!({ "event": "client-typing", "channel": "private-orders", "channels": ["news", "private-orders"], "data": {} });
+    let broken = json!({ "event": "client-typing", "channel": "private-orders", "channels": 5, "data": {} });
     whisperer.send(spread.clone()).await;
     whisperer.send(broken.clone()).await;
 

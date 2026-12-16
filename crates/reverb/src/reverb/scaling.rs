@@ -51,11 +51,17 @@ use super::{TARGET, frame};
 
 /// How many messages may wait to be published. A server that can't publish for a while delivers
 /// further messages to its own connections only.
-const QUEUE_CAPACITY: usize = 8192;
+pub(super) const QUEUE_CAPACITY: usize = 8192;
 
 /// How many questions may wait to be published. Past that, the HTTP API reports what the server
 /// itself knows.
 const QUESTION_CAPACITY: usize = 256;
+
+/// How many client events may wait to be published. They wait apart from the events applications
+/// publish and the members who join and leave, so a connection that floods a channel with client
+/// events never takes those messages' room. Past that, a client event reaches this server's
+/// connections only.
+pub(super) const WHISPER_CAPACITY: usize = 1024;
 
 /// A message the servers of a cluster send each other, as JSON such as
 /// `{"type":"message","app_id":"my-app","channels":["orders"],"payload":{"event":"OrderShipped","data":"{}"}}`.
@@ -317,6 +323,7 @@ pub(super) struct Asked {
 #[derive(Clone, Debug)]
 pub(super) struct Relay {
     messages: mpsc::Sender<Envelope>,
+    whispers: mpsc::Sender<Envelope>,
     questions: mpsc::Sender<Asked>,
     inquiries: Arc<Inquiries>,
     /// How long the server waits for the cluster's answers to a question.
@@ -333,6 +340,7 @@ pub(super) struct Relay {
 )]
 pub(super) struct Queued {
     messages: mpsc::Receiver<Envelope>,
+    whispers: mpsc::Receiver<Envelope>,
     questions: mpsc::Receiver<Asked>,
     inquiries: Arc<Inquiries>,
     state: Arc<State>,
@@ -355,11 +363,13 @@ impl Relay {
     /// A relay whose questions wait for their answers for at most `timeout`.
     pub(super) fn new(timeout: Duration) -> (Self, Queued) {
         let (messages, queued) = mpsc::channel(QUEUE_CAPACITY);
+        let (whispers, whispered) = mpsc::channel(WHISPER_CAPACITY);
         let (questions, asked) = mpsc::channel(QUESTION_CAPACITY);
         let inquiries = Arc::new(Inquiries::new());
         let (state, ops) = State::new();
         let relay = Self {
             messages,
+            whispers,
             questions,
             inquiries: Arc::clone(&inquiries),
             timeout,
@@ -370,6 +380,7 @@ impl Relay {
             relay,
             Queued {
                 messages: queued,
+                whispers: whispered,
                 questions: asked,
                 inquiries,
                 state,
@@ -458,6 +469,16 @@ impl Relay {
         Some(Refused(refused.into_inner()))
     }
 
+    /// Queues the client event `envelope` for every server, apart from the server's other
+    /// messages. When client events arrive faster than the server publishes them, only this
+    /// server's connections to `app` receive it.
+    pub(super) fn whisper(&self, app: &App, envelope: Envelope) {
+        if let Err(refused) = self.whispers.try_send(envelope) {
+            app.log.scaling(|scaling| scaling.failed(1));
+            Refused(refused.into_inner()).deliver(app);
+        }
+    }
+
     /// Queues `envelope` for every server. When the queue is full, only this server's connections
     /// to `app` receive it, ahead of the messages that are waiting.
     pub(super) fn send(&self, app: &App, envelope: Envelope) {
@@ -521,7 +542,7 @@ mod redis {
     use std::collections::VecDeque;
     use std::hash::{Hash as _, Hasher as _};
     use std::ops::RangeInclusive;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
     use std::time::Duration;
 
@@ -543,6 +564,9 @@ mod redis {
 
     /// How many messages the server publishes in one round trip.
     const BATCH: usize = 128;
+
+    /// How many client events the server publishes along with each batch of its other messages.
+    const WHISPER_BATCH: usize = 32;
 
     /// How long the server waits before it subscribes again, at first and at most.
     const FIRST_DELAY: Duration = Duration::from_millis(100);
@@ -604,6 +628,9 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
     struct Echoes {
         /// How every message this server publishes ends, up to its sequence number.
         marker: Vec<u8>,
+        /// The highest sequence number the server has given a message. A message that claims a
+        /// higher one isn't the server's own, whatever it says.
+        assigned: AtomicU64,
         state: Mutex<EchoState>,
     }
 
@@ -619,6 +646,7 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
         fn new(node: u64) -> Self {
             Self {
                 marker: format!(r#""node":{node},"sequence":"#).into_bytes(),
+                assigned: AtomicU64::new(0),
                 state: Mutex::default(),
             }
         }
@@ -637,6 +665,10 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
         /// Notes that the server's message `sequence` came back from Redis. Returns whether the
         /// server still has to deliver it, which it doesn't when it already did so itself.
         fn returned(&self, sequence: u64) -> bool {
+            // Anyone who can publish on the channel can claim to be this server...
+            if sequence > self.assigned.load(Ordering::Relaxed) {
+                return true;
+            }
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if state.delivered.iter().any(|delivered| delivered.contains(&sequence)) {
                 return false;
@@ -651,7 +683,7 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
         /// already, and the rest are ignored if they come back later.
         fn failed(&self, sequences: RangeInclusive<u64>) -> u64 {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let first = (*sequences.start()).max(state.returned + 1);
+            let first = (*sequences.start()).max(state.returned.saturating_add(1));
             if first <= *sequences.end() {
                 if state.delivered.len() == REMEMBERED_FAILURES {
                     state.delivered.pop_front();
@@ -758,7 +790,10 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
                 Arc::clone(shared),
                 self.connection.clone(),
                 self.channel.clone(),
-                queued.messages,
+                Outgoing {
+                    messages: queued.messages,
+                    whispers: queued.whispers,
+                },
                 Arc::clone(&echoes),
                 Arc::clone(&store),
                 Arc::clone(&flushed),
@@ -845,6 +880,12 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
         }
     }
 
+    /// What waits to be published: the server's messages, and apart from them its client events.
+    struct Outgoing {
+        messages: mpsc::Receiver<Envelope>,
+        whispers: mpsc::Receiver<Envelope>,
+    }
+
     /// Records whether the server is subscribed to the scaling channel.
     fn connected(shared: &Shared, connected: bool) {
         shared.subscribed.send_replace(Some(connected));
@@ -865,11 +906,15 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
         shared: Arc<Shared>,
         connection: Connection,
         channel: String,
-        mut queued: mpsc::Receiver<Envelope>,
+        outgoing: Outgoing,
         echoes: Arc<Echoes>,
         store: Arc<Store>,
         flushed: Arc<AtomicUsize>,
     ) {
+        let Outgoing {
+            messages: mut queued,
+            mut whispers,
+        } = outgoing;
         let mut shutdown = shared.shutdown.subscribe();
         let mut subscription = shared.subscribed.subscribe();
         let mut batch = Vec::with_capacity(BATCH);
@@ -882,7 +927,7 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
         loop {
             if stopping {
                 while batch.len() < BATCH
-                    && let Ok(envelope) = queued.try_recv()
+                    && let Ok(envelope) = queued.try_recv().or_else(|_| whispers.try_recv())
                 {
                     batch.push(envelope);
                 }
@@ -898,6 +943,17 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
                     received = queued.recv_many(&mut batch, BATCH) => if received == 0 {
                         return;
                     },
+                    whisper = whispers.recv() => match whisper {
+                        Some(whisper) => batch.push(whisper),
+                        None => return,
+                    },
+                }
+                // Client events go along a few at a time, so a flood of them holds nothing else up...
+                for _ in 0..WHISPER_BATCH {
+                    match whispers.try_recv() {
+                        Ok(whisper) => batch.push(whisper),
+                        Err(_) => break,
+                    }
                 }
             }
 
@@ -909,6 +965,9 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
                 let _ = connection.command::<String>("PING").await;
             }
             let sequences = next..=next + batch.len() as u64 - 1;
+            if subscribed {
+                echoes.assigned.store(*sequences.end(), Ordering::Relaxed);
+            }
             let mut pipeline = ::redis::pipe();
             let mut remembers = false;
             for (envelope, sequence) in batch.iter().zip(sequences.clone()) {
@@ -935,7 +994,7 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
             // A failed publish may have reached Redis, and the messages that came back already are published...
             let returned = match (subscribed, published) {
                 (_, true) => batch.len(),
-                (true, false) => (echoes.failed(sequences.clone()) - sequences.start()) as usize,
+                (true, false) => ((echoes.failed(sequences.clone()) - sequences.start()) as usize).min(batch.len()),
                 (false, false) => 0,
             };
             shared.log.scaling(|scaling| scaling.published(returned));
@@ -1065,6 +1124,11 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
         queues: Vec<mpsc::Sender<(Arc<App>, Received)>>,
         /// Whether each task had no room for a message, and hasn't caught up since.
         overloaded: Vec<bool>,
+        /// How many client events wait for each task, which may be a quarter of its room at most.
+        /// A flood of client events so never has the server drop an application's event, or a
+        /// member who joined or left.
+        whispers: Vec<Arc<AtomicUsize>>,
+        whisper_room: usize,
     }
 
     impl Workers {
@@ -1073,17 +1137,24 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
         fn start(shared: &Arc<Shared>, backlog: usize) -> Self {
             let cpus = std::thread::available_parallelism().map_or(4, usize::from);
             let queues: Vec<_> = (0..(cpus / 2).clamp(1, MAX_WORKERS))
-                .map(|_| {
-                    let (queue, received) = mpsc::channel(backlog);
-                    tokio::spawn(deliver(Arc::clone(shared), received));
+                .map(|_| mpsc::channel(backlog))
+                .collect();
+            let whispers: Vec<_> = queues.iter().map(|_| Arc::new(AtomicUsize::new(0))).collect();
+            let queues = queues
+                .into_iter()
+                .zip(&whispers)
+                .map(|((queue, received), whispers)| {
+                    tokio::spawn(deliver(Arc::clone(shared), received, Arc::clone(whispers)));
 
                     queue
                 })
-                .collect();
+                .collect::<Vec<_>>();
 
             Self {
                 overloaded: vec![false; queues.len()],
                 queues,
+                whispers,
+                whisper_room: backlog / 4,
             }
         }
 
@@ -1124,6 +1195,11 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
             (envelope.app_id(), place).hash(&mut hasher);
             let task = (hasher.finish() % self.queues.len() as u64) as usize;
             let queue = &self.queues[task];
+            let whisper = matches!(envelope, Envelope::Whisper { .. });
+            if whisper && self.whispers[task].fetch_add(1, Ordering::Relaxed) >= self.whisper_room {
+                self.whispers[task].fetch_sub(1, Ordering::Relaxed);
+                return shared.log.scaling(|scaling| scaling.dropped(Dropped::Overloaded));
+            }
 
             shared.log.scaling(metrics::Scaling::waiting);
             match queue.try_send((Arc::clone(app), received)) {
@@ -1138,6 +1214,9 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
                     }
                 }
                 Err(refused) => {
+                    if whisper {
+                        self.whispers[task].fetch_sub(1, Ordering::Relaxed);
+                    }
                     shared.log.scaling(metrics::Scaling::delivered);
                     shared.log.scaling(|scaling| scaling.dropped(Dropped::Overloaded));
                     let (_, received) = refused.into_inner();
@@ -1165,7 +1244,11 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
 
     /// Delivers the messages `received` to this server's connections, in order, until the server
     /// stops.
-    async fn deliver(shared: Arc<Shared>, mut received: mpsc::Receiver<(Arc<App>, Received)>) {
+    async fn deliver(
+        shared: Arc<Shared>,
+        mut received: mpsc::Receiver<(Arc<App>, Received)>,
+        whispers: Arc<AtomicUsize>,
+    ) {
         let mut shutdown = shared.shutdown.subscribe();
 
         loop {
@@ -1177,6 +1260,9 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
                 },
             };
             shared.log.scaling(metrics::Scaling::delivered);
+            if matches!(message, Received::Whole(Envelope::Whisper { .. })) {
+                whispers.fetch_sub(1, Ordering::Relaxed);
+            }
             if let Err(reason) = message.deliver(&app) {
                 dropped(&shared, reason);
             }
@@ -1382,6 +1468,8 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
             let mut workers = Workers {
                 queues: vec![queue],
                 overloaded: vec![false],
+                whispers: vec![Arc::default()],
+                whisper_room: 1,
             };
             let receive = |workers: &mut Workers, message: &[u8]| {
                 super::receive(&shared, workers, &echoes, message);
@@ -1417,6 +1505,7 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
         #[test]
         fn delivers_its_own_messages_once_when_a_failed_publish_reached_redis_after_all() {
             let echoes = Echoes::new(42);
+            echoes.assigned.store(10, Ordering::Relaxed);
             let published = |sequence: u64| {
                 let message = Stamped {
                     envelope: &Envelope::Terminate {
@@ -1450,12 +1539,86 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
             assert!(!echoes.returned(4));
             assert!(echoes.returned(5));
 
+            // A message that claims a place the server hasn't reached isn't the server's own, and changes nothing...
+            assert!(echoes.returned(u64::MAX));
+            assert!(echoes.returned(1000));
+
             // A publish that came back whole leaves nothing to deliver...
             assert!(echoes.returned(6));
             assert_eq!(echoes.failed(6..=6), 7);
             // and one that never reached Redis is delivered whole...
             assert_eq!(echoes.failed(7..=9), 7);
             assert!(echoes.returned(10));
+        }
+
+        #[tokio::test]
+        async fn a_flood_of_client_events_takes_no_room_from_the_servers_other_messages() {
+            let log = Log::default().measured();
+            log.scaling(|scaling| scaling.connected(true));
+            let (relay, queued) = crate::reverb::scaling::Relay::new(Duration::ZERO);
+            let app = Arc::new(
+                App::new(
+                    Settings::new("app", "key", "secret"),
+                    Arc::new(Node::new()),
+                    log.clone(),
+                )
+                .relayed(Some(relay.clone())),
+            );
+            let shared = Shared::new(vec![Arc::clone(&app)], Writers::new(1, 0), log, Arc::new(Node::new()));
+            let metrics = || shared.log.metrics.as_ref().unwrap().render();
+            let whisper = || {
+                let mut payload = serde_json::Map::new();
+                payload.insert("event".into(), "client-typing".into());
+                Envelope::whisper(&app, "private-chat", payload, "1.2")
+            };
+
+            // A connection sends client events faster than the server publishes them. The ones it has no room for
+            // reach this server's connections only...
+            for _ in 0..crate::reverb::scaling::WHISPER_CAPACITY + 100 {
+                relay.whisper(&app, whisper());
+            }
+            assert!(
+                metrics().contains("\nreverb_scaling_publish_failures_total 100\n"),
+                "{}",
+                metrics()
+            );
+            // while the application's events and the members who join and leave have all of their own room...
+            let mut messages = queued.into_messages();
+            for _ in 0..crate::reverb::scaling::QUEUE_CAPACITY {
+                let event = Envelope::event(&app, "OrderShipped", "{}", &["orders".to_owned()], None);
+                assert!(relay.queue(&app, event).is_none());
+            }
+            assert!(matches!(messages.try_recv(), Ok(Envelope::Message { .. })));
+
+            // The server that receives them keeps a quarter of each task's room for client events at most...
+            let echoes = Echoes::new(shared.node.id());
+            let (queue, mut waiting) = mpsc::channel(8);
+            let mut workers = Workers {
+                queues: vec![queue],
+                overloaded: vec![false],
+                whispers: vec![Arc::default()],
+                whisper_room: 2,
+            };
+            let whispered = br#"{"type":"whisper","app_id":"app","channel":"private-chat","payload":{"event":"client-typing"},"socket_id":"1.2"}"#;
+            for _ in 0..50 {
+                receive(&shared, &mut workers, &echoes, whispered);
+            }
+            assert!(!workers.is_overloaded());
+            assert!(
+                metrics().contains("\nreverb_scaling_dropped_total{reason=\"overloaded\"} 48\n"),
+                "{}",
+                metrics()
+            );
+            // so the rest is there for everything else...
+            for _ in 0..6 {
+                receive(&shared, &mut workers, &echoes, &message("orders"));
+            }
+            assert!(!workers.is_overloaded());
+            let mut kinds = Vec::new();
+            while let Ok((_, Received::Whole(envelope))) = waiting.try_recv() {
+                kinds.push(matches!(envelope, Envelope::Whisper { .. }));
+            }
+            assert_eq!(kinds, [true, true, false, false, false, false, false, false]);
         }
 
         #[tokio::test]
@@ -1476,6 +1639,8 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
             let mut workers = Workers {
                 queues: vec![queue],
                 overloaded: vec![false],
+                whispers: vec![Arc::default()],
+                whisper_room: 1,
             };
 
             let event = br#"{"type":"message","app_id":"app","channels":["orders","news"],"payload":{"event":"Sent","data":"{}"},"socket_id":"1.2"}"#;
@@ -1540,6 +1705,8 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
             let mut workers = Workers {
                 queues: vec![queue],
                 overloaded: vec![false],
+                whispers: vec![Arc::default()],
+                whisper_room: 1,
             };
 
             let (outbox, _inbox) = crate::reverb::connection::Outbox::new();

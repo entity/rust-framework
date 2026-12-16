@@ -4,7 +4,6 @@ use std::borrow::Borrow;
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize, Serializer};
@@ -21,18 +20,18 @@ use super::state::Member;
 /// with a probability of about `2^-54`, so the IDs stay unique across a cluster without the
 /// servers agreeing on them, which they couldn't while Redis is unavailable. A server that
 /// restarts takes a new number, so it doesn't repeat an ID it handed out before.
+///
+/// The rest of an ID is random too. A socket ID keeps an event from its sender, so a browser that
+/// could work out another connection's ID could make that connection miss an event.
 #[derive(Debug)]
 pub(super) struct Node {
     id: u64,
-    /// The next socket ID's sequence number, which keeps the server's own IDs unique.
-    sequence: AtomicU64,
 }
 
 impl Node {
     pub(super) fn new() -> Self {
         Self {
             id: getrandom::u64().expect("the operating system provides random numbers"),
-            sequence: AtomicU64::new(1),
         }
     }
 
@@ -42,11 +41,12 @@ impl Node {
     }
 
     /// A new ID, in the `digits.digits` form that Pusher clients send back in `X-Socket-ID`: the
-    /// server's number, then a sequence number no other connection of this server has.
+    /// server's number, then a random 64-bit number, which nobody can guess from the IDs they
+    /// know. Two of a server's connections would share one with a probability of about `2^-64`.
     pub(super) fn socket_id(&self) -> SocketId {
-        let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
+        let random = getrandom::u64().expect("the operating system provides random numbers");
 
-        SocketId(format!("{}.{sequence}", self.id).into())
+        SocketId(format!("{}.{random}", self.id).into())
     }
 }
 
@@ -327,15 +327,6 @@ impl Channel {
         self.subscribers.len() - usize::from(skipped.is_some())
     }
 
-    /// Asks each connection subscribed as `user` to close.
-    pub(super) fn close_user(&self, user: &str) {
-        for subscriber in self.subscribers.values() {
-            if subscriber.user.as_deref() == Some(user) {
-                subscriber.outbox.close();
-            }
-        }
-    }
-
     /// Tells each subscriber to connect again, and asks its connection to close. Returns the
     /// connections it asked.
     #[cfg(feature = "redis")]
@@ -601,6 +592,28 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn socket_ids_cant_be_guessed_from_the_ones_before_them() {
+        let node = Node::new();
+        let ids: Vec<SocketId> = (0..256).map(|_| node.socket_id()).collect();
+        let parts = |id: &SocketId| {
+            let (server, connection) = id.as_str().split_once('.').unwrap();
+
+            (server.parse::<u64>().unwrap(), connection.parse::<u64>().unwrap())
+        };
+
+        // Pusher clients send an ID back as `digits.digits`, and each of a server's IDs starts with its number...
+        assert!(ids.iter().all(|id| parts(id).0 == node.id()));
+        assert_eq!(ids.iter().collect::<HashSet<_>>().len(), ids.len());
+        // No ID follows from the one before it, as a counter's would...
+        let steps: HashSet<u64> = ids
+            .windows(2)
+            .map(|pair| parts(&pair[1]).1.wrapping_sub(parts(&pair[0]).1))
+            .collect();
+        assert_eq!(steps.len(), ids.len() - 1);
+        assert!(ids.iter().any(|id| parts(id).1 > u64::from(u32::MAX)));
+    }
 
     fn subscribe(channel: &mut Channel, socket: &str, data: Value) -> bool {
         let Value::Object(data) = data else {

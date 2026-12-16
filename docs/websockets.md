@@ -164,6 +164,8 @@ When browsers send [client events](broadcasting.md#client-events) such as typing
 - `all`: Allows any open connection to send client events, even if it is not subscribed to the channel.
 - `none`: Disables client events and replies to each one with an error.
 
+Whatever the setting, Reverb only relays client events on private and presence channels, as Pusher does. Anyone may subscribe to a public channel without your application's approval, so a client event sent to one is answered with error `4301` and reaches nobody. Echo only offers `whisper` on private and presence channels. PHP Reverb relays client events on public channels too, so move such events to a private channel if you're switching from it.
+
 For example, to turn off client events for your local application, set the variable to `none` in `.env`:
 
 ```ini
@@ -181,6 +183,8 @@ REVERB_APP_RATE_LIMIT_MAX_ATTEMPTS=60
 REVERB_APP_RATE_LIMIT_DECAY_SECONDS=60
 REVERB_APP_RATE_LIMIT_TERMINATE=false
 ```
+
+Turn it on for any server that browsers you don't control can reach. Every message a browser sends counts: subscriptions, client events, and pings. Without a limit, one connection can subscribe and unsubscribe, or send client events, as fast as its network allows. With [scaling](#scaling) on, each of those also costs a round trip to Redis or a message to every server.
 
 Each window starts when a connection sends its first message and lasts for `REVERB_APP_RATE_LIMIT_DECAY_SECONDS` seconds (default `60`). Within that window, a connection may send up to `REVERB_APP_RATE_LIMIT_MAX_ATTEMPTS` messages (default `60`). When a connection exceeds the limit, Reverb replies with a rate-limit error and leaves the connection open by default. Set `REVERB_APP_RATE_LIMIT_TERMINATE=true` to close the connection instead.
 
@@ -235,9 +239,9 @@ With scaling on, the servers share:
 
 The events that one server publishes on a channel arrive in the order it published them, on every server. Events on different channels, and events published through different servers, arrive in no particular order. A presence channel's `member_added` and `member_removed` messages arrive on every server in the order the members joined and left, whichever servers they're connected to. When a user's only connection closes while another one opens, subscribers may receive `member_removed` followed by `member_added` for that user. They aren't left without the user, since the two messages arrive in that order.
 
-A server queues what it publishes, and publishes the queue in the background. When the queue is full, or a publish fails, the events concerned go straight to that server's own connections, where they can arrive ahead of events that are still waiting in the queue. A server that [stops](#how-a-server-stops) publishes what's still in its queue first.
+A server queues what it publishes, and publishes the queue in the background. When the queue is full, or a publish fails, the events concerned go straight to that server's own connections, where they can arrive ahead of events that are still waiting in the queue. Client events wait in a smaller queue of their own, and each server delivers no more than a set share of them at a time, so a browser that floods a channel with client events can't crowd out your application's events or the members who join and leave. The client events a server has no room for reach that server's own connections only, or are dropped by the server that receives them and counted under `reverb_scaling_dropped_total{reason="overloaded"}`. A client event and an application event on the same channel may arrive in either order. A server that [stops](#how-a-server-stops) publishes what's still in its queue first.
 
-Every server gives its connections socket IDs that start with a random 64-bit number the server picks when it starts, such as `11400714819323198485.42`. Two servers of a cluster therefore don't hand out the same socket ID, and the `socket_id` that keeps an event from its sender skips that one connection whichever server it's on. The servers don't need Redis to agree on these numbers.
+Every server gives its connections socket IDs that start with a random 64-bit number the server picks when it starts, followed by a random 64-bit number for the connection, such as `11400714819323198485.7265418300912657041`. Two servers of a cluster therefore don't hand out the same socket ID, and the `socket_id` that keeps an event from its sender skips that one connection whichever server it's on. The servers don't need Redis to agree on these numbers. A browser can't work out another connection's socket ID from its own, so it can't name one to make that connection miss an event.
 
 <a name="shared-state"></a>
 #### Shared state

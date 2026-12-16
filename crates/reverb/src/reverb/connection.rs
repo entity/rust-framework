@@ -122,7 +122,7 @@ impl Outbox {
     }
 
     /// Waits until the connection has been asked to close.
-    #[cfg(all(test, feature = "redis"))]
+    #[cfg(test)]
     pub(super) async fn closing(&self) {
         self.closer.asked.notified().await;
     }

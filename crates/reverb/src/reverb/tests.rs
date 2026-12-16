@@ -25,7 +25,7 @@ use super::channel::Node;
 use super::connection::{OUTBOX_CAPACITY, WRITE_TIMEOUT, Writers};
 use super::scaling::Redis;
 use super::{Log, Stop, TARGET, metrics};
-use crate::config::reverb::{App as Settings, RateLimit, Reverb};
+use crate::config::reverb::{App as Settings, ClientEvents, RateLimit, Reverb};
 use crate::crypt::hmac;
 
 const SECRET: &str = "secret";
@@ -516,6 +516,34 @@ async fn whispers_reach_other_members_with_the_senders_user_id() {
 }
 
 #[tokio::test]
+async fn nobody_sends_client_events_to_a_public_channel() {
+    for mode in [ClientEvents::Members, ClientEvents::All] {
+        let server = Server::start(|app| app.client_events = mode).await;
+        let mut sender = server.browser().await;
+        let mut visitor = server.browser().await;
+        sender.subscribe("orders", None).await;
+        visitor.subscribe("orders", None).await;
+        sender.subscribe("cache-prices", None).await;
+        sender.receive().await;
+
+        // Anyone may subscribe to a public channel, so its subscribers only hear from the application...
+        for channel in ["orders", "cache-prices"] {
+            sender
+                .send(json!({ "event": "client-typing", "channel": channel, "data": {} }))
+                .await;
+            assert_eq!(
+                sender.receive().await["data"],
+                json!({
+                    "code": 4301,
+                    "message": "Client events are only supported on private and presence channels.",
+                })
+            );
+        }
+        visitor.receives_nothing().await;
+    }
+}
+
+#[tokio::test]
 async fn cache_channels_replay_their_latest_event() {
     let server = Server::start(|_| {}).await;
     let mut early = server.browser().await;
@@ -890,10 +918,11 @@ async fn reports_metrics_in_the_prometheus_text_format() {
         .await;
     first.receive().await;
     second.receive().await;
-    first
-        .send(json!({ "event": "client-typing", "channel": "orders", "data": {} }))
+    second
+        .send(json!({ "event": "client-typing", "channel": "private-orders.1", "data": {} }))
         .await;
-    second.receive().await;
+    first.send(json!({ "event": "pusher:ping" })).await;
+    first.receive().await;
     second.socket.close(None).await.unwrap();
     second.closed().await;
 
@@ -926,7 +955,7 @@ reverb_connections_closed_total{reason=\"write_timeout\"} 0
 reverb_connections_closed_total{reason=\"out_of_sync\"} 0
 # HELP reverb_messages_received_total The messages connections have sent the server.
 # TYPE reverb_messages_received_total counter
-reverb_messages_received_total 4
+reverb_messages_received_total 5
 # HELP reverb_messages_sent_total The messages the server has written to connections.
 # TYPE reverb_messages_sent_total counter
 reverb_messages_sent_total 8
