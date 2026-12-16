@@ -1,6 +1,7 @@
 //! Servers that share their events over Redis, each with its own connections.
 
 mod drain;
+mod hardening;
 mod state;
 
 use std::collections::BTreeMap;
@@ -698,6 +699,9 @@ reverb_scaling_connections_elsewhere 0
 # HELP reverb_scaling_servers_reaped_total The stopped servers whose presence members this server removed.
 # TYPE reverb_scaling_servers_reaped_total counter
 reverb_scaling_servers_reaped_total 0
+# HELP reverb_scaling_members_resent_total The times the server sent a presence channel's subscribers its member list again, after it dropped a member who joined or left.
+# TYPE reverb_scaling_members_resent_total counter
+reverb_scaling_members_resent_total 0
 # HELP reverb_scaling_flushed_total The messages the server published from its queue as it stopped.
 # TYPE reverb_scaling_flushed_total counter
 reverb_scaling_flushed_total 0

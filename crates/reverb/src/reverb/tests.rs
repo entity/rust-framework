@@ -69,6 +69,13 @@ struct Server {
     terminate: tokio::sync::watch::Sender<bool>,
     /// The server, which ends once it has stopped.
     running: tokio::task::JoinHandle<std::io::Result<()>>,
+    /// What the server's requests and connections share, for the tests that put the server in a state that
+    /// requests can't.
+    #[cfg_attr(
+        not(feature = "redis"),
+        expect(dead_code, reason = "only the tests of servers that scale use it")
+    )]
+    shared: Arc<super::Shared>,
 }
 
 impl Server {
@@ -93,6 +100,7 @@ impl Server {
         let mut server = super::Server::new(&reverb, scaling, log.clone(), Writers::new(1, 0));
         server.window = window;
         let stop = server.shared.shutdown.clone();
+        let shared = Arc::clone(&server.shared);
         let router = server.router.clone();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -112,6 +120,7 @@ impl Server {
             stop,
             terminate,
             running,
+            shared,
         }
     }
 
@@ -961,7 +970,6 @@ reverb_connections_closed_total{reason=\"slow\"} 0
 reverb_connections_closed_total{reason=\"rate_limited\"} 0
 reverb_connections_closed_total{reason=\"pruned\"} 0
 reverb_connections_closed_total{reason=\"write_timeout\"} 0
-reverb_connections_closed_total{reason=\"out_of_sync\"} 0
 # HELP reverb_messages_received_total The messages connections have sent the server.
 # TYPE reverb_messages_received_total counter
 reverb_messages_received_total 5

@@ -28,7 +28,7 @@ use super::frame::{self, Frame, PusherError};
 use super::message::{ClientEvent, Subscription};
 use super::scaling::{Envelope, Malformed, Refused, Relay};
 use super::shards::Shards;
-use super::state::{Op, State, Welcome};
+use super::state::{Departed, Lookup, Op, State, Welcome};
 use super::{Activity, Log, Reason};
 use crate::config::reverb::{App as Settings, ClientEvents};
 use crate::crypt::hmac;
@@ -175,6 +175,7 @@ impl App {
     fn leave(&self, socket: &SocketId, name: &str, channel: &SharedChannel) {
         let mut locked = lock(channel);
         let member = locked.has_member(socket);
+        let registered = locked.is_registered(socket);
         let left = locked.unsubscribe(socket).flatten();
         // While the server shares its members, Redis says whether the member has left the cluster...
         let shared = member
@@ -182,11 +183,18 @@ impl App {
                 // A server that's stopping removes its members as it leaves the cluster, once their browsers...
                 // have had time to connect to another server. A leave the queue has no room for is found...
                 // when the server sends its channels again...
-                if !state.is_leaving() {
+                // The cluster may never have heard of a connection this server announced itself, so it's...
+                // told who left with it, and says so if nobody else is that member...
+                let departed = left.as_ref().filter(|_| !registered).map(|user| Departed {
+                    user: user_key(user),
+                    id: frame::json(user),
+                });
+                if !state.is_leaving() || departed.is_some() {
                     let _ = state.queue(Op::Leave {
                         app: self.settings.id.clone(),
                         channel: name.to_owned(),
                         socket: socket.clone(),
+                        departed,
                     });
                 }
 
@@ -276,7 +284,8 @@ impl App {
             return;
         };
         let mut locked = lock(&channel);
-        let Some((outbox, mut waiting)) = locked.release(socket, ticket) else {
+        let registered = welcome.as_ref().is_some_and(|welcome| welcome.roster.is_some());
+        let Some((outbox, mut waiting)) = locked.release(socket, ticket, registered) else {
             return;
         };
         let mut refused = None;
@@ -561,16 +570,38 @@ impl App {
         }
     }
 
-    /// Closes the connections subscribed to `channel` for them to connect again, since they
-    /// missed a member who joined or left.
+    /// Has the subscribers of the presence channel `channel` receive its member list again,
+    /// since they missed a member who joined or left. While the server shares, the list comes
+    /// from the cluster, once the channel's task gets to it.
     #[cfg(feature = "redis")]
-    pub(super) fn desync(&self, channel: &str) {
-        for socket in self.with(channel, |channel| channel.desync()).unwrap_or_default() {
-            self.log.record(Activity::Failed {
-                socket: &socket,
-                error: PusherError::OutOfSync,
-            });
+    pub(super) fn members_missed(&self, channel: &str) {
+        match self.sharing() {
+            Some(state) => state.repair(&self.settings.id, channel, super::state::Repair::REFRESH),
+            None => {
+                self.refresh(channel, None);
+            }
         }
+    }
+
+    /// Sends the subscribers of the presence channel `channel` the member list `roster` again,
+    /// or the one this server keeps without one. Returns how many subscribers it sent the list.
+    #[cfg(feature = "redis")]
+    pub(super) fn refresh(&self, channel: &str, roster: Option<&str>) -> usize {
+        self.with(channel, |subscribed| subscribed.refresh(channel, roster))
+            .unwrap_or(0)
+    }
+
+    /// The cache channels with subscribers.
+    #[cfg(feature = "redis")]
+    pub(super) fn cache_channels(&self) -> Vec<String> {
+        let mut channels = Vec::new();
+        self.channels.for_each(|name, channel| {
+            if Channel::is_cache(name) && !lock(channel).is_empty() {
+                channels.push(name.clone());
+            }
+        });
+
+        channels
     }
 
     /// Closes every connection on this server that's subscribed as the user `user_id`.
@@ -715,17 +746,29 @@ impl Session {
             // The cluster knows the channel's members and its latest event, so the answer waits for it...
             Some(state) => {
                 let ticket = state.ticket();
-                let join = Op::Join {
-                    app: self.app.settings.id.clone(),
-                    channel: name.clone(),
-                    socket: self.id.clone(),
-                    ticket,
-                    member: subscriber.member().filter(|_| kind == Kind::Presence),
-                };
+                let (app, socket) = (self.app.settings.id.clone(), self.id.clone());
+                let member = subscriber.member();
                 let channel = self
                     .app
                     .enter(&name, |channel| channel.hold(&self.id, subscriber, ticket));
-                if !state.queue(join) {
+                // A cache channel's event is read apart from the changes to presence channels...
+                let queued = if kind == Kind::Presence {
+                    state.queue(Op::Join {
+                        app,
+                        channel: name.clone(),
+                        socket,
+                        ticket,
+                        member,
+                    })
+                } else {
+                    state.look_up(Lookup {
+                        app,
+                        channel: name.clone(),
+                        socket,
+                        ticket,
+                    })
+                };
+                if !queued {
                     self.app.settle(&name, &self.id, ticket, None);
                 }
 
@@ -1064,16 +1107,34 @@ mod tests {
         }
     }
 
-    /// An application that shares its state, a connection to it, and the changes it queues for Redis.
+    /// An application that shares its state, a connection to it, and the changes it queues for Redis: the
+    /// members who join and leave, and the channels to repair.
     fn sharing() -> (
         Arc<App>,
         Session,
         tokio::sync::mpsc::Receiver<Frame>,
         impl FnMut() -> Vec<Op>,
     ) {
+        let (app, session, inbox, queued, _) = sharing_with_lookups();
+
+        (app, session, inbox, queued)
+    }
+
+    /// As [`sharing`], with the subscribers that wait for a cache channel's event.
+    fn sharing_with_lookups() -> (
+        Arc<App>,
+        Session,
+        tokio::sync::mpsc::Receiver<Frame>,
+        impl FnMut() -> Vec<Op>,
+        tokio::sync::mpsc::Receiver<Lookup>,
+    ) {
         let (relay, queued) = Relay::new(std::time::Duration::ZERO);
         relay.state.share();
-        let mut queues = queued.into_ops();
+        let pending = queued.into_pending();
+        let (mut queues, lookups) = (
+            pending.ops.into_iter().chain(pending.repairs).collect::<Vec<_>>(),
+            pending.lookups,
+        );
         let app = Arc::new(
             App::new(
                 Settings::new("app", "key", "secret"),
@@ -1092,7 +1153,7 @@ mod tests {
                 .collect()
         };
 
-        (app, session, inbox, queued)
+        (app, session, inbox, queued, lookups)
     }
 
     fn published(name: &str) -> Map<String, Value> {
@@ -1105,15 +1166,12 @@ mod tests {
 
     #[test]
     fn a_subscriber_that_waits_for_the_cluster_receives_the_channels_events_after_its_answer() {
-        let (app, mut session, mut inbox, mut queued) = sharing();
+        let (app, mut session, mut inbox, mut queued, mut lookups) = sharing_with_lookups();
         let channels = ["cache-prices".to_owned()];
         session.subscribe(subscription("cache-prices")).unwrap();
-        let [
-            Op::Join {
-                ticket, member: None, ..
-            },
-        ] = queued()[..]
-        else {
+        // A cache channel's event is read apart from the changes to presence channels, which wait for nothing...
+        assert!(queued().is_empty());
+        let Ok(Lookup { ticket, .. }) = lookups.try_recv() else {
             panic!("expected the subscription to wait");
         };
 
@@ -1142,6 +1200,35 @@ mod tests {
             received,
             ["pusher_internal:subscription_succeeded", "Priced", "Next", "Last"]
         );
+    }
+
+    #[test]
+    fn a_cache_subscriber_the_server_has_no_room_to_ask_for_is_let_in_at_once() {
+        let (app, mut session, mut inbox, mut queued, mut lookups) = sharing_with_lookups();
+        let state = &app.relay.as_ref().unwrap().state;
+        // Anyone may subscribe to a public cache channel, and more of them wait than the server asks Redis for...
+        for ticket in 0..crate::reverb::state::LOOKUP_CAPACITY {
+            assert!(state.look_up(Lookup {
+                app: "app".to_owned(),
+                channel: "cache-prices".to_owned(),
+                socket: SocketId::from("1.1"),
+                ticket: ticket as u64,
+            }));
+        }
+
+        session.subscribe(subscription("cache-prices")).unwrap();
+
+        let received: Vec<Value> = std::iter::from_fn(|| inbox.try_recv().ok())
+            .map(|frame| serde_json::from_str::<Value>(frame.as_str()).unwrap()["event"].clone())
+            .collect();
+        assert_eq!(
+            received,
+            ["pusher_internal:subscription_succeeded", "pusher:cache_miss"]
+        );
+        // None of it takes the room of the members who join and leave presence channels, or asks for a repair...
+        assert!(queued().is_empty());
+        assert_eq!(lookups.len(), crate::reverb::state::LOOKUP_CAPACITY);
+        assert!(lookups.try_recv().is_ok());
     }
 
     #[test]

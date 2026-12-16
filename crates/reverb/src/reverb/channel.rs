@@ -102,6 +102,11 @@ impl Kind {
     }
 }
 
+/// How many of a channel's messages the server holds back for a subscriber that waits for its
+/// subscription's answer. The answer and a cache channel's event go to the connection ahead of
+/// them, and all of it has to fit what may wait for a connection.
+const HELD_CAPACITY: usize = OUTBOX_CAPACITY - 2;
+
 /// Whether a channel replays its latest event to new subscribers.
 #[derive(Debug)]
 enum Cache {
@@ -124,6 +129,10 @@ pub(super) struct Subscriber {
     user: Option<String>,
     /// What the subscriber waits for, while the server asks its cluster about the channel.
     waiting: Option<Waiting>,
+    /// Whether the cluster's member list has the subscriber's connection, since the cluster
+    /// answered its subscription. The cluster has never heard of the others, unless the server
+    /// has sent it the channel's members since.
+    registered: bool,
 }
 
 /// A subscription whose answer waits for what the cluster knows of the channel.
@@ -144,6 +153,7 @@ impl Subscriber {
             data,
             user: None,
             waiting: None,
+            registered: false,
         };
         subscriber.user = subscriber.user_id().map(user_key);
 
@@ -165,7 +175,7 @@ impl Subscriber {
     fn send(&mut self, frame: Frame) {
         match &mut self.waiting {
             None => self.outbox.send(frame),
-            Some(waiting) if waiting.frames.len() < OUTBOX_CAPACITY => waiting.frames.push(frame),
+            Some(waiting) if waiting.frames.len() < HELD_CAPACITY => waiting.frames.push(frame),
             Some(_) => self.outbox.overflow(),
         }
     }
@@ -264,11 +274,19 @@ impl Channel {
 
     /// Stops holding messages back for `socket`'s subscription, and returns where its messages
     /// go and what it waited with. `None` unless the subscription still waits under `ticket`.
-    pub(super) fn release(&mut self, socket: &SocketId, ticket: u64) -> Option<(Outbox, Waiting)> {
+    /// `registered` says whether the cluster's member list has the subscriber's connection.
+    pub(super) fn release(&mut self, socket: &SocketId, ticket: u64, registered: bool) -> Option<(Outbox, Waiting)> {
         let subscriber = self.subscribers.get_mut(socket)?;
         let waiting = subscriber.waiting.take_if(|waiting| waiting.ticket == ticket)?;
+        subscriber.registered = registered;
 
         Some((subscriber.outbox.clone(), waiting))
+    }
+
+    /// Whether the cluster's member list had `socket`'s connection when it answered the
+    /// connection's subscription.
+    pub(super) fn is_registered(&self, socket: &SocketId) -> bool {
+        self.subscribers.get(socket).is_some_and(|held| held.registered)
     }
 
     /// Whether `socket` is subscribed as a presence member.
@@ -327,18 +345,27 @@ impl Channel {
         self.subscribers.len() - usize::from(skipped.is_some())
     }
 
-    /// Tells each subscriber to connect again, and asks its connection to close. Returns the
-    /// connections it asked.
+    /// Sends each subscriber of the presence channel `name` the member list `roster` again, as
+    /// the answer to a subscription carries it, or the list this server keeps without one.
+    /// Pusher clients replace their member list with it. A subscriber that still waits for its
+    /// subscription's answer receives the list with that. Returns how many subscribers it sent
+    /// the list.
     #[cfg(feature = "redis")]
-    pub(super) fn desync(&mut self) -> Vec<SocketId> {
-        let error = frame::PusherError::OutOfSync.frame();
-        for subscriber in self.subscribers.values_mut() {
-            // The error goes straight to the connection, ahead of what a waiting subscriber holds back...
-            subscriber.outbox.send(error.clone());
-            subscriber.outbox.desync();
+    pub(super) fn refresh(&self, name: &str, roster: Option<&str>) -> usize {
+        if self.kind != Kind::Presence {
+            return 0;
+        }
+        let members = match roster {
+            Some(roster) => frame::subscription_succeeded(name, roster),
+            None => frame::subscription_succeeded(name, &self.subscription_data()),
+        };
+        let mut sent = 0;
+        for subscriber in self.subscribers.values().filter(|held| held.waiting.is_none()) {
+            subscriber.outbox.send(members.clone());
+            sent += 1;
         }
 
-        self.subscribers.keys().cloned().collect()
+        sent
     }
 
     /// Each member, by their first connection's subscription.

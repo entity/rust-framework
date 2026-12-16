@@ -15,8 +15,8 @@
 //! A server that receives messages faster than it delivers them drops the ones it has no room
 //! for, as it would during an outage, instead of keeping them all in memory. It never drops a
 //! request to close a user's connections, which it handles as it receives it. When it has to drop
-//! a presence channel's `member_added` or `member_removed`, it closes the channel's connections
-//! for them to connect again, rather than leave them with a member list that's wrong.
+//! a presence channel's `member_added` or `member_removed`, it sends the channel's subscribers the
+//! member list again, rather than leave them with one that's wrong.
 //!
 //! The servers also ask each other what the HTTP API reports about the [cluster](super::cluster):
 //! a server publishes a question, and every server publishes its answer.
@@ -46,7 +46,7 @@ use tokio::sync::mpsc;
 
 use super::app::App;
 use super::cluster::{Answer, Inquiries, Question, Resolved};
-use super::state::{Op, State};
+use super::state::{Pending, State};
 use super::{TARGET, frame};
 
 /// How many messages may wait to be published. A server that can't publish for a while delivers
@@ -344,8 +344,8 @@ pub(super) struct Queued {
     questions: mpsc::Receiver<Asked>,
     inquiries: Arc<Inquiries>,
     state: Arc<State>,
-    /// The changes to the cluster's state that wait to be made, for each task that makes them.
-    ops: Vec<mpsc::Receiver<Op>>,
+    /// What waits for the tasks that keep the cluster's state.
+    pending: Pending,
 }
 
 #[cfg(test)]
@@ -354,8 +354,8 @@ impl Queued {
         self.messages
     }
 
-    pub(super) fn into_ops(self) -> Vec<mpsc::Receiver<Op>> {
-        self.ops
+    pub(super) fn into_pending(self) -> Pending {
+        self.pending
     }
 }
 
@@ -366,7 +366,7 @@ impl Relay {
         let (whispers, whispered) = mpsc::channel(WHISPER_CAPACITY);
         let (questions, asked) = mpsc::channel(QUESTION_CAPACITY);
         let inquiries = Arc::new(Inquiries::new());
-        let (state, ops) = State::new();
+        let (state, pending) = State::new();
         let relay = Self {
             messages,
             whispers,
@@ -384,7 +384,7 @@ impl Relay {
                 questions: asked,
                 inquiries,
                 state,
-                ops,
+                pending,
             },
         )
     }
@@ -708,7 +708,7 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
         /// The application's connection, which publishes.
         connection: Connection,
         /// Opens the connection that subscribes, which a subscription needs to itself.
-        client: Client,
+        pub(in crate::reverb) client: Client,
         connect_timeout: Duration,
         channel: String,
         timeout: Duration,
@@ -784,7 +784,7 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
                 shared.node.id(),
                 self.timing,
             ));
-            let (changes, keeper) = queued.state.start(shared, Arc::clone(&store), queued.ops);
+            let (changes, keepers) = queued.state.start(shared, Arc::clone(&store), queued.pending);
             let flushed = Arc::new(AtomicUsize::new(0));
             let publisher = tokio::spawn(publish(
                 Arc::clone(shared),
@@ -819,7 +819,7 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
             Running {
                 publisher,
                 workers: changes,
-                keeper,
+                keepers,
                 flushed,
                 state: queued.state,
                 store,
@@ -833,8 +833,8 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
         publisher: JoinHandle<()>,
         /// Make the server's changes to the cluster's state.
         workers: Vec<JoinHandle<()>>,
-        /// Keeps the server's place in the cluster.
-        keeper: JoinHandle<()>,
+        /// Keep the server's place in the cluster, and clean up after the servers that stopped.
+        keepers: Vec<JoinHandle<()>>,
         /// How many messages the server published from its queue since it began to stop.
         flushed: Arc<AtomicUsize>,
         state: Arc<State>,
@@ -864,7 +864,8 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
             };
             shared.log.scaling(|scaling| scaling.flushed(finished.flushed));
             // A change or a heartbeat that reached Redis after the server left would bring it back...
-            if !flushed || timeout_at(deadline, self.keeper).await.is_err() {
+            let kept = futures_util::future::join_all(self.keepers);
+            if !flushed || timeout_at(deadline, kept).await.is_err() {
                 return finished;
             }
             // A server that never reached Redis has no place there to give up...
@@ -1268,7 +1269,7 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
                             .and_then(serde_json::Value::as_str)
                             .is_some_and(|event| event.starts_with("pusher_internal:member_"))
                     {
-                        app.desync(channel);
+                        app.members_missed(channel);
                     }
                     let overloaded = self.is_overloaded();
                     self.overloaded[task] = true;
@@ -1421,6 +1422,9 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
             .unwrap_or_else(|_| Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()))
     }
 
+    /// How every answer the servers publish starts.
+    const ANSWER: &[u8] = br#"{"type":"metrics_retrieved","#;
+
     /// Hands a message from the scaling channel to the task that delivers its channel's messages.
     /// The Redis client keeps every message it has read until the server takes it, so the server
     /// takes each one at once and does no more with it here than read it. Anyone who can publish
@@ -1433,8 +1437,6 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
     /// A request to close a user's connections is carried out here, where no full queue can drop
     /// it, and so is a request to restart.
     fn receive(shared: &Shared, workers: &mut Workers, echoes: &Echoes, message: &[u8]) {
-        /// How every answer the servers publish starts.
-        const ANSWER: &[u8] = br#"{"type":"metrics_retrieved","#;
         #[derive(serde::Deserialize)]
         struct Keyed<'a> {
             #[serde(borrow)]
@@ -1765,6 +1767,18 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
             let mut closing = std::pin::pin!(closing);
             assert!(futures_util::FutureExt::now_or_never(closing.as_mut()).is_none());
 
+            // An answer is told from the other messages by how the servers write it...
+            let written = frame::json(&Stamped {
+                envelope: &Envelope::MetricsRetrieved {
+                    app_id: "app".into(),
+                    key: "1.1".into(),
+                    payload: crate::reverb::cluster::Answer::default(),
+                },
+                node: 1,
+                sequence: Some(1),
+            });
+            assert!(written.as_bytes().starts_with(ANSWER), "{written}");
+
             // Another server's answer is neither read past its key nor handed to a task...
             let answer = br#"{"type":"metrics_retrieved","app_id":"app","key":"nobody-here","payload":{"channels":7},"node":1,"sequence":1}"#;
             receive(&shared, &mut workers, &echoes, answer);
@@ -1775,27 +1789,46 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
             assert!(waiting.try_recv().is_err());
             closing.await;
 
-            // A member the server has no room to announce leaves the channel's connections to connect again...
+            // The subscribers of a channel whose member the server has no room to announce receive the channel's
+            // members again, which their connections stay open for...
             let (outbox, mut inbox) = crate::reverb::connection::Outbox::new();
             let mut session = app.open(outbox.clone()).unwrap();
+            let member = r#"{"user_id":8}"#;
+            let signature = crate::crypt::hmac::sign(b"secret", [session.id().as_str(), ":presence-lobby:", member]);
             session
                 .subscribe(crate::reverb::message::Subscription {
-                    channel: "orders".to_owned(),
-                    auth: None,
-                    channel_data: None,
+                    channel: "presence-lobby".to_owned(),
+                    auth: Some(format!("key:{signature}")),
+                    channel_data: Some(member.to_owned()),
                 })
                 .unwrap();
             while inbox.try_recv().is_ok() {}
             workers.queues[0]
                 .try_send((Arc::clone(&app), Received::Whole(Envelope::Unsupported)))
                 .unwrap();
-            let joined = br#"{"type":"message","app_id":"app","channels":["orders"],"payload":{"event":"pusher_internal:member_added","data":"{}"}}"#;
+            let joined = br#"{"type":"message","app_id":"app","channels":["presence-lobby"],"payload":{"event":"pusher_internal:member_added","data":"{\"user_id\":9}"}}"#;
             receive(&shared, &mut workers, &echoes, joined);
+            receive(&shared, &mut workers, &echoes, joined);
+            let members: serde_json::Value = serde_json::from_str(inbox.try_recv().unwrap().as_str()).unwrap();
             assert_eq!(
-                inbox.try_recv().unwrap().as_str(),
-                crate::reverb::frame::PusherError::OutOfSync.frame().as_str()
+                (&members["event"], &members["channel"]),
+                (
+                    &serde_json::json!("pusher_internal:subscription_succeeded"),
+                    &serde_json::json!("presence-lobby")
+                )
             );
-            outbox.closing().await;
+            assert!(members["data"].as_str().unwrap().contains(r#""ids":[8]"#), "{members}");
+            assert!(futures_util::FutureExt::now_or_never(outbox.closing()).is_none());
+
+            // A server that shares asks the cluster for the members, once for however many it dropped meanwhile...
+            let repairing = || app.relay().unwrap().state.waiting_repair("app", "presence-lobby");
+            assert_eq!(repairing(), None);
+            while inbox.try_recv().is_ok() {}
+            app.relay().unwrap().state.share();
+            receive(&shared, &mut workers, &echoes, joined);
+            receive(&shared, &mut workers, &echoes, joined);
+            assert!(repairing().is_some_and(|repair| repair.refresh && !repair.sync));
+            assert!(inbox.try_recv().is_err());
         }
     }
 }

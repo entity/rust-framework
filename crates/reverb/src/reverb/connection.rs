@@ -97,8 +97,6 @@ struct Closer {
     asked: Notify,
     /// Whether the connection's queue filled, so it closes as too slow.
     slow: AtomicBool,
-    /// Whether the connection missed a message it can't do without, so it closes to connect again.
-    out_of_sync: AtomicBool,
 }
 
 impl Outbox {
@@ -123,13 +121,6 @@ impl Outbox {
     /// Closes the connection as too slow, since more messages wait for it than it may have.
     pub(super) fn overflow(&self) {
         self.closer.slow.store(true, Ordering::Relaxed);
-        self.close();
-    }
-
-    /// Closes the connection for the browser to connect again, since it missed a message.
-    #[cfg(feature = "redis")]
-    pub(super) fn desync(&self) {
-        self.closer.out_of_sync.store(true, Ordering::Relaxed);
         self.close();
     }
 
@@ -277,8 +268,6 @@ impl Connection {
                 () = &mut closed => {
                     break if closer.slow.load(Ordering::Relaxed) {
                         Reason::Slow
-                    } else if closer.out_of_sync.load(Ordering::Relaxed) {
-                        Reason::OutOfSync
                     } else {
                         Reason::Terminated
                     };

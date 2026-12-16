@@ -13,13 +13,20 @@
 //! member list already shows.
 //!
 //! The list records each member's connections by socket ID, and every change names a socket, so
-//! repeating a change does nothing. A server can therefore [send its channels again](Op::Sync)
-//! whenever it may have missed a change: after an outage, after its queue was full, and every few
-//! minutes regardless.
+//! repeating a change does nothing. A server can therefore [send a channel's members
+//! again](Repair) whenever it may have missed a change to it: the one channel whose queue was
+//! full, and all of them after an outage and every few minutes regardless. Channels wait to be
+//! repaired apart from the members who join and leave, whose room they never take.
 //!
-//! Each server also keeps a deadline in Redis that it pushes back every few seconds. A server
-//! whose deadline has passed has stopped, and the others remove its connections from the member
-//! lists. A script removes each connection and publishes the `member_removed` it causes as one
+//! A task makes every change it has waiting for a channel in one step, of which only each
+//! connection's last one counts, and reads the member list once for all of the channel's new
+//! subscribers. The subscribers of cache channels that aren't presence channels wait for their
+//! event apart from all of that.
+//!
+//! Each server also keeps a deadline in Redis that it pushes back every few seconds, on a task
+//! that does nothing else, and only while it's subscribed to the scaling channel. A server
+//! whose deadline has passed has stopped, or hears nothing of the cluster, and the others remove
+//! its connections from the member lists. A script removes each connection and publishes the `member_removed` it causes as one
 //! step, so however many servers clean up, each member leaves once.
 //!
 //! A server that stops removes its own connections, deadline, and connection counts the same way,
@@ -31,18 +38,28 @@
 //! While a server can't reach Redis, or isn't subscribed to the scaling channel, it keeps its own
 //! member lists, cached events, and connection count, as a server that doesn't scale does.
 
+use std::collections::HashMap;
 use std::hash::{Hash as _, Hasher as _};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::mpsc;
 
 use super::channel::SocketId;
 
 /// How many changes may wait for each of the tasks that make them in Redis. A server that's
-/// further behind lets new subscribers in with what it knows itself, and sends its channels again
-/// later.
+/// further behind lets new subscribers in with what it knows itself, and sends the channel's
+/// members again later.
 const QUEUE_CAPACITY: usize = 4096;
+
+/// How many channels may wait for each task to repair them. They wait apart from the changes, so
+/// repairing channels never takes the room of the members who join and leave.
+const REPAIR_CAPACITY: usize = 1024;
+
+/// How many subscribers of cache channels may wait for their channel's latest event. They wait
+/// apart from the changes to presence channels, which anyone who subscribes to public cache
+/// channels so can't hold up.
+pub(super) const LOOKUP_CAPACITY: usize = 4096;
 
 /// At most how many tasks make the server's changes in Redis.
 const MAX_WORKERS: usize = 8;
@@ -62,7 +79,21 @@ pub(super) struct Member {
     pub(super) data: String,
 }
 
-/// A change to what the cluster knows of the channel `channel` of the application `app`.
+/// A member whose last connection on this server left, when that connection was announced by this
+/// server rather than through Redis, which may never have heard of it.
+#[derive(Debug)]
+#[cfg_attr(
+    not(feature = "redis"),
+    expect(dead_code, reason = "only a Redis connection keeps the member list")
+)]
+pub(super) struct Departed {
+    /// The user ID as [`user_key`](super::channel::user_key) compares it.
+    pub(super) user: String,
+    /// The user ID as JSON, which `member_removed` carries.
+    pub(super) id: String,
+}
+
+/// A change to what the cluster knows of the presence channel `channel` of the application `app`.
 #[derive(Debug)]
 #[cfg_attr(
     not(feature = "redis"),
@@ -78,24 +109,40 @@ pub(super) enum Op {
         ticket: u64,
         member: Option<Member>,
     },
-    /// The presence member's connection `socket` unsubscribed or closed.
+    /// The presence member's connection `socket` unsubscribed or closed. When Redis doesn't know
+    /// the connection, and nobody else is the member `departed`, the member has left.
     Leave {
         app: String,
         channel: String,
         socket: SocketId,
+        departed: Option<Departed>,
     },
-    /// The member list has to match this server's members again.
-    Sync { app: String, channel: String },
+    /// The channel waits to be [repaired](Repair).
+    Repair { app: String, channel: String },
 }
 
 impl Op {
     fn place(&self) -> (&str, &str) {
         match self {
-            Self::Join { app, channel, .. } | Self::Leave { app, channel, .. } | Self::Sync { app, channel } => {
+            Self::Join { app, channel, .. } | Self::Leave { app, channel, .. } | Self::Repair { app, channel } => {
                 (app, channel)
             }
         }
     }
+}
+
+/// A subscriber of a cache channel that isn't a presence channel, which waits under `ticket` for
+/// the event Redis remembers for the channel.
+#[derive(Debug)]
+#[cfg_attr(
+    not(feature = "redis"),
+    expect(dead_code, reason = "only a Redis connection remembers the events")
+)]
+pub(super) struct Lookup {
+    pub(super) app: String,
+    pub(super) channel: String,
+    pub(super) socket: SocketId,
+    pub(super) ticket: u64,
 }
 
 /// What the cluster knows of a channel, for a subscriber that waited for it.
@@ -107,14 +154,64 @@ pub(super) struct Welcome {
     pub(super) cached: Option<String>,
 }
 
+/// What has to be put right about one presence channel. A channel is repaired on its own, so a
+/// change the server couldn't make for one channel costs the others nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Repair {
+    /// Redis may have missed a connection that joined or left, so the server sends it the
+    /// channel's members again.
+    pub(super) sync: bool,
+    /// The server's subscribers may have missed a member who joined or left, so they receive the
+    /// member list again.
+    pub(super) refresh: bool,
+    /// Whether the channel's task has been asked to repair it.
+    queued: bool,
+}
+
+impl Repair {
+    pub(super) const SYNC: Self = Self {
+        sync: true,
+        refresh: false,
+        queued: false,
+    };
+    #[cfg_attr(
+        not(feature = "redis"),
+        expect(dead_code, reason = "only a server that scales drops messages")
+    )]
+    pub(super) const REFRESH: Self = Self {
+        sync: false,
+        refresh: true,
+        queued: false,
+    };
+}
+
+/// What waits for the tasks that keep the cluster's state.
+#[derive(Debug)]
+#[cfg_attr(
+    not(feature = "redis"),
+    expect(dead_code, reason = "only a Redis connection makes the changes")
+)]
+pub(super) struct Pending {
+    /// The members who join and leave, for each task that makes those changes.
+    pub(super) ops: Vec<mpsc::Receiver<Op>>,
+    /// The channels to repair, for each of the same tasks.
+    pub(super) repairs: Vec<mpsc::Receiver<Op>>,
+    /// The subscribers that wait for a cache channel's latest event.
+    pub(super) lookups: mpsc::Receiver<Lookup>,
+}
+
 /// The server's side of what the cluster shares: whether it's sharing, and the changes that wait
 /// to be made in Redis.
 #[derive(Debug)]
 pub(super) struct State {
     /// Whether the server reads and writes the cluster's state, rather than keep its own.
     sharing: AtomicBool,
-    /// Whether Redis may have missed a change, so the server has to send its channels again.
+    /// Whether Redis may have missed changes to any of the server's channels, as it does during
+    /// an outage, so the server has to send all of them again.
+    #[cfg(feature = "redis")]
     stale: AtomicBool,
+    /// The channels that wait to be repaired.
+    repairs: Mutex<HashMap<(String, String), Repair>>,
     /// Whether the server has written its deadline to Redis, so it has a place in the cluster to
     /// give up when it stops.
     #[cfg(feature = "redis")]
@@ -125,30 +222,61 @@ pub(super) struct State {
     tickets: AtomicU64,
     /// Each channel's changes go to one task, which keeps their order.
     queues: Vec<mpsc::Sender<Op>>,
+    /// The channels each of those tasks has to repair, which it does between the channel's
+    /// changes.
+    repairing: Vec<mpsc::Sender<Op>>,
+    lookups: mpsc::Sender<Lookup>,
+    /// How many times the server has started to share, which tells one stretch of sharing from
+    /// the next.
+    #[cfg(feature = "redis")]
+    stretch: AtomicU64,
+    /// The servers whose deadline had passed at the last heartbeat.
+    #[cfg(feature = "redis")]
+    stopped: Mutex<Vec<String>>,
+    /// Wakes the task that repairs channels and cleans up after stopped servers, after each
+    /// heartbeat.
+    #[cfg(feature = "redis")]
+    beat: tokio::sync::Notify,
     #[cfg(feature = "redis")]
     store: std::sync::OnceLock<Arc<redis::Store>>,
 }
 
 impl State {
     /// A server's state, with a task's worth of changes to make for every other CPU.
-    pub(super) fn new() -> (Arc<Self>, Vec<mpsc::Receiver<Op>>) {
+    pub(super) fn new() -> (Arc<Self>, Pending) {
         let cpus = std::thread::available_parallelism().map_or(4, usize::from);
-        let (queues, waiting) = (0..(cpus / 2).clamp(1, MAX_WORKERS))
-            .map(|_| mpsc::channel(QUEUE_CAPACITY))
-            .unzip();
+        let tasks = (cpus / 2).clamp(1, MAX_WORKERS);
+        let (queues, ops) = (0..tasks).map(|_| mpsc::channel(QUEUE_CAPACITY)).unzip();
+        let (repairing, repairs) = (0..tasks).map(|_| mpsc::channel(REPAIR_CAPACITY)).unzip();
+        let (lookups, looked_up) = mpsc::channel(LOOKUP_CAPACITY);
         let state = Self {
             sharing: AtomicBool::new(false),
+            #[cfg(feature = "redis")]
             stale: AtomicBool::new(false),
+            repairs: Mutex::default(),
             #[cfg(feature = "redis")]
             registered: AtomicBool::new(false),
             leaving: AtomicBool::new(false),
             tickets: AtomicU64::new(1),
             queues,
+            repairing,
+            lookups,
+            #[cfg(feature = "redis")]
+            stretch: AtomicU64::new(0),
+            #[cfg(feature = "redis")]
+            stopped: Mutex::default(),
+            #[cfg(feature = "redis")]
+            beat: tokio::sync::Notify::new(),
             #[cfg(feature = "redis")]
             store: std::sync::OnceLock::new(),
         };
+        let pending = Pending {
+            ops,
+            repairs,
+            lookups: looked_up,
+        };
 
-        (Arc::new(state), waiting)
+        (Arc::new(state), pending)
     }
 
     pub(super) fn is_sharing(&self) -> bool {
@@ -177,17 +305,49 @@ impl State {
         self.tickets.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Queues `op`, without waiting. Returns whether the queue had room for it. When it hadn't,
-    /// the server sends its channels again later, and the caller lets a subscriber that waits in
-    /// itself.
+    /// Queues a member's connection that joined or left, without waiting. Returns whether the
+    /// queue had room for it. When it hadn't, the server sends that channel's members again
+    /// later, and the caller lets a subscriber that waits in itself.
     #[must_use = "a subscriber whose `Join` isn't queued waits until the caller lets it in"]
     pub(super) fn queue(&self, op: Op) -> bool {
-        let queued = self.queue_of(&op).try_send(op).is_ok();
-        if !queued {
-            self.stale.store(true, Ordering::Relaxed);
-        }
+        let Err(refused) = self.queues[self.task_of(op.place())].try_send(op) else {
+            return true;
+        };
+        let op = refused.into_inner();
+        let (app, channel) = op.place();
+        self.repair(app, channel, Repair::SYNC);
 
-        queued
+        false
+    }
+
+    /// Queues a subscriber that waits for a cache channel's latest event, without waiting.
+    /// Returns whether the queue had room for it.
+    #[must_use = "a subscriber whose `Lookup` isn't queued waits until the caller lets it in"]
+    pub(super) fn look_up(&self, lookup: Lookup) -> bool {
+        self.lookups.try_send(lookup).is_ok()
+    }
+
+    /// Notes what has to be put right about `channel`, and asks the channel's task to, unless
+    /// it's been asked already. A task that has no room to be asked is asked again after the next
+    /// heartbeat.
+    pub(super) fn repair(&self, app: &str, channel: &str, repair: Repair) {
+        let mut repairs = self.repairs.lock().unwrap_or_else(PoisonError::into_inner);
+        let waiting = repairs.entry((app.to_owned(), channel.to_owned())).or_default();
+        waiting.sync |= repair.sync;
+        waiting.refresh |= repair.refresh;
+        if !waiting.queued {
+            waiting.queued = self.ask(app, channel);
+        }
+    }
+
+    /// Asks the task of `channel` to repair it. Returns whether the task had room to be asked.
+    fn ask(&self, app: &str, channel: &str) -> bool {
+        let repair = Op::Repair {
+            app: app.to_owned(),
+            channel: channel.to_owned(),
+        };
+
+        self.repairing[self.task_of((app, channel))].try_send(repair).is_ok()
     }
 
     /// Has the server share, as it does once it has reached Redis.
@@ -196,12 +356,27 @@ impl State {
         self.sharing.store(true, Ordering::Relaxed);
     }
 
-    /// The queue of the task that makes the changes of `op`'s channel.
-    fn queue_of(&self, op: &Op) -> &mpsc::Sender<Op> {
-        let mut hasher = std::hash::DefaultHasher::new();
-        op.place().hash(&mut hasher);
+    /// Has the server keep its own state for a moment, as it does while it can't reach Redis,
+    /// without having it send its channels again afterwards.
+    #[cfg(test)]
+    pub(super) fn set_sharing(&self, sharing: bool) {
+        self.sharing.store(sharing, Ordering::Relaxed);
+    }
 
-        &self.queues[(hasher.finish() % self.queues.len() as u64) as usize]
+    /// What `channel` waits to have put right, if anything.
+    #[cfg(test)]
+    pub(super) fn waiting_repair(&self, app: &str, channel: &str) -> Option<Repair> {
+        let repairs = self.repairs.lock().unwrap_or_else(PoisonError::into_inner);
+
+        repairs.get(&(app.to_owned(), channel.to_owned())).copied()
+    }
+
+    /// Which task makes the changes of the channel at `place`.
+    fn task_of(&self, place: (&str, &str)) -> usize {
+        let mut hasher = std::hash::DefaultHasher::new();
+        place.hash(&mut hasher);
+
+        (hasher.finish() % self.queues.len() as u64) as usize
     }
 }
 
@@ -211,8 +386,8 @@ pub(super) use self::redis::{Store, Timing, restart_key};
 #[cfg(feature = "redis")]
 mod redis {
     use std::collections::HashSet;
-    use std::sync::Arc;
     use std::sync::atomic::Ordering;
+    use std::sync::{Arc, LazyLock, PoisonError};
     use std::time::Duration;
 
     use ::redis::Pipeline;
@@ -222,9 +397,10 @@ mod redis {
     use tokio::task::JoinHandle;
     use tokio::time::Instant;
 
-    use super::{Member, Op, State, Welcome};
+    use super::{Lookup, Member, Op, Pending, Repair, State, Welcome};
     use crate::redis::Connection;
-    use crate::reverb::channel::{Channel, Kind, SocketId};
+    use crate::reverb::app::App;
+    use crate::reverb::channel::{Channel, SocketId};
     use crate::reverb::cluster::Answer;
     use crate::reverb::scaling::{Envelope, Restart};
     use crate::reverb::{Log, Shared, TARGET, frame};
@@ -232,6 +408,9 @@ mod redis {
     /// How many changes a task takes from its queue at a time. It makes the changes of different
     /// channels together, and those of one channel in order.
     const BATCH: usize = 64;
+
+    /// How many channels a task repairs along with each round of its changes.
+    const REPAIRS: usize = 8;
 
     /// How long one change may take before the server stops sharing.
     const PATIENCE: Duration = Duration::from_secs(5);
@@ -358,25 +537,43 @@ local function sweep(channels, node, prefix, pub, budget)
 end
 "#;
 
-    /// Adds a subscriber's connection to a presence channel's members, or removes it when the
-    /// subscriber isn't a member, and returns the member count, the channel's cached event when
-    /// it's a cache channel, and up to `limit` members.
+    /// Makes one channel's changes in the order they were queued, and returns the member count,
+    /// the channel's cached event when it's a cache channel, and up to `limit` members, when asked
+    /// for them. One call makes every change a task has waiting for the channel, and reads the
+    /// member list once for all of its new subscribers.
+    ///
+    /// Each change is five arguments: its kind, the socket, the member's user ID, their ID as
+    /// JSON, and their `channel_data`. `j` adds the socket to the member's connections. `l`
+    /// removes it, as does a subscriber without a user ID. A socket that leaves without Redis
+    /// knowing it was announced by its server alone, so when it names a user that nobody else is
+    /// either, that member has left, and the script says so.
     ///
     /// `KEYS`: `roster`, `users`, `conns`, the server's channels, the cached event.
     /// `ARGV`: the scaling channel, the application, the channel, the channel's name among the
-    /// server's channels, the keys' lifetime, `limit`, the socket, whether it's a member, the
-    /// member's user ID, their ID as JSON, their `channel_data`, whether the channel caches.
-    const JOIN: &str = r"
+    /// server's channels, the keys' lifetime, `limit`, whether the channel caches, whether to
+    /// return the members, then the changes.
+    const CHANGE: &str = r#"
 local k = { roster = KEYS[1], users = KEYS[2], conns = KEYS[3] }
 local env = { pub = ARGV[1], app = ARGV[2], channel = ARGV[3] }
-if ARGV[8] == '1' then
-  join(k, env, ARGV[7], ARGV[9], ARGV[10], ARGV[11])
+for at = 9, #ARGV, 5 do
+  local socket, user = ARGV[at + 1], ARGV[at + 2]
+  if ARGV[at] == 'j' then
+    join(k, env, socket, user, ARGV[at + 3], ARGV[at + 4])
+  else
+    local known = redis.call('HEXISTS', k.conns, socket)
+    leave(k, env, socket)
+    if known == 0 and user ~= '' and redis.call('HEXISTS', k.users, user) == 0 then
+      announce(env, 'pusher_internal:member_removed', '{"user_id":' .. ARGV[at + 3] .. '}')
+    end
+  end
+end
+if redis.call('EXISTS', KEYS[3]) == 1 then
   redis.call('SADD', KEYS[4], ARGV[4])
   for i = 1, 4 do redis.call('PEXPIRE', KEYS[i], ARGV[5]) end
 else
-  leave(k, env, ARGV[7])
-  if redis.call('EXISTS', KEYS[3]) == 0 then redis.call('SREM', KEYS[4], ARGV[4]) end
+  redis.call('SREM', KEYS[4], ARGV[4])
 end
+if ARGV[8] ~= '1' then return { 0, false, {} } end
 local count = redis.call('HLEN', k.roster)
 local limit = tonumber(ARGV[6])
 local members
@@ -387,28 +584,17 @@ else
   while #members > limit * 2 do table.remove(members) end
 end
 local cached = false
-if ARGV[12] == '1' then cached = redis.call('GET', KEYS[5]) end
+if ARGV[7] == '1' then cached = redis.call('GET', KEYS[5]) end
 return { count, cached, members }
-";
-
-    /// Removes a connection from a presence channel's members.
-    ///
-    /// `KEYS`: `roster`, `users`, `conns`, the server's channels.
-    /// `ARGV`: the scaling channel, the application, the channel, the channel's name among the
-    /// server's channels, the socket.
-    const LEAVE: &str = r"
-local k = { roster = KEYS[1], users = KEYS[2], conns = KEYS[3] }
-local env = { pub = ARGV[1], app = ARGV[2], channel = ARGV[3] }
-leave(k, env, ARGV[5])
-if redis.call('EXISTS', KEYS[3]) == 0 then redis.call('SREM', KEYS[4], ARGV[4]) end
-return 1
-";
+"#;
 
     /// Makes a presence channel's members on this server match the ones the server names: adds
     /// the connections Redis doesn't know, and removes those the server no longer has.
     ///
-    /// `KEYS` and the first four `ARGV` are [`LEAVE`]'s. Then come the keys' lifetime, and each
-    /// member connection's socket, user ID, ID as JSON, and `channel_data`.
+    /// `KEYS`: `roster`, `users`, `conns`, the server's channels.
+    /// `ARGV`: the scaling channel, the application, the channel, the channel's name among the
+    /// server's channels, the keys' lifetime, then each member connection's socket, user ID, ID as
+    /// JSON, and `channel_data`.
     const SYNC: &str = r"
 local k = { roster = KEYS[1], users = KEYS[2], conns = KEYS[3] }
 local env = { pub = ARGV[1], app = ARGV[2], channel = ARGV[3] }
@@ -516,9 +702,12 @@ if servers < receivers then return servers end
 return receivers
 ";
 
-    fn script(body: &str) -> String {
-        format!("{MEMBERS}{body}")
-    }
+    /// The scripts that change the member lists, each behind the functions they share. They're
+    /// put together once.
+    static CHANGE_SCRIPT: LazyLock<String> = LazyLock::new(|| format!("{MEMBERS}{CHANGE}"));
+    static SYNC_SCRIPT: LazyLock<String> = LazyLock::new(|| format!("{MEMBERS}{SYNC}"));
+    static REAP_SCRIPT: LazyLock<String> = LazyLock::new(|| format!("{MEMBERS}{REAP}"));
+    static RETIRE_SCRIPT: LazyLock<String> = LazyLock::new(|| format!("{MEMBERS}{RETIRE}"));
 
     /// What the heartbeat script returns.
     struct Beat {
@@ -710,69 +899,98 @@ return receivers
             }
         }
 
-        /// What the cluster knows of `channel` for the subscriber `socket`, once the subscriber
-        /// is among the channel's members when it's one.
-        async fn join(
+        /// Makes `changes` to the presence channel `channel` in the order given. Returns what the
+        /// cluster knows of the channel afterwards, when `listed`: its member count, its cached
+        /// event, and its members as [`roster`] reads them.
+        async fn change(
             &self,
             app: &str,
             channel: &str,
-            socket: &SocketId,
-            member: Option<&Member>,
-        ) -> crate::Result<Welcome> {
+            changes: impl Iterator<Item = &Op>,
+            listed: bool,
+        ) -> crate::Result<(usize, Option<String>, Vec<String>)> {
             let ident = ident(app, channel);
-            let cache = self.key("cache", &ident);
-            if Channel::kind_of(channel) != Kind::Presence {
-                let cached = self.connection.command::<Option<String>>("GET").arg(cache).await?;
-
-                return Ok(Welcome { roster: None, cached });
-            }
-
-            let (count, cached, members): (usize, Option<String>, Vec<String>) = self
+            let mut script = self
                 .connection
-                .eval(&script(JOIN))
+                .eval(&CHANGE_SCRIPT)
                 .key(self.presence(&ident).as_slice())
-                .key(cache)
+                .key(self.key("cache", &ident))
                 .arg(&self.channel)
                 .arg(app)
                 .arg(channel)
                 .arg(&ident)
                 .arg(milliseconds(self.timing.key_ttl))
                 .arg(MAX_LISTED)
-                .arg(socket.as_str())
-                .arg(u8::from(member.is_some()))
-                .arg(member.map_or("", |member| &member.user))
-                .arg(member.map_or("", |member| &member.id))
-                .arg(member.map_or("", |member| &member.data))
                 .arg(u8::from(Channel::is_cache(channel)))
-                .await?;
+                .arg(u8::from(listed));
+            for change in changes {
+                script = match change {
+                    Op::Join {
+                        socket,
+                        member: Some(member),
+                        ..
+                    } => script
+                        .arg("j")
+                        .arg(socket.as_str())
+                        .arg(&member.user)
+                        .arg(&member.id)
+                        .arg(&member.data),
+                    Op::Join {
+                        socket, member: None, ..
+                    } => script.arg("l").arg(socket.as_str()).arg("").arg("").arg(""),
+                    Op::Leave { socket, departed, .. } => script
+                        .arg("l")
+                        .arg(socket.as_str())
+                        .arg(departed.as_ref().map_or("", |departed| &departed.user))
+                        .arg(departed.as_ref().map_or("", |departed| &departed.id))
+                        .arg(""),
+                    Op::Repair { .. } => script,
+                };
+            }
 
-            Ok(Welcome {
-                roster: Some(roster(count, &members)),
-                cached,
-            })
+            script.await
         }
 
-        async fn leave(&self, app: &str, channel: &str, socket: &SocketId) -> crate::Result<()> {
-            let ident = ident(app, channel);
-            let _: i64 = self
+        /// The latest request to restart, which a server that isn't subscribed reads without
+        /// pushing its deadline back.
+        async fn restart(&self) -> crate::Result<Option<Restart>> {
+            let restart = self
                 .connection
-                .eval(&script(LEAVE))
-                .key(self.presence(&ident).as_slice())
-                .arg(&self.channel)
-                .arg(app)
-                .arg(channel)
-                .arg(&ident)
-                .arg(socket.as_str())
+                .command::<Option<String>>("GET")
+                .arg(restart_key(&self.channel))
                 .await?;
 
-            Ok(())
+            Ok(restart.and_then(|restart| serde_json::from_str(&restart).ok()))
+        }
+
+        /// Keeps the latest event of each cache channel that has a subscriber on this server for
+        /// as long again as Redis keeps an event.
+        async fn keep_cached(&self, shared: &Shared) {
+            for app in &shared.apps {
+                let channels = app.cache_channels();
+                for channels in channels.chunks(CACHE_BATCH) {
+                    let mut pipeline = ::redis::pipe();
+                    for channel in channels {
+                        pipeline
+                            .cmd("PEXPIRE")
+                            .arg(self.key("cache", &ident(&app.settings.id, channel)))
+                            .arg(milliseconds(self.timing.cache_ttl))
+                            .ignore();
+                    }
+                    let mut connection = self.connection.clone();
+                    let kept = pipeline.query_async::<()>(&mut connection);
+                    if !matches!(tokio::time::timeout(PATIENCE, kept).await, Ok(Ok(()))) {
+                        return;
+                    }
+                }
+            }
         }
 
         async fn sync(&self, app: &str, channel: &str, members: &[(SocketId, Member)]) -> crate::Result<()> {
             let ident = ident(app, channel);
             let mut script = self
                 .connection
-                .eval::<i64>(&script(SYNC))
+                .eval::<i64>(&SYNC_SCRIPT)
                 .key(self.presence(&ident).as_slice())
                 .arg(&self.channel)
                 .arg(app)
@@ -822,7 +1040,7 @@ return receivers
             for _ in 0..MAX_REAPS {
                 let mut script = self
                     .connection
-                    .eval::<i64>(&script(RETIRE))
+                    .eval::<i64>(&RETIRE_SCRIPT)
                     .key(self.nodes())
                     .key(self.channels(&self.node));
                 for app in &shared.apps {
@@ -848,7 +1066,7 @@ return receivers
             for _ in 0..MAX_REAPS {
                 let left: i64 = self
                     .connection
-                    .eval(&script(REAP))
+                    .eval(&REAP_SCRIPT)
                     .key(self.nodes())
                     .key(self.channels(node))
                     .arg(node)
@@ -864,59 +1082,86 @@ return receivers
             Ok(false)
         }
 
-        /// Does `op` in Redis while the server shares. A subscriber that waits is let in either
-        /// way, with what the server itself knows when Redis can't say.
-        async fn apply(&self, shared: &Shared, state: &State, op: Op) {
-            match op {
-                Op::Join {
-                    app,
-                    channel,
-                    socket,
-                    ticket,
-                    member,
-                } => {
-                    let Some(app) = shared.app_by_id(&app) else {
-                        return;
-                    };
-                    let welcome = if state.is_sharing() {
-                        let joining = self.join(&app.settings.id, &channel, &socket, member.as_ref());
-                        match tokio::time::timeout(PATIENCE, joining).await {
-                            Ok(Ok(welcome)) => Some(welcome),
-                            Ok(Err(_)) | Err(_) => {
-                                state.lost(&shared.log);
-                                None
-                            }
-                        }
-                    } else {
-                        None
-                    };
-                    app.settle(&channel, &socket, ticket, welcome);
+        /// Does what waits for one presence channel: makes its `ops` in Redis in one step while the
+        /// server shares, lets the subscribers among them in, and repairs the channel when it
+        /// waits for that. A subscriber is let in either way, with what the server itself knows
+        /// when Redis can't say.
+        ///
+        /// Only a connection's last change counts, so a connection that subscribes and
+        /// unsubscribes over and over costs Redis one change for each time the task gets to its
+        /// channel, however many it queued meanwhile.
+        async fn settle(&self, shared: &Shared, state: &State, app: &str, channel: &str, ops: Vec<Op>) {
+            let Some(app) = shared.app_by_id(app) else {
+                return;
+            };
+            let mut changes = IndexMap::<SocketId, Op>::new();
+            let mut repair = Repair::default();
+            for op in ops {
+                match &op {
+                    Op::Join { socket, .. } | Op::Leave { socket, .. } => {
+                        let socket = socket.clone();
+                        changes.shift_remove(&socket);
+                        changes.insert(socket, op);
+                    }
+                    Op::Repair { .. } => repair = state.repaired(&app.settings.id, channel),
                 }
-                Op::Leave { app, channel, socket } => {
-                    self.change(shared, state, self.leave(&app, &channel, &socket)).await;
+            }
+
+            if !changes.is_empty() {
+                let joins = changes.values().any(|op| matches!(op, Op::Join { .. }));
+                let known = self.known(&app, state, channel, changes.values(), joins).await;
+                for op in changes.into_values() {
+                    if let Op::Join { socket, ticket, .. } = op {
+                        let welcome = known.as_ref().map(|(roster, cached)| Welcome {
+                            roster: Some(roster.clone()),
+                            cached: cached.clone(),
+                        });
+                        app.settle(channel, &socket, ticket, welcome);
+                    }
                 }
-                // A server that's stopping keeps its members in Redis until it leaves the cluster...
-                Op::Sync { .. } if state.is_leaving() => {}
-                Op::Sync { app, channel } => {
-                    // The members as they are now, which the changes still waiting leave as they are...
-                    let members = shared.app_by_id(&app).map(|app| app.members_of(&channel));
-                    self.change(
-                        shared,
-                        state,
-                        self.sync(&app, &channel, members.as_deref().unwrap_or_default()),
-                    )
-                    .await;
+            }
+            // A server that's stopping keeps its members in Redis until it leaves the cluster...
+            if repair.sync && !state.is_leaving() {
+                // The members as they are now, which the changes still waiting leave as they are...
+                let members = app.members_of(channel);
+                if !state.is_sharing() {
+                    state.stale.store(true, Ordering::Relaxed);
+                } else if !matches!(
+                    tokio::time::timeout(PATIENCE, self.sync(&app.settings.id, channel, &members)).await,
+                    Ok(Ok(()))
+                ) {
+                    state.lost(&app.log);
                 }
+            }
+            if repair.refresh {
+                let known = self.known(&app, state, channel, std::iter::empty(), true).await;
+                let subscribers = app.refresh(channel, known.as_ref().map(|(roster, _)| roster.as_str()));
+                app.log.scaling(|scaling| scaling.refreshed());
+                tracing::debug!(target: TARGET, channel, subscribers, "Channel members sent again");
             }
         }
 
-        /// Makes a change while the server shares. A change the server skips or fails leaves
-        /// Redis behind, until the server sends its channels again.
-        async fn change(&self, shared: &Shared, state: &State, change: impl Future<Output = crate::Result<()>>) {
+        /// Makes `changes` to `channel` while the server shares, and returns the channel's member
+        /// list and cached event when `listed`. `None` when Redis can't say, which stops the
+        /// server sharing when it's because Redis failed.
+        async fn known<'a>(
+            &self,
+            app: &App,
+            state: &State,
+            channel: &str,
+            changes: impl Iterator<Item = &'a Op>,
+            listed: bool,
+        ) -> Option<(String, Option<String>)> {
             if !state.is_sharing() {
-                state.stale.store(true, Ordering::Relaxed);
-            } else if !matches!(tokio::time::timeout(PATIENCE, change).await, Ok(Ok(()))) {
-                state.lost(&shared.log);
+                return None;
+            }
+            let changing = self.change(&app.settings.id, channel, changes, listed);
+            match tokio::time::timeout(PATIENCE, changing).await {
+                Ok(Ok((count, cached, members))) => Some((roster(count, &members), cached)),
+                Ok(Err(_)) | Err(_) => {
+                    state.lost(&app.log);
+                    None
+                }
             }
         }
     }
@@ -941,23 +1186,43 @@ return receivers
 
     impl State {
         /// Makes the server's changes in `store`, and keeps the server's place in the cluster,
-        /// until the server stops. Returns the tasks that make the changes, and the one that keeps
-        /// the server's place.
+        /// until the server stops. Returns the tasks that make the changes, and the ones that
+        /// keep the server's place.
         pub(in crate::reverb) fn start(
             self: &Arc<Self>,
             shared: &Arc<Shared>,
             store: Arc<Store>,
-            waiting: Vec<mpsc::Receiver<Op>>,
-        ) -> (Vec<JoinHandle<()>>, JoinHandle<()>) {
+            pending: Pending,
+        ) -> (Vec<JoinHandle<()>>, Vec<JoinHandle<()>>) {
             shared.log.scaling(|scaling| scaling.sharing(false));
             // The HTTP API reads cached events through the handle every application holds...
             let _ = self.store.set(Arc::clone(&store));
-            let workers = waiting
+            let workers = pending
+                .ops
                 .into_iter()
-                .map(|ops| tokio::spawn(work(Arc::clone(shared), Arc::clone(self), Arc::clone(&store), ops)))
+                .zip(pending.repairs)
+                .map(|(ops, repairs)| {
+                    tokio::spawn(work(
+                        Arc::clone(shared),
+                        Arc::clone(self),
+                        Arc::clone(&store),
+                        ops,
+                        repairs,
+                    ))
+                })
                 .collect();
+            tokio::spawn(look_up(
+                Arc::clone(shared),
+                Arc::clone(self),
+                Arc::clone(&store),
+                pending.lookups,
+            ));
+            let keepers = vec![
+                tokio::spawn(beat(Arc::clone(shared), Arc::clone(self), Arc::clone(&store))),
+                tokio::spawn(maintain(Arc::clone(shared), Arc::clone(self), store)),
+            ];
 
-            (workers, tokio::spawn(keep(Arc::clone(shared), Arc::clone(self), store)))
+            (workers, keepers)
         }
 
         /// Stops sharing, since Redis failed or the server isn't subscribed, until the server has
@@ -970,6 +1235,25 @@ return receivers
                     target: TARGET,
                     "Reverb can't share its presence members, cache channels, and connection count, so it keeps its own"
                 );
+            }
+        }
+
+        /// What `channel` waits to have put right, which its task now does.
+        fn repaired(&self, app: &str, channel: &str) -> Repair {
+            let mut repairs = self.repairs.lock().unwrap_or_else(PoisonError::into_inner);
+
+            repairs
+                .remove(&(app.to_owned(), channel.to_owned()))
+                .unwrap_or_default()
+        }
+
+        /// Asks again for each repair whose task had no room to be asked.
+        fn ask_again(&self) {
+            let mut repairs = self.repairs.lock().unwrap_or_else(PoisonError::into_inner);
+            for ((app, channel), repair) in repairs.iter_mut() {
+                if !repair.queued {
+                    repair.queued = self.ask(app, channel);
+                }
             }
         }
 
@@ -990,9 +1274,20 @@ return receivers
         }
     }
 
-    /// Makes the changes `ops` in Redis until the server stops, and then the ones that still
-    /// wait. The server's connections have closed by then, so no more changes follow.
-    async fn work(shared: Arc<Shared>, state: Arc<State>, store: Arc<Store>, mut ops: mpsc::Receiver<Op>) {
+    /// Makes the changes `ops` in Redis, and the `repairs` between them, until the server stops,
+    /// and then the changes that still wait. The server's connections have closed by then, so no
+    /// more changes follow.
+    ///
+    /// The changes come first. A few repairs go along with each round of them, so a task that's
+    /// busy with members who join and leave still repairs its channels, and repairs never take
+    /// those members' room.
+    async fn work(
+        shared: Arc<Shared>,
+        state: Arc<State>,
+        store: Arc<Store>,
+        mut ops: mpsc::Receiver<Op>,
+        mut repairs: mpsc::Receiver<Op>,
+    ) {
         let mut shutdown = shared.shutdown.subscribe();
         let mut batch = Vec::with_capacity(BATCH);
         let mut stopping = false;
@@ -1017,6 +1312,16 @@ return receivers
                     received = ops.recv_many(&mut batch, BATCH) => if received == 0 {
                         return;
                     },
+                    repair = repairs.recv() => match repair {
+                        Some(repair) => batch.push(repair),
+                        None => return,
+                    },
+                }
+                for _ in 0..REPAIRS {
+                    match repairs.try_recv() {
+                        Ok(repair) => batch.push(repair),
+                        Err(_) => break,
+                    }
                 }
             }
 
@@ -1029,29 +1334,88 @@ return receivers
                     .push(op);
             }
             let (shared, state, store) = (&*shared, &*state, &*store);
-            futures_util::future::join_all(channels.into_values().map(|ops| async move {
-                for op in ops {
-                    store.apply(shared, state, op).await;
-                }
+            futures_util::future::join_all(channels.into_iter().map(|((app, channel), ops)| async move {
+                store.settle(shared, state, &app, &channel, ops).await;
             }))
             .await;
         }
     }
 
+    /// Answers the subscribers of cache channels that wait for their channel's latest event,
+    /// until the server stops. The subscribers that wait at the same time are answered from one
+    /// read, which reads each channel's event once.
+    async fn look_up(shared: Arc<Shared>, state: Arc<State>, store: Arc<Store>, mut lookups: mpsc::Receiver<Lookup>) {
+        let mut shutdown = shared.shutdown.subscribe();
+        let mut batch = Vec::with_capacity(CACHE_BATCH);
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stopped| *stopped) => return,
+                received = lookups.recv_many(&mut batch, CACHE_BATCH) => if received == 0 {
+                    return;
+                },
+            }
+
+            let mut keys = IndexMap::<String, Option<String>>::new();
+            for lookup in &batch {
+                keys.entry(store.key("cache", &ident(&lookup.app, &lookup.channel)))
+                    .or_default();
+            }
+            let cached = if state.is_sharing() {
+                let reading = store
+                    .connection
+                    .command::<Vec<Option<String>>>("MGET")
+                    .arg(keys.keys().collect::<Vec<_>>());
+                match tokio::time::timeout(PATIENCE, reading).await {
+                    Ok(Ok(events)) => {
+                        for (cached, event) in keys.values_mut().zip(events) {
+                            *cached = event;
+                        }
+                        true
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        state.lost(&shared.log);
+                        false
+                    }
+                }
+            } else {
+                false
+            };
+            for lookup in batch.drain(..) {
+                let Some(app) = shared.app_by_id(&lookup.app) else {
+                    continue;
+                };
+                let welcome = cached.then(|| Welcome {
+                    roster: None,
+                    cached: keys
+                        .get(&store.key("cache", &ident(&lookup.app, &lookup.channel)))
+                        .cloned()
+                        .flatten(),
+                });
+                app.settle(&lookup.channel, &lookup.socket, lookup.ticket, welcome);
+            }
+        }
+    }
+
     /// Keeps the server's place in the cluster until the server stops: pushes its deadline back,
-    /// shares its connection count, sends its channels again when Redis may have missed a change,
-    /// and cleans up after the servers that stopped.
+    /// shares its connection count, and reads the other servers'. Nothing else runs on this task,
+    /// so nothing the server has to repair or clean up delays its heartbeat, which would have the
+    /// other servers take it for stopped.
     ///
-    /// It also asks the server to restart when Redis has a request to that the server hasn't seen.
-    /// The request Redis had when the server first read it came before the server started, or
-    /// reached the server over the scaling channel already.
-    async fn keep(shared: Arc<Shared>, state: Arc<State>, store: Arc<Store>) {
+    /// A server that isn't subscribed wouldn't hear who joins and leaves, and its own changes
+    /// only reach Redis once it sends its channels again. It doesn't push its deadline back
+    /// meanwhile, so the others stop counting on it once the deadline passes, as they do for a
+    /// server that stopped.
+    ///
+    /// The task also asks the server to restart when Redis has a request to that the server
+    /// hasn't seen. The request Redis had when the server first read it came before the server
+    /// started, or reached the server over the scaling channel already.
+    async fn beat(shared: Arc<Shared>, state: Arc<State>, store: Arc<Store>) {
         let mut shutdown = shared.shutdown.subscribe();
         let mut subscription = shared.subscribed.subscribe();
         // Whether the outage that's going on has logged why the server can't reach Redis...
         let mut explained = false;
-        let mut sharing_since = Instant::now();
-        let mut synced = Instant::now();
         // When the latest request to restart that the server has read was made, `0` when Redis had none...
         let mut restarted: Option<u64> = None;
 
@@ -1061,18 +1425,29 @@ return receivers
             if !subscribed {
                 state.lost(&shared.log);
             }
+            let reaching = async {
+                if subscribed {
+                    store.heartbeat(&shared).await
+                } else {
+                    Ok(Beat {
+                        lapsed: false,
+                        elsewhere: Vec::new(),
+                        stopped: Vec::new(),
+                        restart: store.restart().await?,
+                    })
+                }
+            };
             // A server that stops doesn't wait for a heartbeat that Redis is slow to answer...
             let beat = tokio::select! {
                 biased;
                 _ = shutdown.wait_for(|stopped| *stopped) => return,
-                beat = tokio::time::timeout(PATIENCE, store.heartbeat(&shared)) => beat,
+                beat = tokio::time::timeout(PATIENCE, reaching) => beat,
             };
             let beat = match beat {
                 Ok(beat) => beat,
                 Err(_) => Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()),
             };
             if let Ok(beat) = &beat {
-                state.registered.store(true, Ordering::Relaxed);
                 match (restarted, beat.restart) {
                     (None, restart) => restarted = Some(restart.map_or(0, |restart| restart.at)),
                     (Some(seen), Some(restart)) if restart.at != seen => {
@@ -1084,6 +1459,7 @@ return receivers
             }
             match beat {
                 Ok(beat) if subscribed => {
+                    state.registered.store(true, Ordering::Relaxed);
                     explained = false;
                     let mut total = 0;
                     for (app, elsewhere) in shared.apps.iter().zip(beat.elsewhere) {
@@ -1092,7 +1468,7 @@ return receivers
                     }
                     shared.log.scaling(|scaling| scaling.elsewhere(total));
                     if !state.sharing.swap(true, Ordering::Relaxed) {
-                        sharing_since = Instant::now();
+                        state.stretch.fetch_add(1, Ordering::Relaxed);
                         state.stale.store(true, Ordering::Relaxed);
                         shared.log.scaling(|scaling| scaling.sharing(true));
                         tracing::info!(
@@ -1100,25 +1476,12 @@ return receivers
                             "Reverb is sharing its presence members, cache channels, and connection count with the cluster"
                         );
                     }
+                    // Another server may have removed this one's members...
                     if beat.lapsed {
                         state.stale.store(true, Ordering::Relaxed);
                     }
-                    if (state.stale.swap(false, Ordering::Relaxed) || synced.elapsed() >= store.timing.resync)
-                        && resync(&shared, &state, &store).await
-                    {
-                        synced = Instant::now();
-                    }
-                    if sharing_since.elapsed() >= store.timing.grace {
-                        for node in beat.stopped.iter().filter(|node| **node != store.node) {
-                            if let Ok(Ok(true)) = tokio::time::timeout(PATIENCE, store.reap(node)).await {
-                                shared.log.scaling(|scaling| scaling.reaped());
-                                tracing::info!(
-                                    target: TARGET,
-                                    "Reverb removed the presence members of a server that stopped"
-                                );
-                            }
-                        }
-                    }
+                    *state.stopped.lock().unwrap_or_else(PoisonError::into_inner) = beat.stopped;
+                    state.beat.notify_one();
                 }
                 beat => {
                     for app in &shared.apps {
@@ -1149,8 +1512,85 @@ return receivers
         }
     }
 
-    /// Queues every presence channel that this server has members on, or that Redis says it
-    /// has, for its members to be sent again. Returns whether it queued them all.
+    /// After each heartbeat, and until the server stops: sends Redis the server's channels again
+    /// when it may have missed changes to any of them, asks again for the repairs that waited for
+    /// room, and cleans up after the servers that stopped.
+    ///
+    /// Each round has a set time, well within the time the server has before its own deadline
+    /// passes, and leaves what it didn't get to for the next round.
+    async fn maintain(shared: Arc<Shared>, state: Arc<State>, store: Arc<Store>) {
+        let mut shutdown = shared.shutdown.subscribe();
+        let budget = (store.timing.node_ttl.saturating_sub(store.timing.heartbeat) / 2).max(store.timing.heartbeat);
+        let mut times = Times {
+            synced: Instant::now(),
+            stretch: 0,
+            sharing_since: Instant::now(),
+        };
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stopped| *stopped) => return,
+                () = state.beat.notified() => {}
+            }
+            if !state.is_sharing() {
+                continue;
+            }
+            // A server that stops leaves the rest of the round, which the other servers finish...
+            tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stopped| *stopped) => return,
+                () = round(&shared, &state, &store, budget, &mut times) => {}
+            }
+        }
+    }
+
+    /// When a server last sent its channels again, and since when it has shared without a break.
+    struct Times {
+        synced: Instant,
+        /// Which stretch of sharing `sharing_since` is the start of.
+        stretch: u64,
+        sharing_since: Instant,
+    }
+
+    /// One round of what [`maintain`] does, within `budget`.
+    async fn round(shared: &Shared, state: &State, store: &Store, budget: Duration, times: &mut Times) {
+        let round = Instant::now() + budget;
+        // After an outage every server's deadline has passed, and each gets its grace to push its own back...
+        let current = state.stretch.load(Ordering::Relaxed);
+        if current != times.stretch {
+            times.stretch = current;
+            times.sharing_since = Instant::now();
+        }
+
+        if state.stale.swap(false, Ordering::Relaxed) || times.synced.elapsed() >= store.timing.resync {
+            match tokio::time::timeout_at(round, resync(shared, state, store)).await {
+                Ok(true) => times.synced = Instant::now(),
+                Ok(false) | Err(_) => state.stale.store(true, Ordering::Relaxed),
+            }
+        }
+        state.ask_again();
+        if times.sharing_since.elapsed() >= store.timing.grace {
+            let stopped = std::mem::take(&mut *state.stopped.lock().unwrap_or_else(PoisonError::into_inner));
+            for node in stopped.iter().filter(|node| **node != store.node) {
+                match tokio::time::timeout_at(round, store.reap(node)).await {
+                    Ok(Ok(true)) => {
+                        shared.log.scaling(|scaling| scaling.reaped());
+                        tracing::info!(
+                            target: TARGET,
+                            "Reverb removed the presence members of a server that stopped"
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    /// Notes every presence channel that this server has members on, or that Redis says it has,
+    /// for its members to be sent again, and keeps the events of the server's cache channels.
+    /// Returns whether it found them all.
     async fn resync(shared: &Shared, state: &State, store: &Store) -> bool {
         let known = tokio::time::timeout(
             PATIENCE,
@@ -1160,7 +1600,6 @@ return receivers
                 .arg(store.channels(&store.node)),
         );
         let Ok(Ok(known)) = known.await else {
-            state.stale.store(true, Ordering::Relaxed);
             return false;
         };
         let mut channels: HashSet<(String, String)> = known
@@ -1175,16 +1614,10 @@ return receivers
                     .map(|channel| (app.settings.id.clone(), channel)),
             );
         }
-
         for (app, channel) in channels {
-            let op = Op::Sync { app, channel };
-            // A queue that stays full keeps the rest for the next heartbeat...
-            let queued = tokio::time::timeout(store.timing.heartbeat, state.queue_of(&op).send(op));
-            if !matches!(queued.await, Ok(Ok(()))) {
-                state.stale.store(true, Ordering::Relaxed);
-                return false;
-            }
+            state.repair(&app, &channel, Repair::SYNC);
         }
+        store.keep_cached(shared).await;
 
         true
     }
@@ -1192,6 +1625,86 @@ return receivers
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        fn leave(channel: &str, socket: &str) -> Op {
+            Op::Leave {
+                app: "app".to_owned(),
+                channel: channel.to_owned(),
+                socket: SocketId::from(socket),
+                departed: None,
+            }
+        }
+
+        #[test]
+        fn a_change_the_server_has_no_room_for_costs_its_own_channel_a_repair_and_no_other() {
+            let (state, mut pending) = State::new();
+            let busy = state.task_of(("app", "presence-busy"));
+            let repairs = |pending: &mut Pending| {
+                let mut asked = Vec::new();
+                for queue in &mut pending.repairs {
+                    while let Ok(Op::Repair { channel, .. }) = queue.try_recv() {
+                        asked.push(channel);
+                    }
+                }
+                asked
+            };
+
+            // One channel's task falls behind, and has no room for more of its members...
+            for _ in 0..super::super::QUEUE_CAPACITY {
+                assert!(state.queue(leave("presence-busy", "1.1")));
+            }
+            for _ in 0..50 {
+                assert!(!state.queue(leave("presence-busy", "1.2")));
+            }
+            // The channel is repaired once, however many changes it missed, and the server isn't taken to have
+            // missed changes to every channel...
+            assert_eq!(
+                state.waiting_repair("app", "presence-busy"),
+                Some(Repair {
+                    queued: true,
+                    ..Repair::SYNC
+                })
+            );
+            assert_eq!(repairs(&mut pending), ["presence-busy"]);
+            assert!(!state.stale.load(Ordering::Relaxed));
+            assert_eq!(state.repairs.lock().unwrap().len(), 1);
+
+            // The repair waits apart from the changes, so it takes no room from another channel's members, and
+            // a channel on the same task still has none until the task catches up...
+            let quiet = (0..)
+                .map(|room| format!("presence-quiet-{room}"))
+                .find(|channel| state.task_of(("app", channel)) != busy || state.queues.len() == 1)
+                .unwrap();
+            if state.queues.len() > 1 {
+                assert!(state.queue(leave(&quiet, "1.3")));
+                assert_eq!(state.waiting_repair("app", &quiet), None);
+            }
+            assert_eq!(pending.ops[busy].len(), super::super::QUEUE_CAPACITY);
+
+            // The task that repairs takes the channel off the list, so a later miss asks again...
+            assert!(state.repaired("app", "presence-busy").sync);
+            assert!(!state.queue(leave("presence-busy", "1.2")));
+            assert_eq!(repairs(&mut pending), ["presence-busy"]);
+
+            // A task with no room to be asked is asked again after the next heartbeat...
+            for room in 0..super::super::REPAIR_CAPACITY * state.repairing.len() + 1 {
+                state.repair("app", &format!("presence-{room}"), Repair::SYNC);
+            }
+            let unasked = || {
+                state
+                    .repairs
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .filter(|repair| !repair.queued)
+                    .count()
+            };
+            assert!(unasked() > 0);
+            let asked = repairs(&mut pending).len();
+            state.ask_again();
+            assert_eq!(unasked(), 0);
+            assert!(asked + repairs(&mut pending).len() > super::super::REPAIR_CAPACITY * state.repairing.len());
+        }
 
         #[test]
         fn a_channels_name_in_its_keys_names_one_application_and_channel() {

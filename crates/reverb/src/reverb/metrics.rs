@@ -66,6 +66,8 @@ pub(super) struct Scaling {
     elsewhere: AtomicU64,
     /// The stopped servers whose presence members this server removed.
     reaped: AtomicU64,
+    /// The times the server sent a presence channel's subscribers its member list again.
+    refreshed: AtomicU64,
     /// The messages the server published from its queue as it stopped.
     flushed: AtomicU64,
     /// Whether the server took itself out of the cluster as it stopped.
@@ -141,6 +143,11 @@ impl Scaling {
     /// Counts a stopped server whose presence members this server removed.
     pub(super) fn reaped(&self) {
         self.reaped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts a presence channel whose subscribers the server sent its member list again.
+    pub(super) fn refreshed(&self) {
+        self.refreshed.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Counts `messages` the server published from its queue as it stopped.
@@ -415,6 +422,13 @@ impl Scaling {
         );
         family(
             text,
+            "reverb_scaling_members_resent_total",
+            "counter",
+            "The times the server sent a presence channel's subscribers its member list again, after it dropped a member who joined or left.",
+            [(String::new(), load(&self.refreshed))],
+        );
+        family(
+            text,
             "reverb_scaling_flushed_total",
             "counter",
             "The messages the server published from its queue as it stopped.",
@@ -478,7 +492,7 @@ mod tests {
         }
 
         let rendered = metrics.render();
-        for (code, errors) in [(4001, 2), (4004, 2), (4009, 6), (4200, 6), (4201, 2), (4301, 6)] {
+        for (code, errors) in [(4001, 2), (4004, 2), (4009, 6), (4200, 4), (4201, 2), (4301, 6)] {
             let line = format!("reverb_errors_total{{code=\"{code}\"}} {errors}\n");
             assert!(rendered.contains(&line), "{rendered}");
         }
