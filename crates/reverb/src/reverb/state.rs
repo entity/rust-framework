@@ -447,15 +447,21 @@ mod redis {
     /// How long the task that delivers a channel's messages waits at the mark of a member list
     /// for the list itself, which Redis answers with over another connection. Normally the list
     /// is there first.
-    const MARK_WAITS: Duration = Duration::from_secs(1);
+    /// The task delivers nothing else while it waits, to any of its channels, so it doesn't wait
+    /// long, and has the list read again when it isn't there by then.
+    const MARK_WAITS: Duration = Duration::from_millis(250);
 
-    /// How long the server expects a member list it's reading, whose mark may never arrive.
+    /// How long the server expects the mark of a member list it's reading. A mark that hasn't
+    /// arrived by then was lost, as when the server's subscription was, so the server reads the
+    /// list again.
     const READING_KEPT: Duration = Duration::from_secs(30);
 
     /// A member list the server is reading for its own subscribers.
     #[derive(Debug)]
     pub(in crate::reverb) struct Reading {
         since: Instant,
+        /// The application and the channel the list is of.
+        place: (String, String),
         /// The list, once Redis has answered.
         list: oneshot::Receiver<String>,
     }
@@ -617,8 +623,21 @@ if limit == 0 then
 elseif count <= limit then
   members = redis.call('HGETALL', k.roster)
 else
-  members = redis.call('HSCAN', k.roster, 0, 'COUNT', limit)[2]
-  while #members > limit * 2 do table.remove(members) end
+  -- One scan may return fewer members than it's asked for, and a member more than once...
+  members = {}
+  local listed = {}
+  local cursor = '0'
+  repeat
+    local page = redis.call('HSCAN', k.roster, cursor, 'COUNT', limit)
+    cursor = page[1]
+    for i = 1, #page[2], 2 do
+      if #members < limit * 2 and not listed[page[2][i]] then
+        listed[page[2][i]] = true
+        members[#members + 1] = page[2][i]
+        members[#members + 1] = page[2][i + 1]
+      end
+    end
+  until cursor == '0' or #members >= limit * 2
 end
 local cached = false
 if ARGV[7] == '1' then cached = redis.call('GET', KEYS[5]) end
@@ -1039,19 +1058,22 @@ return receivers
             script.await
         }
 
-        /// When the server started on Redis's clock, which times the requests to restart, in
-        /// milliseconds since the Unix epoch: Redis's time, less how long the server had run when
-        /// it asked for it. The answer is no earlier than the server really started, and later
+        /// When the server started on Redis's clock, which times the requests to restart, and that
+        /// clock's time now, both in milliseconds since the Unix epoch. The server started at
+        /// Redis's time, less how long the server had run when it asked for it. The answer is no earlier than the server really started, and later
         /// by no more than the question took, so a request from before the server started never
         /// passes for a later one. A question that took long, as the first one on a new
         /// connection does, is asked once more.
-        async fn started(&self) -> crate::Result<u64> {
-            let mut started = 0;
+        async fn started(&self) -> crate::Result<(u64, u64)> {
+            let mut started = (0, 0);
             for _ in 0..2 {
                 let uptime = self.born.elapsed();
                 let (seconds, microseconds) = self.connection.command::<(u64, u64)>("TIME").await?;
                 let now = seconds * 1000 + microseconds / 1000;
-                started = now.saturating_sub(u64::try_from(uptime.as_millis()).unwrap_or(u64::MAX));
+                started = (
+                    now.saturating_sub(u64::try_from(uptime.as_millis()).unwrap_or(u64::MAX)),
+                    now,
+                );
                 if self.born.elapsed().saturating_sub(uptime) <= PROMPT {
                     break;
                 }
@@ -1249,7 +1271,7 @@ return receivers
             }
             // A server with no subscriber on the channel has nobody to send its members...
             if repair.refresh && app.holds_presence(channel) {
-                self.read_again(&app, state, channel).await;
+                self.read_again(shared, &app, state, channel).await;
             }
         }
 
@@ -1261,13 +1283,19 @@ return receivers
         /// list that already accounts for them: a member who joined and left again would stay in
         /// the subscribers' lists for good. So Redis marks the read among the channel's messages,
         /// and the task that delivers them sends the list when it gets to the mark.
-        async fn read_again(&self, app: &App, state: &State, channel: &str) {
+        async fn read_again(&self, shared: &Shared, app: &App, state: &State, channel: &str) {
             if !state.is_sharing() {
                 // What the server knows itself is all there is, and no read to put in its place...
                 app.resend(channel, None);
                 return;
             }
-            let (key, read) = state.reading(&self.node);
+            // A server that isn't subscribed never receives the mark, nor the messages it would put in order...
+            if *shared.subscribed.borrow() != Some(true) {
+                let known = self.known(app, state, channel, std::iter::empty(), true, None).await;
+                app.resend(channel, known.as_ref().map(|(roster, _)| roster.as_str()));
+                return;
+            }
+            let (key, read) = state.reading(&self.node, &app.settings.id, channel);
             match self
                 .known(app, state, channel, std::iter::empty(), true, Some(&key))
                 .await
@@ -1377,24 +1405,49 @@ return receivers
             }
         }
 
-        /// Expects the member list that this server, `node`, is about to read for its own
-        /// subscribers. Returns the key that marks the read among the scaling channel's messages,
-        /// and where the list goes once it's read.
-        pub(in crate::reverb) fn reading(&self, node: &str) -> (String, oneshot::Sender<String>) {
+        /// Expects the member list of `channel` that this server, `node`, is about to read for its
+        /// own subscribers. Returns the key that marks the read among the scaling channel's
+        /// messages, and where the list goes once it's read.
+        pub(in crate::reverb) fn reading(
+            &self,
+            node: &str,
+            app: &str,
+            channel: &str,
+        ) -> (String, oneshot::Sender<String>) {
             let key = format!("{node}.{}", self.ticket());
             let (read, list) = oneshot::channel();
-            let mut rosters = self.rosters.lock().unwrap_or_else(PoisonError::into_inner);
-            // A mark the server never received, as when it lost its subscription, leaves its list behind...
-            rosters.retain(|_, reading| reading.since.elapsed() < READING_KEPT);
-            rosters.insert(
-                key.clone(),
-                Reading {
-                    since: Instant::now(),
-                    list,
-                },
-            );
+            let reading = Reading {
+                since: Instant::now(),
+                place: (app.to_owned(), channel.to_owned()),
+                list,
+            };
+            self.rosters
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(key.clone(), reading);
 
             (key, read)
+        }
+
+        /// Has the member lists read again whose mark never arrived, as when the server lost its
+        /// subscription between the read and the mark. Their subscribers would otherwise keep
+        /// the list they had.
+        pub(in crate::reverb) fn read_lost_again(&self) {
+            let mut lost = Vec::new();
+            self.rosters
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|_, reading| {
+                    let waiting = reading.since.elapsed() < READING_KEPT;
+                    if !waiting {
+                        lost.push(reading.place.clone());
+                    }
+
+                    waiting
+                });
+            for (app, channel) in lost {
+                self.repair(&app, &channel, Repair::REFRESH);
+            }
         }
 
         /// Whether this server is reading the member list that `key` marks.
@@ -1626,15 +1679,15 @@ return receivers
             };
             if let Ok(beat) = &beat {
                 // Only the first request the server reads is told from an earlier one by when the server started...
-                let started = match restarts.is_first() {
+                let times = match restarts.is_first() {
                     true => tokio::time::timeout(PATIENCE, store.started())
                         .await
                         .ok()
                         .and_then(Result::ok),
-                    false => Some(0),
+                    false => Some((0, u64::MAX)),
                 };
-                if let Some(started) = started
-                    && let Some(restart) = restarts.read(beat.restart, started)
+                if let Some((started, now)) = times
+                    && let Some(restart) = restarts.read(beat.restart, started, now)
                 {
                     shared.restart(restart);
                 }
@@ -1751,6 +1804,7 @@ return receivers
                 Ok(false) | Err(_) => state.stale.store(true, Ordering::Relaxed),
             }
         }
+        state.read_lost_again();
         state.ask_again();
         if times.sharing_since.elapsed() >= store.timing.grace {
             let stopped = std::mem::take(&mut *state.stopped.lock().unwrap_or_else(PoisonError::into_inner));
@@ -1816,6 +1870,31 @@ return receivers
                 departed: None,
                 held: false,
             }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn members_whose_mark_never_arrives_are_read_again() {
+            let (state, _pending) = State::new();
+            let (lost, _read) = state.reading("1", "app", "presence-room");
+            tokio::time::sleep(READING_KEPT - Duration::from_secs(1)).await;
+            let (recent, _read) = state.reading("1", "app", "presence-lobby");
+
+            // The server still expects both marks...
+            state.read_lost_again();
+            assert!(state.is_reading(&lost) && state.is_reading(&recent));
+            assert_eq!(state.waiting_repair("app", "presence-room"), None);
+
+            // One of them is overdue, as when the server lost its subscription before the mark arrived, so its
+            // subscribers would keep the list they had...
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            state.read_lost_again();
+            assert!(!state.is_reading(&lost) && state.is_reading(&recent));
+            assert!(
+                state
+                    .waiting_repair("app", "presence-room")
+                    .is_some_and(|repair| repair.refresh && !repair.sync)
+            );
+            assert_eq!(state.waiting_repair("app", "presence-lobby"), None);
         }
 
         #[test]

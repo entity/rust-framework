@@ -76,7 +76,7 @@ impl Start {
             && !tls.covers(hostname)
         {
             console.warn(format!(
-                "The TLS certificate doesn't cover `{hostname}`, so browsers that connect to it will refuse it."
+                "The TLS certificate doesn't cover `{hostname}`, so clients that connect by that name will refuse it."
             ));
         }
         let tls = tls.map(|tls| tls.config);
@@ -104,7 +104,7 @@ impl Start {
             Box::pin(std::future::pending())
         } else {
             let read = async || crate::cache::get::<Request>(RESTART).await;
-            Box::pin(restarted(read, RESTART_POLL, now()).instrument(crate::foundation::telemetry::untraced()))
+            Box::pin(restarted(read, RESTART_POLL, now(), now).instrument(crate::foundation::telemetry::untraced()))
         };
         let address = (settings.host.as_str(), settings.port);
         let listener = tokio::net::TcpListener::bind(address)
@@ -149,11 +149,17 @@ impl Start {
             ));
         }
 
+        let mut again = stop.clone();
         let stop = Stop {
             signal: async move {
-                let _ = stop.wait_for(|stopped| *stopped).await;
+                let _ = stop.wait_for(|signals| *signals >= 1).await;
             },
             restart,
+            again: Box::pin(async move {
+                if again.wait_for(|signals| *signals >= 2).await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }),
         };
         let server = serve(listener, &settings, tls, metrics, scaling, log, stop);
         let mut server = std::pin::pin!(server);
@@ -212,24 +218,32 @@ fn misconfigured(apps: &[crate::config::reverb::App]) -> Option<String> {
 /// Traps the signals that stop the server: Ctrl+C and, on Unix, `SIGTERM` and `SIGTSTP`. A
 /// suspended server would keep its connections open without serving them, so the server stops on
 /// Ctrl+Z as well, as PHP Reverb does.
-fn trap_stop(console: &Console) -> std::io::Result<tokio::sync::watch::Receiver<bool>> {
+///
+/// Returns how many of them the server has received. The first tells it to stop, and a second one
+/// that it shouldn't wait for its shutdown delay first.
+fn trap_stop(console: &Console) -> std::io::Result<tokio::sync::watch::Receiver<u32>> {
     let mut signals = vec![Signal::Interrupt];
     #[cfg(unix)]
     signals.extend([Signal::Terminate, Signal::Unix(libc::SIGTSTP)]);
 
-    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let (stop, stopping) = tokio::sync::watch::channel(0);
     console.trap(signals, move |_| {
-        stop.send_replace(true);
+        stop.send_modify(|signals| *signals += 1);
     })?;
 
     Ok(stopping)
 }
 
 /// Completes with the first request to restart that `read` returns and the server has to
-/// [act on](Restarts), reading `every` so often. `started` is when the server started, in
-/// milliseconds since the Unix epoch. A request that can't be read is one the server hasn't seen
-/// yet.
-async fn restarted(read: impl AsyncFn() -> crate::Result<Option<Request>>, every: Duration, started: u64) -> Request {
+/// [act on](Restarts), reading `every` so often. `started` is when the server started on
+/// `clock`, which says the time in milliseconds since the Unix epoch. A request that can't be
+/// read is one the server hasn't seen yet.
+async fn restarted(
+    read: impl AsyncFn() -> crate::Result<Option<Request>>,
+    every: Duration,
+    started: u64,
+    clock: impl Fn() -> u64,
+) -> Request {
     let mut restarts = Restarts::default();
     // Whether the outage that's going on has logged why the server can't read the cache...
     let mut explained = false;
@@ -238,7 +252,7 @@ async fn restarted(read: impl AsyncFn() -> crate::Result<Option<Request>>, every
         match read().await {
             Ok(request) => {
                 explained = false;
-                if let Some(request) = restarts.read(request, started) {
+                if let Some(request) = restarts.read(request, started, clock()) {
                     return request;
                 }
             }
@@ -400,8 +414,8 @@ mod tests {
                     .expect("a request before the reads run out")
             };
 
-            // The server started at the sixth millisecond of the clock that times the requests...
-            (restarted(read, every, 6).await, started.elapsed())
+            // The server started at the sixth millisecond of its clock, which says it's the eighth by now...
+            (restarted(read, every, 6, || 8).await, started.elapsed())
         };
 
         // The request the cache held when the server started isn't for this server, and one that has expired or
@@ -432,6 +446,20 @@ mod tests {
         assert_eq!(
             watch(vec![Ok(Some(request(6))), Ok(Some(request(6))), Ok(Some(request(8)))]).await,
             (request(8), every * 2)
+        );
+
+        // The machine that asked may have a clock that's ahead of the server's. Its request looks as if it was
+        // made after any server started, so each server it restarted would restart again. A request from the
+        // future is one the server takes for seen, and acts on the next one...
+        assert_eq!(
+            watch(vec![Ok(Some(request(9))), Ok(Some(request(9))), Ok(Some(request(12)))]).await,
+            (request(12), every * 2)
+        );
+        // A clock that's behind makes a request look older than the server, which the server ignores when it
+        // reads it first, as it does the one that had it start...
+        assert_eq!(
+            watch(vec![Ok(Some(request(2))), Ok(Some(request(3)))]).await,
+            (request(3), every)
         );
     }
 }

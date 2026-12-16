@@ -65,6 +65,25 @@ pub(super) async fn upgrade(
         })
 }
 
+/// Why the server won't serve a new connection, if it won't.
+///
+/// A server that's stopping says so first, to a request that was in progress when it began to: a
+/// browser tries another server at once on that error, and gives up for good on a full
+/// application's, which this server is no longer the one to speak for. The connection limit comes
+/// before the origin, as in PHP Reverb. A page that isn't allowed to connect only learns that the
+/// application is full, which its limit tells any visitor it does allow.
+fn refusal(stopping: bool, full: bool, allowed: bool) -> Option<PusherError> {
+    if stopping {
+        Some(PusherError::Stopping)
+    } else if full {
+        Some(PusherError::OverConnectionQuota)
+    } else if !allowed {
+        Some(PusherError::OriginNotAllowed)
+    } else {
+        None
+    }
+}
+
 /// Tells the browser why the server won't serve it, then closes the connection.
 async fn refuse(mut socket: WebSocket, error: PusherError, log: &Log) {
     log.record(Activity::Refused { error });
@@ -210,19 +229,9 @@ impl Drop for Connection {
 impl Connection {
     async fn open(socket: WebSocket, app: Arc<App>, origin: Option<&str>, shared: &Shared) {
         let drain = shared.drain.subscribe();
-        // PHP Reverb checks the connection limit before the origin. A page that isn't allowed to connect only...
-        // learns that the application is full, which its limit tells any visitor it does allow...
-        if app.is_full() {
-            refuse(socket, PusherError::OverConnectionQuota, &app.log).await;
-            return;
-        }
-        if !allows(&app.settings.allowed_origins, origin) {
-            refuse(socket, PusherError::OriginNotAllowed, &app.log).await;
-            return;
-        }
-        // A request that was in progress when the server began to stop...
-        if drain.borrow().is_some() {
-            refuse(socket, PusherError::Stopping, &app.log).await;
+        let stopping = drain.borrow().is_some();
+        if let Some(error) = refusal(stopping, app.is_full(), allows(&app.settings.allowed_origins, origin)) {
+            refuse(socket, error, &app.log).await;
             return;
         }
 
@@ -534,6 +543,17 @@ fn matches_pattern(pattern: &str, value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_server_thats_stopping_says_so_before_anything_else() {
+        // A browser connects again at once on 4200, and never again on a full application's 4004...
+        assert_eq!(refusal(true, true, false), Some(PusherError::Stopping));
+        assert_eq!(refusal(true, false, true).map(PusherError::code), Some(4200));
+        assert_eq!(refusal(false, true, false), Some(PusherError::OverConnectionQuota));
+        assert_eq!(refusal(false, true, false).map(PusherError::code), Some(4004));
+        assert_eq!(refusal(false, false, false), Some(PusherError::OriginNotAllowed));
+        assert_eq!(refusal(false, false, true), None);
+    }
 
     #[test]
     fn origins_match_hosts_with_wildcards() {

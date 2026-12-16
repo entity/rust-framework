@@ -108,7 +108,7 @@ You may also configure four optional server settings in `.env` when your setup n
 | `REVERB_SERVER_SHUTDOWN_TIMEOUT` | `4` | How many seconds the server may take to [stop](#the-shutdown-timeout) once it's told to. |
 | `REVERB_SERVER_SHUTDOWN_DELAY` | `0` | How many seconds the server [keeps serving](#the-shutdown-delay) after it's told to stop, while its health check fails. |
 
-`REVERB_MAX_REQUEST_SIZE` counts a request's line and headers along with its body, for the HTTP API your application publishes through and for the request a browser opens its WebSocket with. A browser sends your site's cookies with that request when Reverb is on the same domain, so raise the limit if your cookies are large and browsers are answered `413` instead of connecting.
+`REVERB_MAX_REQUEST_SIZE` counts a request's line and headers along with its body, for the HTTP API your application publishes through and for the request a browser opens its WebSocket with. A browser sends your site's cookies with that request when Reverb is on the same domain, so raise the limit if your cookies are large and browsers are answered `413` instead of connecting. A browser that's refused this way keeps trying and never says why, so Reverb counts each refusal in [`reverb_requests_too_large_total`](#metrics) and [logs](#logs) it as `Request refused as too large`.
 
 Reverb also reads `REVERB_HOST`, the hostname your application and browsers connect to. `reverb:start` shows it when it starts, and warns you when the server's [TLS certificate](#tls) doesn't cover it. Pass `--hostname` to name another one for a single run.
 
@@ -145,6 +145,8 @@ Two more variables decide which connections the server accepts over TLS:
 | `REVERB_SERVER_TLS_MIN_VERSION` | `1.2` | The oldest TLS version the server accepts: `1.2` or `1.3`. |
 | `REVERB_SERVER_TLS_CLIENT_CA` | Unset | A PEM file of certificate authorities. When set, the server only accepts connections that present a certificate one of them signed, from browsers and from your application alike. |
 
+Only set `REVERB_SERVER_TLS_CLIENT_CA` when everything that connects to the server presents a client certificate. Laravel's own [`reverb` broadcaster](broadcasting.md#configuration) doesn't present one, and neither does a browser that hasn't been given one, nor a load balancer's health check of `GET /up`. So with the variable set, your application can no longer publish events to this server directly, and the server looks unhealthy to a balancer that checks it over TLS. The option is for a server that sits behind a proxy or a service mesh that makes the mutual TLS connections on behalf of your application and browsers, or that's published to by a client of your own that has a certificate.
+
 Reverb never serves TLS 1.1 or older, and can't read a private key that's protected by a passphrase. It doesn't look for a certificate that Laravel Herd or Valet generated for `REVERB_HOST`, as PHP Reverb does, so point `REVERB_SERVER_TLS_CERT` at the certificate you want it to serve.
 
 <a name="allowed-origins"></a>
@@ -174,7 +176,7 @@ Reverb checks that idle connections are still alive and caps message sizes and s
 
 A connection that would put its application over `REVERB_APP_MAX_CONNECTIONS` is refused with error `4004`, whatever its origin, and one from an origin that isn't allowed with error `4009`.
 
-Reverb doesn't limit how many members a presence channel has. `REVERB_APP_MAX_LISTED_MEMBERS` limits how many of them a new subscriber is sent, since a list of every member of a very large channel is a large message to build for each subscriber. A channel with more members still accepts subscribers, reports its full member `count`, and tells every subscriber of the members who join and leave. Echo's `here` callback then receives the listed members only. When the variable is unset, a server on its own lists every member, and servers that [scale](#shared-state) list 10,000. Pusher's hosted service, by comparison, [documents](https://pusher.com/docs/channels/using_channels/presence-channels/) a maximum of 100 members for a presence channel.
+Reverb doesn't limit how many members a presence channel has. `REVERB_APP_MAX_LISTED_MEMBERS` limits how many of them a new subscriber is sent, since a list of every member of a very large channel is a large message to build for each subscriber. A channel with more members still accepts subscribers, reports its full member `count`, and tells every subscriber of the members who join and leave. Echo's `here` callback then receives the listed members only. `pusher-js` keeps its own count from that message: it adds one for a member it didn't know who joins, and only takes one off when a member it has listed leaves. So when a member who wasn't listed leaves, its `members.count` stays one too high, until the browser subscribes again. When the variable is unset, a server on its own lists every member, and servers that [scale](#shared-state) list 10,000. Pusher's hosted service, by comparison, [documents](https://pusher.com/docs/channels/using_channels/presence-channels/) a maximum of 100 members for a presence channel.
 
 <a name="client-events"></a>
 ### Client events
@@ -559,7 +561,7 @@ Set the delay to a little more than your load balancer needs to notice: its heal
 
 On Kubernetes you can have the pod wait instead, with a `preStop` hook that sleeps, since Kubernetes sends `SIGTERM` only after the hook. The server then doesn't fail its health check during the wait, which doesn't matter there, as the endpoint is removed regardless. The hook's time counts towards the grace period as the delay does.
 
-A server that's told to [restart](#restarting-servers) waits out the same delay before it stops.
+A server that's told to [restart](#restarting-servers) waits out the same delay before it stops. A second `SIGTERM` or `Ctrl+C` during the delay ends it, and the server begins to stop at once.
 
 <a name="restarting-servers"></a>
 ### Restarting servers
@@ -579,7 +581,9 @@ How the signal reaches the servers depends on whether they [scale](#scaling):
 
 With scaling on, `reverb:restart` says how many servers received the message, and warns you when none did. Without it, the command can't tell how many servers read the cache.
 
-Either way, a server only acts on a request that was made after it started, so the servers your process manager starts again don't restart a second time. It tells by the time the request was made, even when it reads the request late, for example because it couldn't reach Redis at first. With scaling on that time is Redis's own, so the servers' clocks don't matter. Without scaling it's the clock of the machine that ran `reverb:restart`, which has to agree with the servers' clocks: a server only reads the request for the first time after it started, and ignores one from a machine whose clock is behind its own start. Run `reverb:restart` with the same `.env` as the servers, so that it finds the same Redis connection, scaling channel, and cache store.
+Either way, a server only acts on a request that was made after it started, so the servers your process manager starts again don't restart a second time. A server that's running when you run `reverb:restart` restarts when it next reads the request, whatever any clock says.
+
+A server can also read a request for the first time after the request was made, for example because it couldn't reach Redis or the cache when it started. It then compares the time the request carries with the time it started itself, and restarts when the request is the later of the two. With scaling on, both times are measured on the Redis server's clock, so no machine's clock matters. Without scaling, the request carries the time of the machine that ran `reverb:restart`, and the server compares it with its own clock. If that machine's clock is behind the server's by more than the server has been running, the server takes the request for an old one and keeps running. If its clock is ahead, the request seems to come from the future, which the server also takes for one it has seen, since it would otherwise restart every time it started until its own clock caught up. Keep the clocks of those machines in step, with NTP for example, or run `reverb:restart` again once the servers are reachable. Run `reverb:restart` with the same `.env` as the servers, so that it finds the same Redis connection, scaling channel, and cache store.
 
 By default every server begins to stop as soon as it hears of the request, so for a few seconds a cluster has no server accepting connections, and browsers keep retrying until the first one is back. To avoid that, pass `--spread` with a number of seconds, up to 3600:
 
@@ -630,6 +634,7 @@ Each entry names the connection by its socket ID in `socket`, and the `channel` 
 | `Reverb server stopped` | `debug` | |
 | `Reverb was told to restart` | `info` | `delay_ms` |
 | `Reverb was told to stop, and fails its health check until it does` | `info` | `delay` |
+| `Request refused as too large` | `debug` | `kind`, `head`, `body`, `limit` |
 | `Reverb is stopping, and telling its connections to connect again` | `info` | `connections`, `timeout` |
 | `Reverb closed its connections` | `info` | `drained`, `remaining` |
 | `Reverb closed its connections and left its cluster` | `info` | `drained`, `remaining`, `flushed`, `deregistered` |
@@ -645,6 +650,8 @@ Each entry names the connection by its socket ID in `socket`, and the `channel` 
 | `Event published` | `debug` | `app`, `event`, `channel`, `recipients` |
 | `Client event sent` | `debug` | `app`, `socket`, `event`, `channel`, `recipients` |
 | `Message received` | `trace` | `app`, `socket` |
+
+A request that's larger than [`REVERB_MAX_REQUEST_SIZE`](#server-address) is logged with its `kind`, which is `websocket` for a request that opens a connection and `api` for any other, and, when the request said how long its body is, the bytes of its line and headers in `head`, of its body in `body`, and the `limit`. The line never includes a header's value.
 
 A server that [stops](#how-a-server-stops) logs how many `connections` it had and its shutdown `timeout` in seconds, and then how many connections it `drained` and how many `remaining` ones hadn't closed in time. A server that scales logs the second line with how many queued messages it `flushed` and whether it `deregistered` from the cluster. A server that's told to [restart](#restarting-servers) logs how long it waits first, in `delay_ms`.
 
@@ -710,6 +717,7 @@ Once you [turn metrics on](#metrics-address), Reverb serves them in the Promethe
 | `reverb_rate_limited_total` | Counter | Messages refused because their connection was over its rate limit. |
 | `reverb_draining` | Gauge | `1` once the server is [stopping](#how-a-server-stops) and telling its connections to connect again, and `0` before. |
 | `reverb_restart_signals_total` | Counter | Times the server was told to [restart](#restarting-servers), which is `1` from then until the server exits. |
+| `reverb_requests_too_large_total` | Counter | Requests refused with `413` as larger than [`REVERB_MAX_REQUEST_SIZE`](#server-address), by `kind`: `websocket` for a request that opens a connection, whose headers alone were too large, or `api` for any other. They aren't counted for an application, since the server refuses them before it looks at which one they're for. |
 
 With [scaling](#scaling) on, each server also reports how it shares events with the others. A server counts an event in `reverb_events_published_total` and `reverb_client_events_total` when it delivers the event to its own connections, whichever server published it:
 
@@ -763,6 +771,6 @@ Reverb reads the same environment variables as [PHP Reverb](https://laravel.com/
 - **Request size.** `REVERB_MAX_REQUEST_SIZE` counts a request's line, headers, and body as PHP Reverb does, measured from the request as Reverb parsed it rather than from the bytes received, so the two can differ by the spaces around a header's value.
 - **Several applications.** You add them to the `reverb` section in a [configuration file](#serving-multiple-applications), since there's no `config/reverb.php` to list them in, and there are no custom application providers.
 - **TLS.** `REVERB_SERVER_TLS_CERT` and the [variables beside it](#tls) take the place of PHP's `options.tls` stream context. Reverb doesn't find Herd's or Valet's certificate for `REVERB_HOST`, serves TLS 1.2 and 1.3 only, and can't read a private key with a passphrase.
-- **Stopping and restarting.** A server [tells its connections to reconnect](#how-a-server-stops) a few at a time instead of closing them all at once, and a cluster hears of `reverb:restart` over its scaling channel.
+- **Stopping and restarting.** A server [tells its connections to reconnect](#how-a-server-stops) a few at a time instead of closing them all at once, and a cluster hears of `reverb:restart` over its scaling channel. From the moment a server is told to stop, `GET /up` answers `503` instead of `200`, and [`REVERB_SERVER_SHUTDOWN_DELAY`](#the-shutdown-delay) has it serve for a while longer before it begins to stop. PHP Reverb has neither.
 - **Monitoring.** Reverb reports [logs and Prometheus metrics](#monitoring) rather than recording to Laravel Pulse or Telescope, so `REVERB_PULSE_INGEST_INTERVAL` and `REVERB_TELESCOPE_INGEST_INTERVAL` have no effect.
 - **Where your application connects.** `REVERB_PORT` and `REVERB_SCHEME` default to `8080` and `http` for the [`reverb` broadcaster](broadcasting.md#configuration), which suits a local server, where PHP Reverb's configuration defaults them to `443` and `https`. Set both when your server is behind TLS.

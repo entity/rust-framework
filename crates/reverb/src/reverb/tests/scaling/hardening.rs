@@ -299,3 +299,38 @@ async fn a_server_restarts_on_a_request_made_since_it_started_however_late_it_re
     server.stopped(Duration::from_secs(4)).await;
     assert_eq!(server.metric("reverb_restart_signals_total").await, 1);
 }
+
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_REDIS_URL pointing to a disposable Redis server"]
+async fn a_server_that_isnt_subscribed_sends_its_members_again_without_waiting_for_a_mark() {
+    let channel = channel();
+    let server = Server::node(&redis(), &channel).await;
+    let mut watcher = server.subscriber("presence-room", Some(member(9))).await;
+    let mut wire = super::Wire::open(&channel).await;
+    let room = "3:app:presence-room";
+    stored::<i64>(
+        "HSET",
+        &format!("{channel}:presence:roster:{room}"),
+        &["7", r#"{"user_id":7}"#],
+    )
+    .await;
+    stored::<i64>("HSET", &format!("{channel}:presence:users:{room}"), &["7", "1:7"]).await;
+
+    // The server loses its subscription. The mark of the members it reads would never reach it, so it asks Redis
+    // for none, and its subscribers don't wait for one: they receive the members the server knows itself, as
+    // they do for as long as it hears nothing of the cluster...
+    server.shared.subscribed.send_replace(Some(false));
+    server.sharing(false).await;
+    server.shared.apps[0].members_missed("presence-room");
+
+    let again = watcher.receive().await;
+    assert_eq!(members(&again), json!({ "count": 1, "ids": [9], "hash": { "9": {} } }));
+    wire.publish(r#"{"type":"done"}"#).await;
+    loop {
+        let message = wire.next().await;
+        assert!(!message.contains("members_read"), "{message}");
+        if message.contains(r#""type":"done""#) {
+            break;
+        }
+    }
+}

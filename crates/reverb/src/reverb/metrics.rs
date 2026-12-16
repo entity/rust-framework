@@ -16,7 +16,7 @@ use tokio::sync::watch;
 use super::channel::Kind;
 use super::frame::PusherError;
 use super::scaling::Dropped;
-use super::{Activity, Reason};
+use super::{Activity, Oversized, Reason};
 
 /// What has happened on the server since it started.
 #[derive(Default)]
@@ -29,6 +29,8 @@ pub(super) struct Metrics {
     draining: AtomicU64,
     /// The times the server was told to restart.
     restarts: AtomicU64,
+    /// The requests the server refused as too large, of each [`Oversized`] kind.
+    too_large: [AtomicU64; Oversized::ALL.len()],
     pub(super) scaling: Scaling,
 }
 
@@ -234,6 +236,11 @@ impl Metrics {
         self.restarts.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Counts a request the server refused as too large.
+    pub(super) fn too_large(&self, kind: Oversized) {
+        self.too_large[kind as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
     /// The metrics in the Prometheus text format. What happens on an application's connections
     /// and channels carries the application's ID as its `app` label.
     pub(super) fn render(&self) -> String {
@@ -361,6 +368,16 @@ impl Metrics {
             "counter",
             "The times the server was told to restart.",
             [(String::new(), load(&self.restarts))],
+        );
+        family(
+            &mut text,
+            "reverb_requests_too_large_total",
+            "counter",
+            "The requests the server refused as larger than it accepts, by their kind.",
+            Oversized::ALL
+                .iter()
+                .zip(&self.too_large)
+                .map(|(kind, refused)| (format!("{{kind=\"{}\"}}", kind.as_str()), load(refused))),
         );
         if let Some(connected) = *self.scaling.connected.borrow() {
             self.scaling.render(&mut text, connected);
@@ -539,6 +556,9 @@ mod tests {
         }
         for (place, error) in PusherError::ALL.into_iter().enumerate() {
             assert_eq!(error as usize, place, "{error:?}");
+        }
+        for (place, kind) in Oversized::ALL.into_iter().enumerate() {
+            assert_eq!(kind as usize, place, "{kind:?}");
         }
     }
 

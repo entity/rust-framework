@@ -144,8 +144,13 @@ impl Restart {
 /// Which requests to restart a server acts on, of the ones it reads from where they're kept.
 ///
 /// A request stays where it's kept, so a server that starts reads the one that had it start. It
-/// acts on a request it reads for the first time only when the request was made after the server
+/// acts on a request it reads for the first time only when the request was made since the server
 /// started, which the request's time says, and from then on whenever it reads another one.
+///
+/// A request's time and the server's may come from the clocks of two machines. A request from a
+/// clock that's ahead looks as if it was made after any server started, and would have each
+/// server that it restarts restart again. So the first request a server reads also has to be from
+/// before now, on the server's clock: a request from the future is taken for one it has seen.
 #[derive(Debug, Default)]
 pub(super) struct Restarts {
     /// When the latest request the server has read was made, `0` when there was none.
@@ -163,13 +168,13 @@ impl Restarts {
     }
 
     /// The request to act on, if the server has to act on what it just read. `started` is when
-    /// the server started, on the clock that timed the request, in milliseconds since the Unix
-    /// epoch.
-    pub(super) fn read(&mut self, request: Option<Restart>, started: u64) -> Option<Restart> {
+    /// the server started and `now` the time it is, both in milliseconds since the Unix epoch,
+    /// on the clock the server compares the request's time with.
+    pub(super) fn read(&mut self, request: Option<Restart>, started: u64, now: u64) -> Option<Restart> {
         match (self.seen, request) {
             (None, request) => {
                 self.seen = Some(request.map_or(0, |request| request.at));
-                request.filter(|request| request.at > started)
+                request.filter(|request| started < request.at && request.at <= now)
             }
             (Some(seen), Some(request)) if request.at != seen => {
                 self.seen = Some(request.at);
@@ -1983,7 +1988,7 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
             // so it reads the channel's members again. Redis no longer lists the member, and marks its read among
             // the channel's messages. Another member joins after it...
             receive(&shared, &mut workers, &echoes, &member_event("member_added", 7));
-            let (key, read) = state.reading("1");
+            let (key, read) = state.reading("1", "app", "presence-room");
             let members = r#"{"presence":{"count":1,"ids":[9],"hash":{"9":{}}}}"#;
             read.send(members.to_owned()).unwrap();
             receive(&shared, &mut workers, &echoes, &mark(&key));
@@ -2013,7 +2018,7 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
             for _ in 0..4 {
                 receive(&shared, &mut workers, &echoes, &message("presence-room"));
             }
-            let (key, _read) = state.reading("1");
+            let (key, _read) = state.reading("1", "app", "presence-room");
             assert_eq!(state.waiting_repair("app", "presence-room"), None);
             receive(&shared, &mut workers, &echoes, &mark(&key));
             assert!(!state.is_reading(&key));
@@ -2026,7 +2031,7 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
             while waiting.try_recv().is_ok() {}
             assert!(state.repaired("app", "presence-room").refresh);
             assert_eq!(state.waiting_repair("app", "presence-room"), None);
-            let (key, read) = state.reading("1");
+            let (key, read) = state.reading("1", "app", "presence-room");
             drop(read);
             receive(&shared, &mut workers, &echoes, &mark(&key));
             let (app, message) = waiting.try_recv().unwrap();

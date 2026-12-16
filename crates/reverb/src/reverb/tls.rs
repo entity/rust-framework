@@ -35,9 +35,18 @@ pub(super) struct Certified {
 impl Certified {
     /// Whether the certificate names `hostname`, so a browser that connects to that hostname
     /// accepts it.
+    ///
+    /// A name written as a URL writes it, such as `[::1]` or `reverb.example.com.`, is the name
+    /// without its brackets or its last dot. A name that no certificate could cover isn't for
+    /// this check to complain about.
     pub(super) fn covers(&self, hostname: &str) -> bool {
+        let hostname = hostname
+            .strip_prefix('[')
+            .and_then(|address| address.strip_suffix(']'))
+            .unwrap_or(hostname);
+        let hostname = hostname.strip_suffix('.').unwrap_or(hostname);
         let Ok(name) = ServerName::try_from(hostname) else {
-            return false;
+            return true;
         };
 
         ParsedCertificate::try_from(&self.certificate)
@@ -92,12 +101,9 @@ pub(super) fn config(tls: &Tls, base: &Path) -> crate::Result<Certified> {
                 })?;
             let mut roots = RootCertStore::empty();
             for authority in read {
-                roots.add(authority).with_context(|| {
-                    format!(
-                        "`{}` holds a certificate that isn't a certificate authority's",
-                        authorities.display()
-                    )
-                })?;
+                roots
+                    .add(authority)
+                    .with_context(|| format!("`{}` holds a certificate that can't be read", authorities.display()))?;
             }
             let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
                 .build()
@@ -183,9 +189,11 @@ mod tests {
         std::fs::write(directory.join("localhost.pem"), CERTIFICATE).unwrap();
         std::fs::write(directory.join("localhost-key.pem"), KEY).unwrap();
         std::fs::write(directory.join("combined.pem"), format!("{CERTIFICATE}{KEY}")).unwrap();
-        let tls = |certificate: &str, key: Option<&str>| Tls {
-            key: key.map(Into::into),
-            ..Tls::new(certificate)
+        let tls = |certificate: &str, key: Option<&str>| {
+            let mut tls = Tls::new(certificate);
+            tls.key = key.map(Into::into);
+
+            tls
         };
 
         assert!(config(&tls("localhost.pem", Some("localhost-key.pem")), &directory).is_ok());
@@ -196,9 +204,11 @@ mod tests {
         assert!(error.contains("failed to read the TLS certificate"), "{error}");
 
         // The file of certificate authorities has to hold at least one...
-        let asking = |authorities: &str| Tls {
-            client_ca: Some(authorities.into()),
-            ..tls("combined.pem", None)
+        let asking = |authorities: &str| {
+            let mut tls = tls("combined.pem", None);
+            tls.client_ca = Some(authorities.into());
+
+            tls
         };
         std::fs::write(directory.join("ca.pem"), include_str!("testdata/ca.pem")).unwrap();
         assert!(config(&asking("ca.pem"), &directory).is_ok());
@@ -217,16 +227,20 @@ mod tests {
 
     #[test]
     fn knows_the_hostnames_its_certificate_covers() {
-        let tls = Tls {
-            key: Some("src/reverb/testdata/localhost-key.pem".into()),
-            ..Tls::new("src/reverb/testdata/localhost.pem")
-        };
+        let mut tls = Tls::new("src/reverb/testdata/localhost.pem");
+        tls.key = Some("src/reverb/testdata/localhost-key.pem".into());
         let certified = config(&tls, Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
 
         assert!(certified.covers("localhost"));
         assert!(certified.covers("127.0.0.1"));
         assert!(!certified.covers("ws.example.com"));
         assert!(!certified.covers("::1"));
-        assert!(!certified.covers("not a hostname"));
+        // A name as a URL writes it is the name without its brackets or its last dot...
+        assert!(certified.covers("localhost."));
+        assert!(!certified.covers("ws.example.com."));
+        assert!(!certified.covers("[::1]"));
+        assert!(!certified.covers("[2001:db8::1]"));
+        // and a name no certificate could cover isn't this check's to warn about...
+        assert!(certified.covers("not a hostname"));
     }
 }

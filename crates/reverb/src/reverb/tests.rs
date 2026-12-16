@@ -66,7 +66,7 @@ struct Server {
     /// Stops the server's tasks at once when it's sent `true`, as a crash does. Its connections stay open.
     stop: tokio::sync::watch::Sender<bool>,
     /// Tells the server to stop when it's sent `true`, as `SIGTERM` does.
-    terminate: tokio::sync::watch::Sender<bool>,
+    terminate: tokio::sync::watch::Sender<u32>,
     /// The server, which ends once it has stopped.
     running: tokio::task::JoinHandle<std::io::Result<()>>,
     /// What the server's requests and connections share, for the tests that put the server in a state that
@@ -121,14 +121,21 @@ impl Server {
         let router = server.router.clone();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let (terminate, mut terminated) = tokio::sync::watch::channel(false);
+        let (terminate, terminated) = tokio::sync::watch::channel(0);
         // A test that drops its server leaves it running, as the tests that came first expect...
-        let signal = async move {
-            if terminated.wait_for(|terminated| *terminated).await.is_err() {
-                std::future::pending::<()>().await;
+        let told = |times: u32| {
+            let mut terminated = terminated.clone();
+            async move {
+                if terminated.wait_for(|told| *told >= times).await.is_err() {
+                    std::future::pending::<()>().await;
+                }
             }
         };
-        let running = tokio::spawn(server.run(listener, None, None, Stop::on(signal)));
+        let told = Stop {
+            again: Box::pin(told(2)),
+            ..Stop::on(told(1))
+        };
+        let running = tokio::spawn(server.run(listener, None, None, told));
 
         Self {
             address,
@@ -143,7 +150,7 @@ impl Server {
 
     /// Tells the server to stop, as `SIGTERM` does.
     fn terminate(&self) {
-        self.terminate.send_replace(true);
+        self.terminate.send_modify(|told| *told += 1);
     }
 
     /// Waits until the server has stopped, which it has to within `window`.
@@ -817,6 +824,7 @@ async fn answers_unknown_paths_and_methods_as_php_reverb_does() {
 
 #[tokio::test]
 async fn a_request_counts_its_headers_and_body_towards_the_largest_request() {
+    let (lines, _guard) = Lines::capture();
     let reverb = Reverb {
         max_request_size: 1000,
         apps: vec![Settings::new("app", "key", SECRET)],
@@ -875,6 +883,37 @@ async fn a_request_counts_its_headers_and_body_towards_the_largest_request() {
     };
     assert_eq!(server.answer(open(1000)).await, too_large);
     assert_ne!(server.send(open(100)).await.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // A browser the server refuses this way keeps trying, so the server counts and logs each refusal, with the
+    // request's kind and size and nothing of what its headers held...
+    let (_, metrics) = server.metrics().await;
+    assert!(
+        metrics.contains(
+            "\nreverb_requests_too_large_total{kind=\"websocket\"} 1\nreverb_requests_too_large_total{kind=\"api\"} 3\n"
+        ),
+        "{metrics}"
+    );
+    let refused = lines.logged("Request refused as too large");
+    assert_eq!(refused.len(), 4);
+    let opening = &refused[3]["fields"];
+    assert_eq!(
+        (
+            &refused[3]["level"],
+            &opening["kind"],
+            &opening["limit"],
+            &opening["body"]
+        ),
+        (&json!("DEBUG"), &json!("websocket"), &json!(1000), &json!(0))
+    );
+    assert!(opening["head"].as_u64().is_some_and(|head| head > 1000), "{opening}");
+    assert_eq!(
+        refused
+            .iter()
+            .map(|line| line["fields"]["kind"].clone())
+            .collect::<Vec<_>>(),
+        ["api", "api", "api", "websocket"]
+    );
+    assert!(!lines.text().contains("xxxxxxxx"));
 }
 
 #[tokio::test]
@@ -1089,10 +1128,8 @@ async fn serves_secure_websockets_with_the_configured_certificate() {
     use rustls::pki_types::pem::PemObject as _;
     use rustls::pki_types::{CertificateDer, ServerName};
 
-    let tls = crate::config::reverb::Tls {
-        key: Some("src/reverb/testdata/localhost-key.pem".into()),
-        ..crate::config::reverb::Tls::new("src/reverb/testdata/localhost.pem")
-    };
+    let mut tls = crate::config::reverb::Tls::new("src/reverb/testdata/localhost.pem");
+    tls.key = Some("src/reverb/testdata/localhost-key.pem".into());
     let tls = super::tls::config(&tls, std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
         .unwrap()
         .config;
@@ -1154,12 +1191,10 @@ async fn asks_connections_for_a_certificate_and_a_tls_version_when_configured() 
     use rustls::pki_types::pem::PemObject as _;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 
-    let tls = crate::config::reverb::Tls {
-        key: Some("src/reverb/testdata/localhost-key.pem".into()),
-        min_version: crate::config::reverb::TlsVersion::V1_3,
-        client_ca: Some("src/reverb/testdata/client-ca.pem".into()),
-        ..crate::config::reverb::Tls::new("src/reverb/testdata/localhost.pem")
-    };
+    let mut tls = crate::config::reverb::Tls::new("src/reverb/testdata/localhost.pem");
+    tls.key = Some("src/reverb/testdata/localhost-key.pem".into());
+    tls.min_version = crate::config::reverb::TlsVersion::V1_3;
+    tls.client_ca = Some("src/reverb/testdata/client-ca.pem".into());
     let tls = super::tls::config(&tls, std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
         .unwrap()
         .config;
@@ -1420,6 +1455,10 @@ reverb_draining 0
 # HELP reverb_restart_signals_total The times the server was told to restart.
 # TYPE reverb_restart_signals_total counter
 reverb_restart_signals_total 0
+# HELP reverb_requests_too_large_total The requests the server refused as larger than it accepts, by their kind.
+# TYPE reverb_requests_too_large_total counter
+reverb_requests_too_large_total{kind=\"websocket\"} 0
+reverb_requests_too_large_total{kind=\"api\"} 0
 "
     );
 }

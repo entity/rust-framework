@@ -166,6 +166,7 @@ async fn restarting(
                 Err(_) => std::future::pending().await,
             }
         },
+        again: Box::pin(std::future::pending()),
     };
     let server =
         tokio::spawn(async move { serve(listener, &settings, None, None, None, Log::default(), stop_on).await });
@@ -318,5 +319,29 @@ async fn a_server_thats_told_to_stop_fails_its_health_check_and_serves_until_its
             .logged("Reverb is stopping, and telling its connections to connect again")
             .len(),
         1
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_thats_told_to_stop_twice_doesnt_wait_for_its_delay() {
+    let (delay, window) = (Duration::from_secs(60), Duration::from_secs(2));
+    let mut server = Server::stopping_after(delay, window).await;
+    let mut browser = server.browser().await;
+
+    let started = Instant::now();
+    server.terminate();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(health(&server).await.0, 503);
+    browser.send(json!({ "event": "pusher:ping" })).await;
+    assert_eq!(browser.receive().await["event"], "pusher:pong");
+
+    // Whoever asks a second time, as with another Ctrl+C, doesn't want to wait the rest of the minute...
+    server.terminate();
+    browser.drained().await;
+    server.stopped(window).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5) + window,
+        "{:?}",
+        started.elapsed()
     );
 }

@@ -89,7 +89,10 @@ fn tls_from_env(env: &Env) -> Option<Tls> {
 
 /// The certificate the Reverb server proves its identity with. A relative path resolves against
 /// the application's [base path](super::app::App::base_path).
+///
+/// Build one with [`Tls::new`] and set the fields you need, since later releases may add more.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Tls {
     /// The PEM file holding the certificate, followed by any intermediate certificates.
     pub certificate: PathBuf,

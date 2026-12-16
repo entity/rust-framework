@@ -33,7 +33,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::StatusCode;
-use axum::http::header::CONTENT_LENGTH;
+use axum::http::header::{CONTENT_LENGTH, UPGRADE};
 use axum::middleware::Next;
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::{get, post};
@@ -176,6 +176,9 @@ struct Stop<S, R> {
     /// Completes when the server is told to restart other than by its cluster, which
     /// [asks](Shared::restart) a server that scales.
     restart: R,
+    /// Completes when the server is told to stop once more, by someone who won't wait for its
+    /// [delay](Server::delay).
+    again: futures_util::future::BoxFuture<'static, ()>,
 }
 
 impl<S> Stop<S, std::future::Pending<Restart>> {
@@ -185,17 +188,19 @@ impl<S> Stop<S, std::future::Pending<Restart>> {
         Self {
             signal,
             restart: std::future::pending(),
+            again: Box::pin(std::future::pending()),
         }
     }
 }
 
 impl<S: Future<Output = ()>, R: Future<Output = Restart>> Stop<S, R> {
     /// Waits until the server has to stop. A server that's told to restart first waits for as
-    /// long as the request has it wait, unless it's told to stop meanwhile.
-    async fn wait(self, shared: &Shared) {
+    /// long as the request has it wait, unless it's told to stop meanwhile. Returns what
+    /// completes when the server is told to stop once more.
+    async fn wait(self, shared: &Shared) -> futures_util::future::BoxFuture<'static, ()> {
         let mut signal = std::pin::pin!(self.signal);
         let restart = tokio::select! {
-            () = &mut signal => return,
+            () = &mut signal => return self.again,
             restart = self.restart => restart,
             restart = shared.restart_asked() => restart,
         };
@@ -213,6 +218,8 @@ impl<S: Future<Output = ()>, R: Future<Output = Restart>> Stop<S, R> {
             () = &mut signal => {}
             () = tokio::time::sleep(delay) => {}
         }
+
+        self.again
     }
 }
 
@@ -337,10 +344,10 @@ impl Server {
         };
         let serving = async {
             let mut server = std::pin::pin!(server);
-            tokio::select! {
+            let again = tokio::select! {
                 served = &mut server => return served,
-                () = stop.wait(&shared) => {}
-            }
+                again = stop.wait(&shared) => again,
+            };
             // The health check fails from now on. A load balancer needs a few checks to notice, so the server...
             // serves as before for as long as it's given to, and refuses nothing a balancer still sends it...
             shared.stopping.store(true, Ordering::Relaxed);
@@ -350,9 +357,11 @@ impl Server {
                     delay = delay.as_secs(),
                     "Reverb was told to stop, and fails its health check until it does"
                 );
+                // Whoever tells the server to stop a second time doesn't want to wait for the delay...
                 tokio::select! {
                     served = &mut server => return served,
                     () = tokio::time::sleep(delay) => {}
+                    () = again => {}
                 }
             }
 
@@ -402,6 +411,7 @@ impl Server {
 }
 
 fn router(shared: Arc<Shared>, settings: &Reverb) -> Router {
+    let log = shared.log.clone();
     let routes = Router::new()
         .route("/app/{key}", get(connection::upgrade))
         .route("/apps/{app}/events", post(api::events))
@@ -425,9 +435,19 @@ fn router(shared: Arc<Shared>, settings: &Reverb) -> Router {
         .fallback(async || (StatusCode::NOT_FOUND, "Not found."))
         .method_not_allowed_fallback(async || (StatusCode::METHOD_NOT_ALLOWED, "Method not allowed."))
         .layer(axum::middleware::from_fn_with_state(
-            settings.max_request_size,
+            Limit {
+                max: settings.max_request_size,
+                log,
+            },
             limit_request_size,
         ))
+}
+
+/// The largest request the server accepts, and where it reports the ones it refuses.
+#[derive(Clone)]
+struct Limit {
+    max: usize,
+    log: Log,
 }
 
 /// Refuses a request that's larger than `max` bytes with a `413` response, and has the handlers
@@ -435,18 +455,52 @@ fn router(shared: Arc<Shared>, settings: &Reverb) -> Router {
 ///
 /// The request's line and headers count along with its body, as in PHP Reverb, so the limit
 /// covers the request that opens a WebSocket too.
-async fn limit_request_size(State(max): State<usize>, mut request: Request, next: Next) -> Response {
+///
+/// A browser whose cookies and other headers put its request over the limit can't connect, and
+/// keeps trying, so the server reports each request it refuses here: what kind it was and how
+/// large, and nothing of what it carried.
+async fn limit_request_size(State(limit): State<Limit>, mut request: Request, next: Next) -> Response {
     let declared = request
         .headers()
         .get(CONTENT_LENGTH)
         .and_then(|length| length.to_str().ok()?.parse::<usize>().ok())
         .unwrap_or(0);
-    match max.checked_sub(head_size(&request)) {
+    let head = head_size(&request);
+    match limit.max.checked_sub(head) {
         Some(remaining) if declared <= remaining => {
             DefaultBodyLimit::max(remaining).apply(&mut request);
             next.run(request).await
         }
-        _ => payload_too_large(),
+        _ => {
+            let upgrade = request.headers().get(UPGRADE).and_then(|upgrade| upgrade.to_str().ok());
+            let kind = match upgrade {
+                Some(upgrade) if upgrade.eq_ignore_ascii_case("websocket") => Oversized::WebSocket,
+                _ => Oversized::Api,
+            };
+            limit.log.too_large(kind, Some((head, declared, limit.max)));
+
+            payload_too_large()
+        }
+    }
+}
+
+/// What kind of request the server refused as too large.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Oversized {
+    /// A request to open a WebSocket, whose headers alone are over the limit.
+    WebSocket,
+    /// Any other request, which is the HTTP API's unless it's for no route at all.
+    Api,
+}
+
+impl Oversized {
+    const ALL: [Self; 2] = [Self::WebSocket, Self::Api];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::WebSocket => "websocket",
+            Self::Api => "api",
+        }
     }
 }
 
@@ -550,6 +604,24 @@ impl Log {
         if let Some(counters) = &self.counters {
             counters.sent(messages);
         }
+    }
+
+    /// Records a request the server refused as too large: its `kind`, and in `sizes`, when the
+    /// request said how long its body is, the size of its line and headers, of that body, and
+    /// the largest request the server accepts. The log says nothing of what the request held.
+    /// It's refused before the server looks at which application it's for.
+    fn too_large(&self, kind: Oversized, sizes: Option<(usize, usize, usize)>) {
+        if let Some(metrics) = &self.metrics {
+            metrics.too_large(kind);
+        }
+        tracing::debug!(
+            target: TARGET,
+            kind = kind.as_str(),
+            head = sizes.map(|(head, _, _)| head),
+            body = sizes.map(|(_, body, _)| body),
+            limit = sizes.map(|(_, _, limit)| limit),
+            "Request refused as too large"
+        );
     }
 }
 
