@@ -267,7 +267,7 @@ To fill a JSON column from a form, mark its struct `#[laravel::input]` instead o
 #[laravel::input]
 #[derive(Clone, Debug, PartialEq, Serialize, db::Json)]
 pub struct Preferences {
-    #[validate(one_of("light", "dark"))]
+    #[validate(one_of(["light", "dark"]))]
     pub theme: String,
     pub notifications: bool,
 }

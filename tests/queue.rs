@@ -119,6 +119,34 @@ async fn records(app: &Application) -> Vec<String> {
     app.resolve::<Records>().await.all()
 }
 
+#[derive(Queueable)]
+struct Flush;
+
+#[job]
+impl Flush {
+    async fn handle(self, records: Inject<Records>) {
+        laravel::context::on_finish(move || async move {
+            records.push("job");
+            Ok(())
+        });
+    }
+}
+
+#[tokio::test]
+async fn on_finish_callbacks_for_a_job_run_separately_from_the_callers_callbacks() {
+    let app = configure("sync").create();
+    app.scope(async || {
+        laravel::context::on_finish(|| async {
+            laravel::resolve::<Records>().await?.push("scope");
+            Ok(())
+        });
+        Flush.dispatch_sync().await.unwrap();
+        assert_eq!(records(&app).await, ["job"]);
+    })
+    .await;
+    assert_eq!(records(&app).await, ["job", "scope"]);
+}
+
 #[tokio::test]
 async fn the_sync_connection_runs_jobs_in_a_fresh_context_with_the_dispatching_contexts_values() {
     let app = configure("sync").create();

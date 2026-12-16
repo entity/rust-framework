@@ -19,6 +19,12 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use aws_config::SdkConfig;
+use aws_config::ecs::EcsCredentialsProvider;
+use aws_config::imds::credentials::ImdsCredentialsProvider;
+use aws_config::meta::credentials::CredentialsProviderChain;
+use aws_config::provider_config::ProviderConfig;
+use aws_config::web_identity_token::WebIdentityTokenCredentialsProvider;
 use aws_sdk_sqs::Client;
 use aws_sdk_sqs::config::{BehaviorVersion, Credentials, Region};
 use aws_sdk_sqs::error::{DisplayErrorContext, ProvideErrorMetadata};
@@ -61,29 +67,20 @@ pub(crate) struct Sqs {
 
 impl Sqs {
     pub(crate) async fn connect(config: &SqsQueue) -> Self {
-        let mut loader = aws_config::defaults(BehaviorVersion::latest()).http_client(
-            aws_smithy_http_client::Builder::new()
-                .tls_provider(Provider::Rustls(CryptoMode::AwsLc))
-                .build_https(),
-        );
-        if let Some(region) = &config.region {
-            loader = loader.region(Region::new(region.clone()));
-        }
-        if let Some(endpoint) = &config.endpoint {
-            loader = loader.endpoint_url(endpoint);
-        }
-        if let Some(credentials) = &config.credentials {
-            loader = loader.credentials_provider(Credentials::new(
-                &credentials.key,
-                &credentials.secret,
-                credentials.token.clone(),
-                None,
-                "laravel",
-            ));
-        }
+        Self::with(config, &aws_config(config, Ambient::Any).await, Ambient::Any)
+    }
 
+    /// Connects to Laravel Cloud's managed queues, which live in Laravel Cloud's AWS account. An
+    /// application's own `AWS_*` keys and endpoints, such as its S3 disk's, belong to another
+    /// account or service, so without credentials from Laravel Cloud only the role Laravel Cloud
+    /// gives the application signs.
+    pub(crate) async fn connect_to_cloud(config: &SqsQueue) -> Self {
+        Self::with(config, &aws_config(config, Ambient::Platform).await, Ambient::Platform)
+    }
+
+    fn with(config: &SqsQueue, aws: &SdkConfig, ambient: Ambient) -> Self {
         Self {
-            client: Client::new(&loader.load().await),
+            client: Client::from_conf(sqs_config(config, aws, ambient)),
             prefix: config.prefix.trim_end_matches('/').to_owned(),
             suffix: config.suffix.clone(),
             overflow: config.overflow.clone(),
@@ -678,9 +675,149 @@ fn remaining_wait(now: SystemTime, available: i64) -> Option<Duration> {
     (!wait.is_zero()).then_some(wait)
 }
 
+/// Where a connection without a key of its own finds its credentials.
+#[derive(Clone, Copy)]
+enum Ambient {
+    /// Everywhere the AWS SDK looks, starting with the `AWS_*` environment variables.
+    Any,
+    /// Only the role the platform gives the application: a web identity token, the container's
+    /// credentials, or the instance's.
+    Platform,
+}
+
+async fn aws_config(config: &SqsQueue, ambient: Ambient) -> SdkConfig {
+    let http = aws_smithy_http_client::Builder::new()
+        .tls_provider(Provider::Rustls(CryptoMode::AwsLc))
+        .build_https();
+    let region = config.region.clone().map(Region::new);
+    let mut loader = aws_config::defaults(BehaviorVersion::latest()).http_client(http.clone());
+    if let Some(region) = &region {
+        loader = loader.region(region.clone());
+    }
+    if let Some(endpoint) = &config.endpoint {
+        loader = loader.endpoint_url(endpoint);
+    }
+    match (&config.credentials, ambient) {
+        (Some(credentials), _) => {
+            loader = loader.credentials_provider(Credentials::new(
+                &credentials.key,
+                &credentials.secret,
+                credentials.token.clone(),
+                None,
+                "laravel",
+            ));
+        }
+        (None, Ambient::Platform) => {
+            let platform = ProviderConfig::default()
+                .with_behavior_version(Some(BehaviorVersion::latest()))
+                .with_http_client(http)
+                .with_region(region);
+            loader = loader.credentials_provider(
+                CredentialsProviderChain::first_try(
+                    "WebIdentityToken",
+                    WebIdentityTokenCredentialsProvider::builder()
+                        .configure(&platform)
+                        .build(),
+                )
+                .or_else(
+                    "EcsContainer",
+                    EcsCredentialsProvider::builder().configure(&platform).build(),
+                )
+                .or_else(
+                    "Ec2InstanceMetadata",
+                    ImdsCredentialsProvider::builder().configure(&platform).build(),
+                ),
+            );
+        }
+        (None, Ambient::Any) => {}
+    }
+
+    loader.load().await
+}
+
+fn sqs_config(config: &SqsQueue, aws: &SdkConfig, ambient: Ambient) -> aws_sdk_sqs::Config {
+    let mut sqs = aws_sdk_sqs::config::Builder::from(aws);
+    if matches!(ambient, Ambient::Platform) && config.endpoint.is_none() {
+        sqs.set_endpoint_url(None);
+    }
+
+    sqs.build()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cloud_connections_ignore_ambient_endpoint_urls_unless_configured() {
+        use aws_sdk_sqs::config::interceptors::BeforeTransmitInterceptorContextRef;
+        use aws_sdk_sqs::config::{ConfigBag, Intercept, RuntimeComponents};
+        use aws_sdk_sqs::error::BoxError;
+
+        #[derive(Debug, Default)]
+        struct CaptureUri(Arc<Mutex<Option<String>>>);
+
+        impl Intercept for CaptureUri {
+            fn name(&self) -> &'static str {
+                "capture-uri"
+            }
+
+            fn read_before_transmit(
+                &self,
+                context: &BeforeTransmitInterceptorContextRef<'_>,
+                _runtime_components: &RuntimeComponents,
+                _cfg: &mut ConfigBag,
+            ) -> std::result::Result<(), BoxError> {
+                *self.0.lock().unwrap() = Some(context.request().uri().to_owned());
+                Err("captured".into())
+            }
+        }
+
+        async fn resolved_uri(config: &SqsQueue, aws: &SdkConfig, ambient: Ambient) -> String {
+            let captured = Arc::new(Mutex::new(None));
+            let client = Client::from_conf(
+                sqs_config(config, aws, ambient)
+                    .to_builder()
+                    .credentials_provider(Credentials::new("k", "s", None, None, "test"))
+                    .interceptor(CaptureUri(Arc::clone(&captured)))
+                    .build(),
+            );
+            let _ = client
+                .send_message()
+                .queue_url("https://sqs.us-east-1.amazonaws.com/123456789012/default")
+                .message_body("{}")
+                .send()
+                .await;
+
+            captured.lock().unwrap().clone().expect("request URI was resolved")
+        }
+
+        let aws = SdkConfig::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .endpoint_url("https://r2.example.test")
+            .build();
+        let without_endpoint = crate::config::queue::SqsQueue::new().region("us-east-1");
+        let with_endpoint = without_endpoint.clone().endpoint("http://127.0.0.1:9324");
+        let aws_with_endpoint = SdkConfig::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .endpoint_url("http://127.0.0.1:9324")
+            .build();
+
+        assert_eq!(
+            resolved_uri(&without_endpoint, &aws, Ambient::Any).await,
+            "https://r2.example.test/"
+        );
+        assert_eq!(
+            resolved_uri(&without_endpoint, &aws, Ambient::Platform).await,
+            "https://sqs.us-east-1.amazonaws.com/"
+        );
+        assert_eq!(
+            resolved_uri(&with_endpoint, &aws_with_endpoint, Ambient::Platform).await,
+            "http://127.0.0.1:9324/"
+        );
+    }
 
     #[test]
     fn releases_wait_at_most_until_twelve_hours_after_the_receipt() {

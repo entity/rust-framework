@@ -544,7 +544,7 @@ async fn builtin_messages_display_typed_values_like_classic() {
         name: Option<String>,
         #[validate(required_unless(mode, Value::Null))]
         address: Option<String>,
-        #[validate(doesnt_contain(Value::Null, json!(["admin"]), true))]
+        #[validate(doesnt_contain([Value::Null, json!(["admin"]), true]))]
         roles: Vec<Value>,
     }
 

@@ -99,7 +99,7 @@ async fn advance_run(
         otel.status_code = tracing::field::Empty,
     );
     let advanced = advancing
-        .scope(advance_claimed(
+        .run_work(advance_claimed(
             store,
             record,
             entries,

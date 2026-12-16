@@ -409,6 +409,21 @@ impl fmt::Debug for Dispatcher {
     }
 }
 
+/// Whether the current application has registered any listeners for `E`.
+///
+/// Queued listeners and listeners that run at dispatch count. Broadcasting and
+/// [faking](fn@fake) an event don't register listeners.
+///
+/// # Panics
+///
+/// Panics outside an application context.
+#[track_caller]
+pub fn has_listeners<E: Send + Sync + 'static>() -> bool {
+    let context = Context::expect("laravel::event::has_listeners()");
+    let dispatcher = Dispatcher::of(context.services());
+    dispatcher.listeners.contains_key(&TypeId::of::<E>())
+}
+
 /// Dispatch an event and await its listeners in registration order.
 ///
 /// Dispatching runs every listener registered for this exact event type. When the event

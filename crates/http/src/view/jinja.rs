@@ -231,6 +231,7 @@ impl Engine for MiniJinja {
             Value::from_serialize(layers.view),
             error_context(&layers),
             Value::from(markup),
+            Value::from_iter(template.values.iter().cloned()),
         ]);
 
         let failed = |error: minijinja::Error| template_error(error, template, &prepared.environment);
@@ -525,6 +526,7 @@ fn hidden_helpers<'e>(
                 .iter()
                 .any(|layer| layer.contains_key(*name))
                 || layers.markup.iter().any(|(markup, _)| markup == name)
+                || template.values.iter().any(|(value, _)| value == name)
         })
         .collect();
     hidden.sort_unstable();

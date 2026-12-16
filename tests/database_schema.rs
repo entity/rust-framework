@@ -83,7 +83,7 @@ fn creating_a_table_compiles_for_sqlite() {
     assert_eq!(
         sql(&sqlite().schema().create("posts", posts)),
         [
-            "create table `posts` (`id` integer primary key autoincrement not null, `user_id` integer not null, `title` varchar not null, `slug` varchar not null, `body` text null, `status` varchar not null default 'draft', `votes` integer not null default 0, `price` numeric not null default (-1.5), `featured` tinyint(1) not null default 0, `tags` text null, `quantity` integer not null default 1, `total` integer generated always as (`price` * `quantity`) stored, `published_at` datetime null default current_timestamp, `created_at` datetime null, `updated_at` datetime null, `deleted_at` datetime null, constraint `posts_user_id_foreign` foreign key (`user_id`) references `users` (`id`) on delete cascade, constraint `posts_votes_check` check (`votes` >= 0))",
+            "create table `posts` (`id` integer primary key autoincrement not null, `user_id` integer not null, `title` varchar not null, `slug` varchar not null, `body` text null, `status` varchar not null default 'draft', `votes` integer not null default 0, `price` numeric not null default -1.5, `featured` tinyint(1) not null default 0, `tags` text null, `quantity` integer not null default 1, `total` integer generated always as (`price` * `quantity`) stored, `published_at` datetime null default current_timestamp, `created_at` datetime null, `updated_at` datetime null, `deleted_at` datetime null, constraint `posts_user_id_foreign` foreign key (`user_id`) references `users` (`id`) on delete cascade, constraint `posts_votes_check` check (`votes` >= 0))",
             "create unique index `posts_slug_unique` on `posts` (`slug`)",
             "create index `posts_user_id_published_at_index` on `posts` (`user_id`, `published_at`)",
         ]
@@ -96,7 +96,7 @@ fn creating_a_table_compiles_for_postgres() {
     assert_eq!(
         sql(&postgres().schema().create("posts", posts)),
         [
-            r#"create table "posts" ("id" bigserial not null primary key, "user_id" bigint not null, "title" varchar(255) not null, "slug" varchar(100) not null, "body" text null, "status" varchar(255) not null default E'draft', "votes" integer not null default 0, "price" decimal(8, 2) not null default (-1.5), "featured" boolean not null default FALSE, "tags" json null, "quantity" integer not null default 1, "total" integer generated always as ("price" * "quantity") stored, "published_at" timestamp(6) without time zone null default current_timestamp, "created_at" timestamp(6) without time zone null, "updated_at" timestamp(6) without time zone null, "deleted_at" timestamp(6) without time zone null, constraint "posts_user_id_foreign" foreign key ("user_id") references "users" ("id") on delete cascade, constraint "posts_votes_check" check ("votes" >= 0))"#,
+            r#"create table "posts" ("id" bigserial not null primary key, "user_id" bigint not null, "title" varchar(255) not null, "slug" varchar(100) not null, "body" text null, "status" varchar(255) not null default E'draft', "votes" integer not null default 0, "price" decimal(8, 2) not null default -1.5, "featured" boolean not null default FALSE, "tags" json null, "quantity" integer not null default 1, "total" integer generated always as ("price" * "quantity") stored, "published_at" timestamp(6) without time zone null default current_timestamp, "created_at" timestamp(6) without time zone null, "updated_at" timestamp(6) without time zone null, "deleted_at" timestamp(6) without time zone null, constraint "posts_user_id_foreign" foreign key ("user_id") references "users" ("id") on delete cascade, constraint "posts_votes_check" check ("votes" >= 0))"#,
             r#"comment on column "posts"."body" is E'The post''s body'"#,
             r#"alter table "posts" add constraint "posts_slug_unique" unique ("slug")"#,
             r#"create index "posts_user_id_published_at_index" on "posts" ("user_id", "published_at")"#,
@@ -109,7 +109,7 @@ fn creating_a_table_compiles_for_postgres() {
 #[test]
 fn creating_a_table_compiles_for_mysql_and_mariadb() {
     let expected = [
-        "create table `posts` (`id` bigint unsigned not null auto_increment primary key, `user_id` bigint unsigned not null, `title` varchar(255) not null, `slug` varchar(100) not null, `body` text null comment 'The post''s body', `status` varchar(255) not null default _utf8mb4 X'6472616674', `votes` int unsigned not null default 0, `price` decimal(8, 2) not null default (-1.5), `featured` tinyint(1) not null default 0, `tags` json null, `quantity` int not null default 1, `total` int generated always as (`price` * `quantity`) stored, `published_at` datetime(6) null default current_timestamp(6), `created_at` datetime(6) null, `updated_at` datetime(6) null, `deleted_at` datetime(6) null, constraint `posts_user_id_foreign` foreign key (`user_id`) references `users` (`id`) on delete cascade, constraint `posts_votes_check` check (`votes` >= 0)) comment = 'Blog posts'",
+        "create table `posts` (`id` bigint unsigned not null auto_increment primary key, `user_id` bigint unsigned not null, `title` varchar(255) not null, `slug` varchar(100) not null, `body` text null comment 'The post''s body', `status` varchar(255) not null default _utf8mb4 X'6472616674', `votes` int unsigned not null default 0, `price` decimal(8, 2) not null default -1.5, `featured` tinyint(1) not null default 0, `tags` json null, `quantity` int not null default 1, `total` int generated always as (`price` * `quantity`) stored, `published_at` datetime(6) null default current_timestamp(6), `created_at` datetime(6) null, `updated_at` datetime(6) null, `deleted_at` datetime(6) null, constraint `posts_user_id_foreign` foreign key (`user_id`) references `users` (`id`) on delete cascade, constraint `posts_votes_check` check (`votes` >= 0)) comment = 'Blog posts'",
         "alter table `posts` add unique `posts_slug_unique`(`slug`)",
         "alter table `posts` add index `posts_user_id_published_at_index`(`user_id`, `published_at`)",
     ];
@@ -330,7 +330,7 @@ fn changing_columns_compiles_for_postgres() {
         sql(&postgres().schema().alter("users", changed_columns)),
         [
             r#"alter table "users" alter column "name" type varchar(50), alter column "name" drop not null, alter column "name" drop default"#,
-            r#"alter table "users" alter column "votes" type integer, alter column "votes" set not null, alter column "votes" set default 5"#,
+            r#"alter table "users" alter column "votes" type integer, alter column "votes" set not null, alter column "votes" drop default, alter column "votes" set default 5"#,
             r#"comment on column "users"."name" is null"#,
             r#"comment on column "users"."votes" is E'Up minus down'"#,
         ]
@@ -1042,10 +1042,14 @@ async fn execution_contract(db: Connection) -> laravel::Result<()> {
     db.schema()
         .alter("sb_users", |table| {
             table.string("nickname").nullable().instant();
+            // A negative default is a literal too, which MySQL adds without copying the table...
+            table.integer("rank").default(-1).instant();
             table.rename_column("motto", "tagline");
             table.rename_index("sb_users_email_unique", "sb_users_mail_unique");
         })
         .await?;
+    let ranks = users().pluck::<i64>("rank").await?;
+    assert!(!ranks.is_empty() && ranks.iter().all(|rank| *rank == -1), "{ranks:?}");
     assert!(db.schema().has_column("sb_users", "tagline").await?);
     assert!(db.schema().has_index("sb_users", "sb_users_mail_unique").await?);
     assert!(!db.schema().has_index("sb_users", "sb_users_email_unique").await?);
@@ -1146,6 +1150,30 @@ async fn execution_contract(db: Connection) -> laravel::Result<()> {
         "the new values are still checked"
     );
     assert_eq!(tickets().pluck::<i64>("id").await?, [1, 2]);
+    // So is turning an integer flag into a boolean, whose old default PostgreSQL can't cast to it...
+    db.schema()
+        .alter("sb_tickets", |table| {
+            table.integer("urgent").default(1);
+        })
+        .await?;
+    db.schema()
+        .alter("sb_tickets", |table| {
+            table
+                .boolean("urgent")
+                .default(false)
+                .change()
+                .using(db::raw!("urgent <> 0"));
+        })
+        .await?;
+    tickets().insert(values! { status: "open" }).await?;
+    assert_eq!(tickets().filter(col("urgent").eq(true)).count().await?, 2);
+    assert_eq!(
+        tickets()
+            .filter(col("status").eq("open"))
+            .value::<bool>("urgent")
+            .await?,
+        Some(false)
+    );
 
     db.schema()
         .alter("sb_tickets", |table| {

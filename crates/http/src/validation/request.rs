@@ -109,10 +109,10 @@ impl Request {
             .headers()
             .get("precognition-validate-only")
             .map(|header| {
-                let invalid = || crate::abort_with(400, "Invalid Precognition-Validate-Only header.");
-                let value = header.to_str().map_err(|_| invalid())?;
-                let pattern = regex::escape(value).replace(r"\*", "[^.]+").replace(',', "|");
-                regex::Regex::new(&format!(r"\A(?:{pattern})\z")).map_err(|_| invalid())
+                header
+                    .to_str()
+                    .map(super::ValidateOnly::new)
+                    .map_err(|_| crate::abort_with(400, "Invalid Precognition-Validate-Only header."))
             })
             .transpose()?;
         let input = self.input_tree();
@@ -127,7 +127,7 @@ impl Request {
     async fn check_input<T: DeserializeOwned + ValidatesRequest + Send>(
         &self,
         input: &InputObject,
-        only: Option<regex::Regex>,
+        only: Option<super::ValidateOnly>,
     ) -> Result<(Option<T>, super::InvalidInput), ValidationError> {
         let declared = T::declared_rules();
         self.hide_passwords(declared.password_paths(input));

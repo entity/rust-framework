@@ -206,7 +206,7 @@ impl Tick {
     async fn run(&self, app: &Arc<App>) -> Result<()> {
         let span = self.span();
         let outcome = Context::new(Arc::clone(app), None)
-            .scope(panic::catch((self.call)()))
+            .run_work(panic::catch((self.call)()))
             .instrument(span.clone())
             .await;
         if let Err(error) = &outcome {
@@ -222,7 +222,7 @@ impl Tick {
 
         context
             .clone()
-            .scope(async {
+            .run_work(async {
                 let run = panic::catch(async {
                     if self.condition.as_ref().is_none_or(|condition| condition(host)) {
                         (self.call)().await

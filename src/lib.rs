@@ -275,8 +275,9 @@ pub use laravel_rust_queue_macros::notification;
 /// and `distinct` compare a variant by its Serde name, whichever alias the request sent. With the
 /// `database` feature, the enum also binds in queries and decodes from a text column.
 ///
-/// The derive also implements the [`Enum`](trait@Enum) trait, whose `VARIANTS` lists every variant
-/// in declaration order, like PHP's `cases()`:
+/// Variants convert to [`validation::RuleValue`] by their Serde name. You can pass one variant
+/// or an array of alternatives to a conditional rule. The [`Enum`](trait@Enum) trait lists every
+/// variant in declaration order:
 ///
 /// ```
 /// use laravel::prelude::*;
@@ -285,6 +286,7 @@ pub use laravel_rust_queue_macros::notification;
 /// enum Status { Pending, OnHold }
 ///
 /// assert_eq!(Status::VARIANTS, [Status::Pending, Status::OnHold]);
+/// let rule = laravel::validation::Rule::required_if("status", [Status::Pending, Status::OnHold]);
 /// ```
 ///
 /// ```no_run

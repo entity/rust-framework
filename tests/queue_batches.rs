@@ -890,6 +890,90 @@ async fn the_fake_records_batches_without_running_them() {
 }
 
 #[tokio::test]
+async fn the_fake_asserts_on_batched_jobs_including_chains() {
+    let app = fake_application();
+
+    app.scope(async || {
+        let queue = queue::fake();
+        queue.assert_batched_job_times::<Item>(0);
+        assert!(queue.batched_jobs::<Item>().is_empty());
+
+        // Standalone pushed jobs and batches waiting inside a pushed chain are not recorded as batched jobs.
+        item("pushed").dispatch().await.unwrap();
+        queue::chain(item("chain-head"))
+            .then(queue::batch([item("later-batch")]))
+            .await
+            .unwrap();
+
+        queue.assert_batched_job_times::<Item>(0);
+
+        queue::batch((
+            queue::chain(item("pending")).then(item("complete")),
+            item("failed"),
+            placed("alpha"),
+        ))
+        .await
+        .unwrap();
+        queue::batch([item("queued")]).await.unwrap();
+        queue::chain(queue::batch([item("leading-batch")])).await.unwrap();
+
+        let names: Vec<String> = queue.batched_jobs::<Item>().into_iter().map(|job| job.name).collect();
+        assert_eq!(names, ["pending", "complete", "failed", "queued", "leading-batch"]);
+
+        queue
+            .assert_batched_job::<Item>()
+            .assert_batched_job_times::<Item>(5)
+            .assert_batched_job_where::<Item>(|job| job.name == "complete")
+            .assert_batched_job_where::<Item>(|job| job.name == "leading-batch")
+            .assert_batched_job::<Placed>()
+            .assert_batched_job_times::<Placed>(1)
+            .assert_batched_job_where::<Placed>(|job| job.name == "alpha")
+            .assert_batched_job_times::<Hold>(0);
+
+        let panic_message = |f: fn(&queue::QueueFake)| -> String {
+            let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&queue)))
+                .expect_err("expected assertion to panic");
+            err.downcast_ref::<String>()
+                .cloned()
+                .or_else(|| err.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                .unwrap_or_default()
+        };
+
+        assert!(
+            panic_message(|q| {
+                q.assert_batched_job::<Hold>();
+            })
+            .contains("to be batched at least once; recorded batched jobs:")
+        );
+        assert!(
+            panic_message(|q| {
+                q.assert_batched_job_where::<Item>(|job| job.name == "cancelled");
+            })
+            .contains("expected batched job")
+        );
+        assert!(
+            panic_message(|q| {
+                q.assert_batched_job_where::<Item>(|job| job.name == "pushed");
+            })
+            .contains("expected batched job")
+        );
+        assert!(
+            panic_message(|q| {
+                q.assert_batched_job_where::<Item>(|job| job.name == "later-batch");
+            })
+            .contains("expected batched job")
+        );
+        assert!(
+            panic_message(|q| {
+                q.assert_batched_job_times::<Item>(2);
+            })
+            .contains("to be batched 2 time(s), but recorded 5")
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_batch_in_a_chain_takes_the_chains_queue_unless_it_sets_its_own() {
     let app = Application::configure()
         .replace_env(Env::default())

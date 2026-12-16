@@ -413,7 +413,7 @@ impl<T: AsRef<str>> IntoCursor for &Option<T> {
 
 mod query {
     use super::Cursor;
-    use crate::db::{Builder, ColumnName, Condition, Direction, Expr, ExprKind, Row, Selection};
+    use crate::db::{Builder, ColumnName, Condition, Direction, Expr, ExprKind, Operator, Row, Selection};
 
     /// A column the page is ordered by.
     pub(super) struct Ordered {
@@ -617,15 +617,47 @@ mod query {
             .value(&order.key)
             .cloned()
             .expect("the cursor has every ordered column");
-        let past = match direction(order) {
-            Direction::Asc => order.compared.clone().gt(value.clone()),
-            Direction::Desc => order.compared.clone().lt(value.clone()),
-        };
+        let first_direction = direction(order);
         if rest.is_empty() {
-            return past;
+            return match first_direction {
+                Direction::Asc => order.compared.clone().gt(value),
+                Direction::Desc => order.compared.clone().lt(value),
+            };
+        }
+        if orders.iter().all(|other| direction(other) == first_direction) {
+            let pairs = orders
+                .iter()
+                .map(|other| {
+                    let value = cursor
+                        .value(&other.key)
+                        .cloned()
+                        .expect("the cursor has every ordered column");
+                    (other.compared.clone(), Expr(ExprKind::Value(value)))
+                })
+                .collect();
+            let operator = match first_direction {
+                Direction::Asc => Operator::Gt,
+                Direction::Desc => Operator::Lt,
+            };
+
+            return Condition::compare_row(pairs, operator);
         }
 
-        past | (order.compared.clone().eq(value) & after(rest, cursor, direction))
+        // Mixed sort directions can't use one row comparison, and PostgreSQL can't start an index
+        // scan from a top-level OR. Bound the first column on its own so the scan starts at the
+        // cursor's first value.
+        let (bound, past) = match first_direction {
+            Direction::Asc => (
+                order.compared.clone().ge(value.clone()),
+                order.compared.clone().gt(value.clone()),
+            ),
+            Direction::Desc => (
+                order.compared.clone().le(value.clone()),
+                order.compared.clone().lt(value.clone()),
+            ),
+        };
+
+        bound & (past | (order.compared.clone().eq(value) & after(rest, cursor, direction)))
     }
 
     /// Fail when a row holds NULL in an ordered column. A cursor can't place such a row, so pages

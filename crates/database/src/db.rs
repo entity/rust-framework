@@ -57,7 +57,9 @@ pub use self::builder::{
 };
 pub(crate) use self::builder::{ColumnName, ExprKind, On, Requalify, Select, SourceKind, row_number};
 pub(crate) use self::builder::{Creates, Entries, InlineColumn, Loader, Timestamps};
-pub use self::callbacks::{AfterCommitError, after_commit};
+pub use self::callbacks::{
+    AfterCommitError, TransactionObserver, TransactionOutcome, after_commit, observe_transaction,
+};
 pub use self::connection::Connection;
 pub use self::diagnostics::{
     Binding, QueryError, QueryInfo, is_check_violation, is_foreign_key_violation, is_lost_connection,

@@ -538,7 +538,7 @@ async fn traces_continue_across_services_and_are_exported_as_the_logger_stops() 
                 .map(|span| (span.name.to_string(), attributes_of(span)["db.query.text"].to_string()))
                 .collect::<Vec<_>>(),
             [
-                ("BEGIN", "BEGIN"),
+                ("BEGIN", "BEGIN IMMEDIATE"),
                 ("UPDATE orders", r#"update "orders" set "status" = ? where "id" = ?"#),
                 ("SAVEPOINT", "SAVEPOINT laravel_savepoint_1"),
                 ("DELETE orders", r#"delete from "orders" where "id" = ?"#),

@@ -45,9 +45,10 @@ impl Connection {
     /// Return a handle whose queries don't join a transaction open on this connection.
     ///
     /// The queries run on another pooled connection, so they don't see the transaction's uncommitted
-    /// rows, and the transaction's rollback doesn't undo them. Use this handle for a write that must
-    /// survive a rollback, such as an audit entry, or a write that other processes must see while
-    /// the transaction is open.
+    /// rows, and the transaction's rollback doesn't undo them.
+    ///
+    /// On writable SQLite connections, Laravel starts transactions with `BEGIN IMMEDIATE`. Writes
+    /// to the same database through this handle must wait for the transaction to end and may time out.
     #[must_use]
     pub const fn outside_transaction(mut self) -> Self {
         self.outside_transaction = true;

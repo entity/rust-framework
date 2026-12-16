@@ -279,6 +279,11 @@ impl TestResponse {
         decrypted.unwrap_or_else(|| cookie.value().to_owned())
     }
 
+    /// The raw response body, without decoding it as text.
+    pub fn bytes(&self) -> &Bytes {
+        &self.body
+    }
+
     /// The response's body as text, with invalid UTF-8 replaced by `�`.
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
@@ -711,18 +716,24 @@ impl TestResponse {
     }
 
     /// Assert that a header's value contains the text, such as `charset=utf-8` in a
-    /// `content-type`.
+    /// `content-type`. When the response sends the header more than once, as with a `vary`
+    /// header from both CORS and Precognition, one of its values must contain the text.
     ///
     /// # Panics
     ///
     /// Panics when the assertion fails.
     #[track_caller]
     pub fn assert_header_contains(&self, name: &str, text: &str) -> &Self {
-        let actual = self.header(name);
+        let values: Vec<&str> = self
+            .headers
+            .get_all(name)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .collect();
         assert!(
-            actual.is_some_and(|actual| actual.contains(text)),
+            values.iter().any(|value| value.contains(text)),
             "expected the `{name}` header to contain `{text}`, but it's {}\n\n{}",
-            quoted(actual),
+            quoted_values(&values),
             self.summary()
         );
         self
@@ -2171,6 +2182,18 @@ fn shown(value: Option<&Value>) -> String {
 /// A header value for a failure message, which names a missing header.
 fn quoted(value: Option<&str>) -> String {
     value.map_or_else(|| "missing".to_owned(), |value| format!("`{value}`"))
+}
+
+fn quoted_values(values: &[&str]) -> String {
+    if values.is_empty() {
+        return "missing".to_owned();
+    }
+
+    values
+        .iter()
+        .map(|value| format!("`{value}`"))
+        .collect::<Vec<_>>()
+        .join(" and ")
 }
 
 fn has_errors(forms: &Value) -> bool {

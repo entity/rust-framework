@@ -20,7 +20,9 @@ use super::Loader;
 use super::join_row::JoinRow;
 use super::loaded::{Aggregates, RelationKeys, deserialize_entries, not_loaded, serialize_entries};
 use super::query::{__Connection, __query};
-use super::relation::{__RelationMethod, CHUNK, IntoEager, IntoHas, RelatedQuery, add, correlated, load_all};
+use super::relation::{
+    __RelationMethod, CHUNK, IntoEager, IntoHas, RelatedQuery, add, by_connection, correlated, load_all,
+};
 use super::{Column, ForeignKey, Model, ModelKey};
 use crate::Result;
 use crate::db::{Builder, Condition, Decode, IntoCondition, IntoExpr, Nullable, Row, Value};
@@ -353,8 +355,10 @@ impl<E: Morph, N: Model<Key = E::Key>> __MorphVariant<E> for __Variant<E, N> {
         Box::pin(async move {
             let query = related_query::<N>(query);
             let mut models: Vec<&mut N> = related.into_iter().filter_map(self.unwrap).collect();
-            for loader in &query.query.eager {
-                loader.load_missing(&mut models, location).await?;
+            for group in by_connection(&mut models) {
+                for loader in &query.query.eager {
+                    loader.load_missing(group, location).await?;
+                }
             }
             Ok(())
         })

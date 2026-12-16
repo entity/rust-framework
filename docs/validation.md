@@ -179,7 +179,7 @@ In the handler, match on the field or use its helpers. `present()` returns the s
 <a name="enum-and-id-fields"></a>
 ### Enum and ID fields
 
-A form often offers a fixed set of choices, such as whether a new post is a draft or published right away. To accept one of those choices, declare the field as your own enum and derive `Enum` for it, as you would for an [enum column](models.md#enum-columns). The field then accepts only the variants' Serde names, so with `#[serde(rename_all = "snake_case")]`, `visibility=published` decodes to `Visibility::Published` and `visibility=archived` fails validation:
+A new post may be a draft or published right away, but only existing posts may be archived. Derive `Enum` for the field's type, as you would for an [enum column](models.md#enum-columns). Then pass the variants you allow when creating a post to `one_of`:
 
 ```rust
 use laravel::prelude::*;
@@ -190,17 +190,19 @@ use serde::{Deserialize, Serialize};
 pub enum Visibility {
     Draft,
     Published,
+    Archived,
 }
 
 #[laravel::input]
 pub struct StorePost {
     #[validate(required, max_length(255))]
     title: String,
+    #[validate(one_of([Visibility::Draft, Visibility::Published]))]
     visibility: Visibility,
 }
 ```
 
-Rules like `one_of` and `distinct` compare a variant by its Serde name, so write `one_of("draft")` rather than the variant's Rust name.
+Laravel compares variants by their Serde names, so `visibility=published` decodes to `Visibility::Published` and `visibility=archived` fails validation. You may also pass variants to `not_one_of`, `contains`, `doesnt_contain`, and [conditional rules](#conditional-rules).
 
 Some applications wrap IDs in their own types, so a `CategoryId` can't be passed where a `UserId` belongs. Derive `Newtype` for such a wrapper, and the field accepts and validates the same input as the type it wraps:
 
@@ -616,7 +618,7 @@ use laravel::validation::{Rule, Rules};
 #[laravel::input]
 #[validate(authenticated, rules = Self::rules)]
 pub struct StoreWebhook {
-    #[validate(required, one_of("http", "queue"))]
+    #[validate(required, one_of(["http", "queue"]))]
     kind: String,
     #[validate(required)]
     target: String,
@@ -1049,7 +1051,7 @@ The sections below list every rule Laravel includes, grouped by the kind of valu
 pub struct StorePost {
     #[validate(required, max_length(100))]
     title: String,
-    #[validate(required, one_of("draft", "published"))]
+    #[validate(required, one_of(["draft", "published"]))]
     status: String,
 }
 ```
@@ -1072,8 +1074,8 @@ Most rules skip missing fields and blank strings. Add `required` to a field that
 | `string` | Text. `String` fields have this rule already |
 | `min_length(3)` | Text of at least 3 characters |
 | `max_length(255)` | Text of at most 255 characters |
-| `one_of("draft", "published")` | One of the choices |
-| `not_one_of("admin", "root")` | None of the choices |
+| `one_of(["draft", "published"])` | One of the choices |
+| `not_one_of(["admin", "root"])` | None of the choices |
 | `confirmed` | The same as the `<name>_confirmation` field (for example, `password_confirmation`) |
 | `same(email)` | The same as another field |
 | `different(username)` | Different from another field |
@@ -1633,7 +1635,7 @@ Some fields matter only when another field has a certain value. A shipping addre
 ```rust
 #[laravel::input]
 pub struct StoreShipment {
-    #[validate(required, one_of("ship", "pickup"))]
+    #[validate(required, one_of(["ship", "pickup"]))]
     delivery: String,
     #[validate(required_if(delivery, "ship"))]
     address: Option<String>,
@@ -1704,6 +1706,17 @@ pub struct StoreOrder {
 ```
 
 Rules you add in code, for example in a [`rules` function](#adding-rules-from-the-request), work on the request's input directly, so they name fields as the request sends them (like `"phoneNumber"`).
+
+Pass an array to `prohibited_unless` to skip prohibition if the input value matches any value in the array:
+
+```rust
+#[laravel::input]
+pub struct UpdateOrder {
+    status: String,
+    #[validate(prohibited_unless(status, ["shipped", "delivered"]))]
+    tracking_number: Option<String>,
+}
+```
 
 The value a rule compares with must match exactly, so `required_if(country, "US")` doesn't apply when the request sends `"us"`.
 
@@ -1799,8 +1812,8 @@ Rules outside `each(...)` apply to the list itself, so `required` rejects an emp
 | `min_items(1)` | Has at least 1 item |
 | `max_items(10)` | Has at most 10 items |
 | `distinct` | Has no duplicate items |
-| `contains("editor")` | Includes every one of the listed values |
-| `doesnt_contain("admin")` | Includes none of the listed values |
+| `contains(["editor", "reviewer"])` | Includes every one of the listed values |
+| `doesnt_contain(["admin", "owner"])` | Includes none of the listed values |
 | `list` | Has keys `0`, `1`, `2`, and so on, in order |
 
 `Option<Vec<T>>` accepts a missing list, and `Vec<Option<T>>` accepts `null` items.
@@ -1813,7 +1826,7 @@ Rules outside `each(...)` apply to the list itself, so `required` rejects an emp
 ```rust
 #[laravel::input]
 pub struct UpdateRoles {
-    #[validate(required, contains("member"), doesnt_contain("owner"), distinct)]
+    #[validate(required, contains(["member"]), doesnt_contain(["owner"]), distinct)]
     roles: Vec<String>,
 }
 ```

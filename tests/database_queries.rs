@@ -513,16 +513,22 @@ async fn before_transaction_guards_observe_physical_depth_and_can_prevent_begin(
 #[tokio::test]
 async fn locked_table_errors_retry_the_root_and_run_only_the_final_attempt_callbacks() -> laravel::Result<()> {
     let directory = tempfile::tempdir()?;
+    let path = directory.path().join("locked.sqlite");
     let config = ConnectionConfig::new(format!(
         "sqlite://{}?mode=rwc&cache=shared&busy_timeout=0",
-        directory.path().join("locked.sqlite").display()
+        path.display()
     ));
-    let connection = DatabaseManager::new(&Database::default(), "/tmp").connect(config)?;
+    let manager = DatabaseManager::new(&Database::default(), "/tmp");
+    let connection = manager.connect(config)?;
     connection
         .query("CREATE TABLE records (value INTEGER); INSERT INTO records VALUES (0)")
         .unprepared()
         .await?;
-    let reader = Mutex::new(Some(connection.begin().await?));
+    let reader_connection = manager.connect(ConnectionConfig::new(format!(
+        "sqlite://{}?mode=ro&cache=shared&busy_timeout=0",
+        path.display()
+    )))?;
+    let reader = Mutex::new(Some(reader_connection.begin().await?));
     let log = Arc::new(Mutex::new(Vec::new()));
     let attempts = AtomicUsize::new(0);
     connection
@@ -536,16 +542,13 @@ async fn locked_table_errors_retry_the_root_and_run_only_the_final_attempt_callb
             };
             db::after_commit(notice(&log, label)).await?;
             if let Some(reader) = &mut reader {
-                reader
-                    .query("CREATE INDEX locked_index ON records (value)")
-                    .statement()
-                    .await?;
+                reader.query("SELECT value FROM records").scalar::<i64>().await?;
             }
             let result = tx.query("UPDATE records SET value = value + 11").update().await;
             if let Some(reader) = reader {
                 let error = result
                     .as_ref()
-                    .expect_err("shared-cache schema lock prevents preparation");
+                    .expect_err("shared-cache table read lock prevents the write");
                 let code = error
                     .downcast_ref::<DatabaseError>()
                     .unwrap()
@@ -566,6 +569,7 @@ async fn locked_table_errors_retry_the_root_and_run_only_the_final_attempt_callb
         connection.query("SELECT value FROM records").scalar::<i64>().await?,
         Some(11)
     );
+    reader_connection.close().await;
     connection.close().await;
     Ok(())
 }

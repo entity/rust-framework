@@ -1424,6 +1424,11 @@ async fn cookie_sessions_too_large_for_browsers_are_reported_in_production() {
 
     app.post("/notes?length=2000").await.assert_ok();
 
+    // Payloads whose plaintext alone exceeds 4096 bytes skip encryption and omit the unusable cookie.
+    let huge = app.post("/notes?length=10000").await;
+    huge.assert_ok();
+    assert!(received_cookie(&huge, "laravel_session").is_none());
+
     let reported = reported.lock().unwrap();
     assert!(
         reported
@@ -1431,6 +1436,56 @@ async fn cookie_sessions_too_large_for_browsers_are_reported_in_production() {
             .any(|error| error.contains("browsers ignore cookies over 4096 bytes")),
         "{reported:?}"
     );
+}
+
+#[tokio::test]
+async fn validation_redirects_bound_old_input_and_still_scrub_passwords() {
+    #[derive(serde::Deserialize, laravel::validation::Validate)]
+    #[validate(anyone)]
+    struct Signup {
+        #[validate(required, email)]
+        email: String,
+        password: laravel::hash::Password,
+    }
+
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(|config, _| configure(config, Driver::Memory))
+        .with_routing(|routing, _| {
+            routing.web(|route: &mut Router| {
+                route.get("/signup", || async { "form" });
+                route.post("/signup", |Valid(form): Valid<Signup>| async move { form.email });
+            });
+        })
+        .create();
+
+    let page = app.get("/signup").await;
+    let xsrf = received_cookie(&page, "XSRF-TOKEN").unwrap();
+
+    // Build 1,000 deeply nested fields (64 levels deep) alongside a password and invalid email.
+    let mut fields = vec![
+        ("email".to_owned(), "bad".to_owned()),
+        ("password".to_owned(), "super-secret".to_owned()),
+    ];
+    let chain = "[a]".repeat(60);
+    for i in 0..998 {
+        fields.push((format!("f{i}{chain}"), "1".to_owned()));
+    }
+
+    let redirect = app
+        .post("/signup")
+        .with_cookies_from(&page)
+        .header("x-xsrf-token", &xsrf)
+        .form(fields)
+        .await;
+
+    redirect
+        .assert_redirect_to("http://localhost/signup")
+        .assert_session_has("_old_input.email", "bad")
+        .assert_session_missing("_old_input.password");
+    let old = redirect.session("_old_input").expect("_old_input").to_string();
+    assert!(!old.contains("super-secret"));
+    assert!(old.len() < 300 * 1024, "old input grew to {} bytes", old.len());
 }
 
 #[tokio::test]

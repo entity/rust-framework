@@ -209,6 +209,40 @@ impl TestCommand {
         )
     }
 
+    /// Expect the command's next prompt to be a search, search for `query`, and pick `answer`
+    /// from the results.
+    ///
+    /// The prompt runs its search with `query`, as it would after the user typed it. The answer
+    /// must be one of the results and have their value type, as with
+    /// [`expects_choice`](Self::expects_choice). If the search closure itself returns an error,
+    /// the prompt returns [`PromptError::Search`](crate::console::PromptError::Search) to the
+    /// command instead of panicking the test.
+    ///
+    /// ```no_run
+    /// use laravel::testing::MakesConsoleRequests;
+    ///
+    /// # async fn example(app: laravel::Application) {
+    /// app.command("users:ban")
+    ///     .expects_search("Which user?", "tay", 1u64)
+    ///     .await
+    ///     .assert_successful();
+    /// # }
+    /// ```
+    pub fn expects_search<T: Send + 'static>(
+        self,
+        question: impl Into<String>,
+        query: impl Into<String>,
+        answer: T,
+    ) -> Self {
+        self.expect(
+            question.into(),
+            Answer::Search {
+                query: query.into(),
+                answer: ChoiceAnswer::new(answer),
+            },
+        )
+    }
+
     /// Expect the command's next prompt to be a password, and answer it.
     ///
     /// Failure messages and `Debug` output hide the answer.

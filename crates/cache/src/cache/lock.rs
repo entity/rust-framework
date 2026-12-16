@@ -320,8 +320,30 @@ impl Lock {
     }
 }
 
-/// Releases a lock that [`Lock::get`] or [`Block::get`] took when its caller stops waiting, such as a
-/// request that times out or whose client disconnects, before the callback and release finish.
+/// Transfer a lock to another process only if `send` succeeds. Returns `false` without sending
+/// when another owner holds the lock.
+///
+/// # Errors
+///
+/// Fails if the store can't take the lock or `send` fails.
+pub async fn hand_off(lock: &Lock, send: impl Future<Output = Result<()>>) -> Result<bool> {
+    let (mut guard, send) = lock.release_on_drop(|| send);
+    if !guard.acquire().await? {
+        return Ok(false);
+    }
+
+    let result = send.await;
+    if result.is_err()
+        && let Err(error) = lock.release().await
+    {
+        guard.context.report(error);
+    }
+    guard.disarm();
+
+    result.map(|()| true)
+}
+
+/// Releases a lock if its caller stops waiting before the release or handoff finishes.
 struct ReleaseOnDrop<'a> {
     lock: &'a Lock,
     /// Whether this owner may hold the lock, so dropping the guard releases it.

@@ -132,7 +132,7 @@ pub struct Image {
 /// A form's type and key fields, which name one model of `Commentable`.
 #[derive(serde::Deserialize, laravel::validation::Validate)]
 pub struct Target {
-    #[validate(one_of("post", "clip"))]
+    #[validate(one_of(["post", "clip"]))]
     pub commentable_type: String,
     pub commentable_id: i64,
 }
@@ -359,6 +359,38 @@ async fn a_morph_to_loads_each_type_with_one_query_and_each_types_own_relations(
             .collect();
         assert_eq!(posts, [Some("One"), None], "a NULL morph loads as `None`");
 
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn load_missing_groups_preloaded_morph_targets_by_connection() -> laravel::Result<()> {
+    let mut connection = ConnectionConfig::new("sqlite::memory:");
+    connection.max_connections = 1;
+    let app = app(connection.clone());
+    app.scope(async || {
+        seed().await?;
+        db::manager().add_connection("directory", connection);
+        db::using_connection("directory", async {
+            seed().await?;
+            db::table("users").update(db::values! { name: "Directory" }).await?;
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+
+        let comment = Comment::find_or_fail(1).await?;
+        let mut comments = [comment.clone(), comment];
+        comments[0].load(Comment::commentable).await?;
+        comments[1]
+            .load(Comment::commentable.query::<Post>(|q| q.connection("directory")))
+            .await?;
+        comments
+            .load_missing(Comment::commentable.morph_with(Post::user))
+            .await?;
+        let loaded = targets(&comments);
+        assert_eq!(loaded[0].1, "post One by Taylor");
+        assert_eq!(loaded[1].1, "post One by Directory");
         Ok(())
     })
     .await

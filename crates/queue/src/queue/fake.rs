@@ -1,6 +1,6 @@
 use super::QueueManagerInternals as _;
 use std::any::type_name;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -10,13 +10,13 @@ use serde_json::Value;
 
 use super::batch::{BatchId, BatchSpec};
 use super::callback::{Callback, EncodedCallback};
-use super::chain::{Chain, Link};
+use super::chain::{Chain, EncodedJob, Link};
 use super::payload::Payload;
 use super::queueable::ModelRows;
 use super::{Job, JobId, QueueManager, Queueable};
 use crate::context::{Context, Internals};
 use crate::testing::fake_stack::{FakeGuard, FakeStack};
-use crate::time::ExactDuration;
+use crate::time::{ExactDuration, Timestamp};
 
 /// Record this application's dispatched jobs without pushing or running them.
 ///
@@ -357,6 +357,86 @@ impl QueueFake {
         self
     }
 
+    /// Return every recorded batched job of this type across all dispatched batches in dispatch
+    /// order, including jobs inside chains within a batch, decoded as a worker would read it.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a recorded batched job's payload doesn't decode.
+    pub fn batched_jobs<J: Job>(&self) -> Vec<J> {
+        let jobs: Vec<EncodedJob> = self
+            .recording
+            .state()
+            .batches
+            .iter()
+            .flat_map(|batch| batch.spec.jobs.iter())
+            .flat_map(|chain| chain.jobs.iter())
+            .filter_map(|link| match link {
+                Link::Job(job) if job.job == J::NAME => Some(job.clone()),
+                _ => None,
+            })
+            .collect();
+
+        // Decode outside the lock, since deserialization may reenter the application...
+        jobs.into_iter()
+            .map(|job| dispatched_value::<J>(&job.dispatched, job.data, "batched job"))
+            .collect()
+    }
+
+    /// Assert that at least one job of this type was dispatched inside a batch, including jobs
+    /// inside chains within a batch.
+    ///
+    /// # Panics
+    ///
+    /// Panics when no batched job of this type was recorded. The message names the expected job and
+    /// the recorded batched jobs.
+    #[track_caller]
+    pub fn assert_batched_job<J: Job>(&self) -> &Self {
+        assert!(
+            self.batched_job_count::<J>() > 0,
+            "expected job `{}` to be batched at least once; recorded batched jobs: {:?}",
+            type_name::<J>(),
+            self.recorded_batched_names(),
+        );
+        self
+    }
+
+    /// Assert that at least one batched job of this type satisfies the predicate, including jobs
+    /// inside chains within a batch.
+    ///
+    /// # Panics
+    ///
+    /// Panics when no matching batched job was recorded, or if the predicate panics.
+    #[track_caller]
+    pub fn assert_batched_job_where<J: Job>(&self, predicate: impl Fn(&J) -> bool) -> &Self {
+        let jobs = self.batched_jobs::<J>();
+        assert!(
+            jobs.iter().any(&predicate),
+            "expected batched job `{}` matching the predicate; recorded {} batched job(s) of this type",
+            type_name::<J>(),
+            jobs.len(),
+        );
+        self
+    }
+
+    /// Assert that jobs of this type were dispatched inside batches exactly `expected` times, which
+    /// may be zero, including jobs inside chains within a batch.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the count differs.
+    #[track_caller]
+    pub fn assert_batched_job_times<J: Job>(&self, expected: usize) -> &Self {
+        let actual = self.batched_job_count::<J>();
+        assert_eq!(
+            actual,
+            expected,
+            "expected job `{}` to be batched {expected} time(s), but recorded {actual}",
+            type_name::<J>(),
+        );
+        self
+    }
+
     /// Assert that this fake recorded no jobs.
     ///
     /// A fake created with [`only`](Self::only) or [`except`](Self::except) checks only the job types
@@ -390,6 +470,31 @@ impl QueueFake {
             .records
             .iter()
             .map(|record| record.payload.job.clone())
+            .collect()
+    }
+
+    fn batched_job_count<J: Job>(&self) -> usize {
+        self.recording
+            .state()
+            .batches
+            .iter()
+            .flat_map(|batch| batch.spec.jobs.iter())
+            .flat_map(|chain| chain.jobs.iter())
+            .filter(|link| matches!(link, Link::Job(job) if job.job == J::NAME))
+            .count()
+    }
+
+    fn recorded_batched_names(&self) -> Vec<String> {
+        self.recording
+            .state()
+            .batches
+            .iter()
+            .flat_map(|batch| batch.spec.jobs.iter())
+            .flat_map(|chain| chain.jobs.iter())
+            .filter_map(|link| match link {
+                Link::Job(job) => Some(job.job.clone()),
+                Link::Batch { .. } => None,
+            })
             .collect()
     }
 }
@@ -758,13 +863,17 @@ fn with_routing(mut link: Link, connection: Option<&str>, queue: Option<&str>) -
 /// The value decoded from its payload, with its models as they were dispatched, without their
 /// relationships, as a worker would read them.
 fn dispatched<Q: Queueable>(dispatched: &Dispatched, data: Value, kind: &str) -> Arc<Q> {
+    Arc::new(dispatched_value(dispatched, data, kind))
+}
+
+fn dispatched_value<Q: Queueable>(dispatched: &Dispatched, data: Value, kind: &str) -> Q {
     let rows = dispatched
         .0
         .as_deref()
         .unwrap_or_else(|| panic!("the {kind} `{}` wasn't recorded by a queue fake", type_name::<Q>()));
 
     match Q::__assemble(data, rows) {
-        Ok(value) => Arc::new(value),
+        Ok(value) => value,
         Err(error) => panic!(
             "the {kind} `{}` couldn't be decoded from its payload: {error}",
             type_name::<Q>()
@@ -789,9 +898,20 @@ impl Fakes {
         let Some(recording) = self.active() else {
             return false;
         };
+        let now = crate::clock::system_timestamp();
         let mut state = recording.state();
         if !state.selects(&payload.job) {
             return false;
+        }
+
+        if let Some(unique) = &payload.unique {
+            let key = unique.key(&payload.job);
+            if state.unique.get(&key).is_some_and(|until| now < *until) {
+                return true;
+            }
+            state
+                .unique
+                .insert(key, now.checked_add(unique.ttl).unwrap_or(Timestamp::MAX));
         }
 
         state.records.push(Record {
@@ -848,6 +968,7 @@ impl Recording {
 struct State {
     only: HashSet<&'static str>,
     except: HashSet<&'static str>,
+    unique: HashMap<String, Timestamp>,
     records: Vec<Record>,
     batches: Vec<RecordedBatch>,
 }

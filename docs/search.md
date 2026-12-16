@@ -713,6 +713,15 @@ Set `TYPESENSE_EMBEDDING_MODEL` to a model Typesense supports (like its built-in
 TYPESENSE_EMBEDDING_MODEL=ts/all-MiniLM-L12-v2
 ```
 
+An OpenAI model also requires `TYPESENSE_EMBEDDING_API_KEY`, which Typesense uses to embed your documents and search terms:
+
+```ini
+TYPESENSE_EMBEDDING_MODEL=openai/text-embedding-3-small
+TYPESENSE_EMBEDDING_API_KEY=sk-...
+```
+
+After changing `TYPESENSE_EMBEDDING_API_KEY`, rebuild the collection with `search:delete-index`, `search:index`, and `search:import`, which embeds every document again.
+
 <a name="turbopuffer-embeddings"></a>
 #### Turbopuffer
 

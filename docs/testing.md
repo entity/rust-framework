@@ -474,15 +474,16 @@ app.get("/api/posts")
     .assert_header_present("etag")
     .assert_header_missing("x-powered-by");
 
-app.get("/invoices/1/download")
-    .await
-    .assert_ok()
-    .assert_download("invoice-1.pdf");
+let response = app.get("/invoices/1/download").await;
+
+response.assert_ok().assert_download("invoice-1.pdf");
+
+assert!(response.bytes().starts_with(b"%PDF-"));
 ```
 
 | Method | Asserts |
 | --- | --- |
-| `assert_header(name, value)`, `assert_header_contains(name, text)` | A header's exact value, or a substring of it |
+| `assert_header(name, value)`, `assert_header_contains(name, text)` | A header's exact value, or a substring of any of its values |
 | `assert_header_present(name)`, `assert_header_missing(name)` | That a header is present, or absent |
 | `assert_download(name)` | That the response downloads a file with the given filename |
 
@@ -537,7 +538,9 @@ app.post("/settings/password")
 <a name="inspecting-responses-directly"></a>
 ### Inspecting responses directly
 
-For custom assertions beyond these helpers, inspect the response directly with `status()`, `header(name)`, `cookie(name)`, `text()`, and `json()`. Because each assertion borrows the response, bind it to a variable if you also want to reuse its cookies or print its body while debugging:
+For custom assertions, inspect the response directly with `status()`, `header(name)`, `cookie(name)`, `bytes()`, `text()`, and `json()`. Use `bytes()` for binary downloads because `text()` replaces invalid UTF-8.
+
+Because each assertion borrows the response, bind it to a variable if you also want to reuse its cookies or print its body while debugging:
 
 ```rust
 let response = app.get("/posts").await;

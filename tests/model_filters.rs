@@ -1,5 +1,5 @@
 use crate::support::on_each_database;
-use laravel::config::database::ConnectionConfig;
+use laravel::config::database::{ConnectionConfig, Endpoint};
 use laravel::db;
 use laravel::model::{
     BelongsTo, BelongsToMany, HasMany, HasManyThrough, HasOne, Relation, create, join_row, joined, model, update,
@@ -554,6 +554,54 @@ async fn a_filtered_belongs_to_many_reads_and_writes_only_its_join_rows(app: App
         Ok(())
     })
     .await
+}
+
+#[tokio::test]
+async fn many_to_many_writes_read_links_from_the_writer() -> laravel::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let reader = format!("sqlite://{}?mode=rwc", dir.path().join("reader.sqlite").display());
+    let writer = format!("sqlite://{}?mode=rwc", dir.path().join("writer.sqlite").display());
+    app(ConnectionConfig::new(&reader)).scope(seed).await?;
+    let primary = app(ConnectionConfig::new(&writer));
+    primary
+        .scope(async || {
+            seed().await?;
+            let user = User::find_or_fail(1).await?;
+            user.admin_roles().attach(3).await?;
+            user.roles()
+                .update_join_row(1, joined!(Membership { level: "member" }))
+                .await?;
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+
+    // The replica still lists role 1 as admin and doesn't know about role 3 yet.
+    let split = app(ConnectionConfig::new(writer).read(Endpoint::new(reader)));
+    let changes = split
+        .scope(async || {
+            let user = User::find_or_fail(1).await?;
+            assert_eq!(levels(&user).await?, ["1:admin", "2:member"]);
+            user.roles().sync([1, 2]).await
+        })
+        .await?;
+
+    // A separate request starts on the replica again, even with sticky reads enabled.
+    let detached = split
+        .scope(async || {
+            let user = User::find_or_fail(1).await?;
+            user.admin_roles().detach(1).await
+        })
+        .await?;
+    assert_eq!(changes.detached, [3]);
+    assert_eq!(detached, 0);
+
+    primary
+        .scope(async || {
+            let user = User::find_or_fail(1).await?;
+            assert_eq!(levels(&user).await?, ["1:member", "2:member"]);
+            Ok(())
+        })
+        .await
 }
 
 /// Each of `user`'s join rows, as the role's key and the row's level, such as `1:admin`.

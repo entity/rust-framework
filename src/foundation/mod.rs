@@ -179,7 +179,7 @@ impl Application {
     pub async fn scope<T>(&self, callback: impl AsyncFnOnce() -> T) -> T {
         self.boot_or_panic().await;
 
-        Context::new(Arc::clone(&self.shared), None).scope(callback()).await
+        Context::new(Arc::clone(&self.shared), None).run_work(callback()).await
     }
 
     /// Resolve one of the application's services, using its binding's lifetime.

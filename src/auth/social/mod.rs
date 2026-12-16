@@ -325,21 +325,54 @@ pub fn redirect(provider: impl Into<Provider>) -> crate::Result<Redirect> {
 pub fn provider(provider: impl Into<Provider>) -> PendingRedirect {
     PendingRedirect {
         provider: provider.into(),
+        client: None,
         scopes: Vec::new(),
         parameters: Vec::new(),
     }
 }
 
-/// A pending redirect to a provider, with its scopes and parameters. [`provider`] returns one.
+/// A pending login with a provider, with its client, scopes, and parameters. [`provider`]
+/// returns one.
 #[derive(Debug, Clone)]
-#[must_use = "a pending redirect does nothing until `redirect()` builds it"]
+#[must_use = "a pending redirect does nothing until `redirect()` or `user()` runs it"]
 pub struct PendingRedirect {
     provider: Provider,
+    client: Option<Credentials>,
     scopes: Vec<String>,
     parameters: Vec<(String, String)>,
 }
 
 impl PendingRedirect {
+    /// Logs in with this OAuth client instead of the one configured for the provider. Its
+    /// `redirect` is the callback URL, or `/auth/{provider}/callback` when it's `None`.
+    ///
+    /// Use it when each login chooses its client, such as a client that each tenant stores in
+    /// the database. Pass the same client to the callback's [`user`](Self::user), which needs the
+    /// secret to exchange the code:
+    ///
+    /// ```no_run
+    /// use laravel::auth::social::{self, Provider};
+    /// use laravel::config::social::Credentials;
+    ///
+    /// # async fn example() -> laravel::Result<()> {
+    /// let client = Credentials {
+    ///     client_id: "tenant-id".into(),
+    ///     client_secret: "tenant-secret".into(),
+    ///     redirect: Some("/login/callback?tenant=acme".into()),
+    /// };
+    ///
+    /// // The redirect route:
+    /// social::provider(Provider::GOOGLE).client(client.clone()).redirect()?;
+    ///
+    /// // The callback route:
+    /// let user = social::provider(Provider::GOOGLE).client(client).user().await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn client(mut self, client: Credentials) -> Self {
+        self.client = Some(client);
+        self
+    }
+
     /// Asks for these scopes in addition to the provider's defaults.
     pub fn scopes<S: Into<String>>(mut self, scopes: impl IntoIterator<Item = S>) -> Self {
         self.scopes.extend(scopes.into_iter().map(Into::into));
@@ -386,8 +419,7 @@ impl PendingRedirect {
             return Ok(leave_for(&context, url));
         }
 
-        let social = &context.config().social;
-        let credentials = credentials(social, &self.provider, &registration.label)?;
+        let credentials = self.credentials(&context, &registration.label)?;
         let session = Session::of(&context).ok_or_else(|| {
             crate::error::fail("social login needs a session: use it in routes of the `web` group, which start one")
         })?;
@@ -400,6 +432,58 @@ impl PendingRedirect {
 
         session.put(&session_key(&self.provider), &login);
         Ok(leave_for(&context, url))
+    }
+
+    /// Returns the profile of the user that the provider sent back, on the callback route. Scopes
+    /// and parameters don't apply to the callback.
+    ///
+    /// # Errors
+    ///
+    /// Fails when [`user`](fn@user) would fail.
+    ///
+    /// # Panics
+    ///
+    /// Panics when [`user`](fn@user) would panic.
+    pub async fn user(self) -> Result<User, Error> {
+        let context = Context::expect("laravel::auth::social::user()");
+        let registration = registration(&context, &self.provider)?;
+        if let Some(fake) = Fakes::of(&context).active() {
+            return fake.user(&self.provider);
+        }
+
+        let Registration { label, driver } = registration;
+        let credentials = self.credentials(&context, label)?;
+        let (login, code) = callback(&context, &self.provider, label)?;
+
+        let response = exchange(registration, credentials, &login, &code).await?;
+        let tokens = Tokens {
+            label,
+            client_id: &credentials.client_id,
+            response: &response,
+        };
+        let profile = driver.user(&tokens).await?;
+        if profile.id.is_empty() {
+            return Err(Error::Provider(format!("{label}'s profile has no ID")));
+        }
+
+        Ok(User {
+            provider: self.provider,
+            id: profile.id,
+            name: profile.name,
+            nickname: profile.nickname,
+            email: profile.email,
+            avatar: profile.avatar,
+            token: response.into_token(),
+            raw: profile.raw,
+        })
+    }
+
+    /// The [`client`](Self::client) of this login, or else the provider's configured one.
+    fn credentials<'a>(&'a self, context: &'a Context, label: &str) -> Result<&'a Credentials, Error> {
+        match &self.client {
+            Some(client) => Ok(client),
+            None => credentials(&context.config().social, &self.provider, label),
+        }
     }
 
     /// The provider's authorization URL for the login, with the driver's scopes and then these.
@@ -462,38 +546,7 @@ fn leave_for(context: &Context, url: String) -> Redirect {
 /// Panics outside an application context, or when the request has no session. Only routes in
 /// the `web` group start a session.
 pub async fn user(provider: impl Into<Provider>) -> Result<User, Error> {
-    let provider = provider.into();
-    let context = Context::expect("laravel::auth::social::user()");
-    let registration = registration(&context, &provider)?;
-    if let Some(fake) = Fakes::of(&context).active() {
-        return fake.user(&provider);
-    }
-
-    let Registration { label, driver } = registration;
-    let credentials = credentials(&context.config().social, &provider, label)?;
-    let (login, code) = callback(&context, &provider, label)?;
-
-    let response = exchange(registration, credentials, &login, &code).await?;
-    let tokens = Tokens {
-        label,
-        client_id: &credentials.client_id,
-        response: &response,
-    };
-    let profile = driver.user(&tokens).await?;
-    if profile.id.is_empty() {
-        return Err(Error::Provider(format!("{label}'s profile has no ID")));
-    }
-
-    Ok(User {
-        provider,
-        id: profile.id,
-        name: profile.name,
-        nickname: profile.nickname,
-        email: profile.email,
-        avatar: profile.avatar,
-        token: response.into_token(),
-        raw: profile.raw,
-    })
+    self::provider(provider).user().await
 }
 
 /// The driver registered under the provider's name.

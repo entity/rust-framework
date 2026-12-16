@@ -863,12 +863,12 @@ async fn json_path_writes_start_a_null_column_from_an_empty_document() {
         assert_eq!(
             written_sql(&connection(), update).await,
             [
-                "update `users` set `options` = json_set(coalesce(`options`, json_object()), '$.\"theme\"', ?, '$.\"size\"', ?)"
+                "update `users` set `options` = json_set(coalesce(`options`, json_object()), '$.\"theme\"', json_extract(?, '$'), '$.\"size\"', json_extract(?, '$'))"
             ]
         );
         assert_eq!(
             written_sql(&connection(), index).await,
-            ["update `users` set `tags` = json_set(coalesce(`tags`, json_array()), '$[0]', ?)"]
+            ["update `users` set `tags` = json_set(coalesce(`tags`, json_array()), '$[0]', json_extract(?, '$'))"]
         );
     }
 }
@@ -1566,6 +1566,27 @@ async fn json_paths() -> laravel::Result<()> {
             .to_string()
             .contains("JSON path key")
     );
+    let price: Decimal = "1.50".parse()?;
+    json_user.update(values! { "options->price": price }).await?;
+    let options = json_user
+        .value::<String>("options")
+        .await?
+        .unwrap_or_default()
+        .replace(' ', "");
+    assert!(options.contains(r#""price":1.50"#), "{options}");
+    let seen_at: laravel::time::Timestamp = "2026-12-14T10:00:00Z".parse()?;
+    let born_on: laravel::time::civil::Date = "1990-05-17".parse()?;
+    json_user
+        .update(values! { "options->seen_at": seen_at, "options->born_on": born_on, "options->bytes": vec![1u8, 2, 3] })
+        .await?;
+    let options = json_user
+        .value::<String>("options")
+        .await?
+        .unwrap_or_default()
+        .replace(' ', "");
+    assert!(options.contains(r#""seen_at":"2026-12-14T10:00:00Z""#), "{options}");
+    assert!(options.contains(r#""born_on":"1990-05-17""#), "{options}");
+    assert!(options.contains(r#""bytes":[1,2,3]"#), "{options}");
     json_user.delete().await?;
 
     // A column that holds NULL starts from an empty document...
@@ -1947,6 +1968,18 @@ async fn chunks_and_cursors() -> laravel::Result<()> {
         "the `chunk_by_id` key must be a column name, such as `\"id\"`"
     );
     assert_eq!(not_a_column.location().map(|location| location.file()), Some(file!()));
+
+    let error = db::table("qb_events")
+        .select(["due_on"])
+        .filter(col("name").eq("unscheduled"))
+        .chunk_by_id::<Option<laravel::time::civil::Date>>(1, "due_on")
+        .try_next()
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "`chunk_by_id` found NULL in `due_on`; use a non-null key column"
+    );
 
     Ok(())
 }

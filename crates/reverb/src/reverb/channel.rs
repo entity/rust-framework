@@ -93,7 +93,9 @@ impl Subscriber {
     }
 
     pub(super) fn user_id(&self) -> Option<&Value> {
-        self.data.get("user_id").filter(|id| !id.is_null())
+        self.data
+            .get("user_id")
+            .filter(|id| !matches!(id, Value::Null | Value::Array(_) | Value::Object(_)))
     }
 }
 

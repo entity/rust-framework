@@ -220,7 +220,7 @@ impl DatabaseError {
         match driver {
             Driver::MySql | Driver::MariaDb => self
                 .as_server_error()
-                .is_some_and(|server| matches!(server.mysql_errno, Some(1020 | 1213))),
+                .is_some_and(|server| matches!(server.mysql_errno, Some(1020 | 1206 | 1213))),
             Driver::Postgres | Driver::Sqlite => false,
         }
     }

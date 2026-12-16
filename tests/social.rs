@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use laravel::auth::social::{self, Provider, User};
+use laravel::config::social::Credentials;
 use laravel::foundation::ApplicationBuilder;
 use laravel::http::client;
 use laravel::testing::TestResponse;
@@ -390,6 +391,92 @@ async fn redirect_uris_replace_the_default_callback_url() {
         let (_, query) = start(&app, Provider::GITHUB).await;
 
         assert_eq!(query["redirect_uri"], "https://auth.example.com/github/done");
+    })
+    .await;
+}
+
+#[laravel::query]
+struct SignIn {
+    context: Option<String>,
+}
+
+/// The client of a sign-in from the site, or from the control panel with `?context=cp`. Both call
+/// back to the site.
+fn client_for(sign_in: &SignIn) -> Credentials {
+    let (id, redirect) = match sign_in.context.as_deref() {
+        Some("cp") => ("cp-id", "/sso/callback?context=cp"),
+        _ => ("site-id", "/sso/callback"),
+    };
+
+    Credentials {
+        client_id: id.into(),
+        client_secret: format!("{id}-secret"),
+        redirect: Some(redirect.into()),
+    }
+}
+
+#[tokio::test]
+async fn each_login_may_choose_its_client_and_callback_url() {
+    async fn redirect(Query(sign_in): Query<SignIn>) -> laravel::Result<Redirect> {
+        social::provider(Provider::GOOGLE)
+            .client(client_for(&sign_in))
+            .redirect()
+    }
+
+    async fn callback(Query(sign_in): Query<SignIn>) -> laravel::Result<Response> {
+        let user = social::provider(Provider::GOOGLE)
+            .client(client_for(&sign_in))
+            .user()
+            .await?;
+
+        Ok(Json(json!({ "id": user.id })).into_response())
+    }
+
+    let app = configure()
+        .with_config(|config, _| {
+            config.social.clients.remove("google");
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.get("/sso/redirect", redirect);
+                route.get("/sso/callback", callback);
+            });
+        })
+        .create();
+    app.scope(async || {
+        let claims = json!({ "iss": "https://accounts.google.com", "aud": "cp-id", "sub": "1234" });
+        let http = client::fake()
+            .with(
+                "oauth2.googleapis.com/token",
+                json!({ "access_token": "ya29.token", "id_token": id_token(claims) }),
+            )
+            .prevent_stray_requests();
+
+        let site = app.get("/sso/redirect").await;
+        let site = Url::parse(site.header("location").unwrap()).unwrap();
+        let site: HashMap<_, _> = site.query_pairs().into_owned().collect();
+        assert_eq!(site["client_id"], "site-id");
+        assert_eq!(site["redirect_uri"], "http://localhost/sso/callback");
+
+        let started = app.get("/sso/redirect?context=cp").await;
+        let location = Url::parse(started.header("location").unwrap()).unwrap();
+        let query: HashMap<_, _> = location.query_pairs().into_owned().collect();
+        assert_eq!(query["client_id"], "cp-id");
+        assert_eq!(query["redirect_uri"], "http://localhost/sso/callback?context=cp");
+
+        app.get(format!(
+            "/sso/callback?context=cp&state={}&code=4%2F0Ab",
+            query["state"]
+        ))
+        .with_cookies_from(&started)
+        .await
+        .assert_ok()
+        .assert_exact_json(json!({ "id": "1234" }));
+
+        let form = http.sent()[0].data();
+        assert_eq!(form["client_id"], "cp-id");
+        assert_eq!(form["client_secret"], "cp-id-secret");
+        assert_eq!(form["redirect_uri"], "http://localhost/sso/callback?context=cp");
     })
     .await;
 }

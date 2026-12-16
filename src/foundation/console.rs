@@ -3,6 +3,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use futures_util::{FutureExt, future::FusedFuture};
+use tracing::Instrument;
 
 use super::connections::{self, LimitedListener};
 use super::{Application, LoggingError, shutdown_signal, telemetry};
@@ -109,7 +110,7 @@ impl Application {
         let context = Context::new(Arc::clone(&self.shared), None);
         context
             .clone()
-            .scope(async {
+            .run_work(async {
                 let result = panic::catch(async {
                     self.boot().await?;
                     default_to_serve(&mut arguments);
@@ -125,8 +126,8 @@ impl Application {
                 })
                 .await;
 
-                let span = crate::console::command_span(&context).entered();
-                let code = match result {
+                let span = crate::console::command_span(&context);
+                let code = span.in_scope(|| match result {
                     Ok(code) => {
                         if code != 0 {
                             telemetry::fail(&span, &telemetry::Summary::exit_code(i64::from(code)));
@@ -140,14 +141,19 @@ impl Application {
                         }
                         code
                     }
-                };
-                span.record("process.exit.code", i64::from(code));
-                tracing::debug!(
-                    target: telemetry::COMMAND_TARGET,
-                    exit_code = code,
-                    duration_ms = telemetry::duration_ms(started.elapsed()),
-                    "Command finished",
-                );
+                });
+                if let Some(finish) = context.finish() {
+                    finish.instrument(span.clone()).await;
+                }
+                span.in_scope(|| {
+                    span.record("process.exit.code", i64::from(code));
+                    tracing::debug!(
+                        target: telemetry::COMMAND_TARGET,
+                        exit_code = code,
+                        duration_ms = telemetry::duration_ms(started.elapsed()),
+                        "Command finished",
+                    );
+                });
 
                 code
             })
@@ -1760,6 +1766,59 @@ mod tests {
         let total = ticked.0.load(Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert_eq!(ticked.0.load(Ordering::SeqCst), total, "ticks stop with the server");
+    }
+
+    #[tokio::test]
+    async fn only_the_isolated_command_that_takes_the_lock_starts_ticks() {
+        #[derive(clap::Parser)]
+        #[command(name = "watch")]
+        struct Watch {
+            #[arg(long)]
+            probe: bool,
+        }
+
+        #[crate::console::command(isolated, isolated_exit_code = 8, with_ticks)]
+        impl Watch {
+            async fn handle(self, app: &Application) -> u8 {
+                if self.probe {
+                    return app
+                        .run_command(
+                            "app".into(),
+                            vec!["watch".into(), "-q".into()],
+                            &mut Console::terminal(),
+                        )
+                        .await;
+                }
+                0
+            }
+        }
+
+        let app = Application::configure()
+            .replace_env(crate::config::Env::default())
+            .with_commands(|commands, _| {
+                commands.add::<Watch>();
+            })
+            .create();
+        let code = app
+            .run_command(
+                "app".into(),
+                vec!["watch".into(), "--probe".into()],
+                &mut Console::captured(),
+            )
+            .await;
+        assert_eq!(code, 8);
+        assert!(app.host().is_none());
+
+        let code = app
+            .run_and_finish(
+                "app".into(),
+                vec!["watch".into()],
+                &mut Console::terminal(),
+                std::future::pending(),
+            )
+            .await;
+        assert_eq!(code, 0);
+        assert!(matches!(app.host(), Some(crate::foundation::Host::Command(name)) if name == "watch"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

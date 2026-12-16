@@ -28,7 +28,7 @@ struct TransformShapes {
     #[validate(required, email, lowercase)]
     email: String,
     #[transform(uppercase)]
-    #[validate(required, min_length(2), max_length(2), uppercase, one_of("US", "CA"))]
+    #[validate(required, min_length(2), max_length(2), uppercase, one_of(["US", "CA"]))]
     country: String,
     #[transform(lowercase)]
     nickname: Option<String>,
@@ -266,7 +266,7 @@ async fn transforms_apply_in_parse_middleware_json_and_query() {
     struct Filters {
         #[transform(lowercase)]
         #[default = "ALL".to_owned()]
-        #[validate(one_of("all", "active", "archived"))]
+        #[validate(one_of(["all", "active", "archived"]))]
         status: String,
         #[transform(uppercase)]
         country: Option<String>,

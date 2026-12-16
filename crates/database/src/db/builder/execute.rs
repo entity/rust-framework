@@ -17,7 +17,7 @@ use super::expr::{
 use super::{Builder, On, Select, Timestamps};
 use crate::Result;
 use crate::db::identifier::push_quoted;
-use crate::db::{AssertSqlSafe, Connection, Decode, Driver, FromRow, Query, Row, RowReader, read};
+use crate::db::{AssertSqlSafe, Connection, Decode, Driver, FromRow, Query, Row, RowReader, Value, read};
 use crate::error::ErrorInternals as _;
 
 /// The error a query returns when it needs a row and no row matches, such as [`Builder::sole`].
@@ -805,9 +805,9 @@ impl Builder {
         })
     }
 
-    /// Stream pages of `size` rows ordered by an integer key column. Each page starts after the
-    /// last key of the previous page, so the pages stay correct when the loop body updates or
-    /// deletes rows.
+    /// Stream pages of `size` rows ordered by a key column, such as an integer, UUID, or ULID. Each
+    /// page starts after the last key of the previous page, so the pages stay correct when the loop
+    /// body updates or deletes rows.
     ///
     /// Pass the column name for ascending keys, or `col("id").desc()` for descending keys. The
     /// selected columns must include the key column, and `chunk_by_id` replaces the query's
@@ -840,8 +840,8 @@ impl Builder {
     ///
     /// # Errors
     /// When `size` is 0 or the key isn't a column name, the stream's first item is an error and no
-    /// query runs. The stream ends after the first error from a query, from decoding a key, or
-    /// from mapping a row.
+    /// query runs. The stream ends with an error if a page's last key is NULL, a query fails,
+    /// or a key or row can't be decoded.
     #[track_caller]
     pub fn chunk_by_id<T: FromRow + Send + 'static>(
         &self,
@@ -874,7 +874,7 @@ impl Builder {
                 Err(crate::error::fail("the `chunk_by_id` key must be a column name, such as `\"id\"`").at(location))?;
                 return;
             };
-            let mut after: Option<i64> = None;
+            let mut after: Option<Value<'static>> = None;
             let position = position.await?;
             loop {
                 let page_size = remaining.map_or(size, |remaining| remaining.min(size));
@@ -885,10 +885,10 @@ impl Builder {
                 page.limit = Some(page_size);
                 // The query's offset skips rows before the first page only...
                 page.offset = offset.take();
-                if let Some(after) = after {
+                if let Some(after) = &after {
                     page.filter.push(match direction {
-                        Direction::Asc => column.clone().gt(after),
-                        Direction::Desc => column.clone().lt(after),
+                        Direction::Asc => column.clone().gt(after.clone()),
+                        Direction::Desc => column.clone().lt(after.clone()),
                     });
                 }
                 let rows: Vec<Row> = execution.query(Statement::Select(&page)).select().await?;
@@ -896,7 +896,11 @@ impl Builder {
                 remaining = remaining.map(|remaining| remaining - rows.len() as u64);
                 let Some(last) = rows.last() else { break };
                 let index = position.map_or_else(|| key.as_str().into(), crate::db::ColumnIndex::Position);
-                after = Some(last.try_get::<i64>(index).map_err(|error| error.at(location))?);
+                let value = last.value(&index).map_err(|error| error.at(location))?;
+                if value.is_null() {
+                    Err(crate::error::fail(format!("`chunk_by_id` found NULL in `{key}`; use a non-null key column")).at(location))?;
+                }
+                after = Some(value);
                 let rows = rows
                     .iter()
                     .map(|row| read(row, Some(&connection)).map_err(|error| error.at(location)))

@@ -59,7 +59,7 @@ async fn boot(app: Weak<context::App>, providers: Providers, booted: Vec<Booted>
         .ok_or_else(|| crate::error::fail("the application was dropped before it booted"))?;
     let container = app.services.container();
 
-    Context::new(app, None)
+    Context::unowned(app)
         .scope(async move {
             for provider in providers.iter() {
                 run_hook(|| provider.provider.boot(&container))

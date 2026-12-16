@@ -105,6 +105,8 @@ pub mod __queueable {
 /// - A `middleware` method that takes `&self` and returns the [`Middleware`] that wraps `handle`
 ///   on each attempt. It may return one middleware, a tuple of middleware, an `Option`, or a
 ///   [`MiddlewareGroup`].
+/// - A `unique_id` method that takes `&self` and returns the job's [unique ID](Job::unique_id)
+///   as any type that implements `Display`. Requires `unique` or `unique_for`.
 /// - A `debounce_id` method that takes `&self` and returns the job's [debounce
 ///   ID](Job::debounce_id) as any type that implements `Display`. The job also needs the
 ///   `debounce_for` option.
@@ -121,6 +123,7 @@ pub mod __queueable {
 /// | `backoff = 30.seconds()` or `backoff = [10.seconds(), 1.minutes()]` | How long to wait before each retry |
 /// | `timeout = 2.minutes()` | How long one attempt may run |
 /// | `retry_for = 1.hours()` | How long after dispatch the job may be retried. Replaces the `tries` limit |
+/// | `unique` or `unique_for = 1.hours()` | Ignore duplicates until the job finishes or fails for good, at most this long with `unique_for` |
 /// | `debounce_for = 30.seconds()` | How long each dispatch waits. Only the latest dispatch with the same debounce ID runs |
 /// | `max_wait = 2.minutes()` | How long later dispatches may keep replacing earlier ones before one runs. Requires `debounce_for` |
 /// | `fail_when_missing_models` | Fail the job for good, rather than delete it, when one of its models' rows is gone |
@@ -432,18 +435,28 @@ impl QueueManager {
         Ok(if self.testing { &self.config.default } else { connection })
     }
 
-    async fn push(&self, connection: &str, queue: &str, payload: &Payload, delay: Duration) -> Result<()> {
+    /// Returns `false` only when another dispatch holds the job's unique lock.
+    async fn push(&self, connection: &str, queue: &str, payload: &mut Payload, delay: Duration) -> Result<bool> {
         let connection = self.target(connection)?;
         match self.connection(connection)? {
-            ConnectionConfig::Discard => Ok(()),
-            ConnectionConfig::Sync => payload.run_once(connection, queue).await,
-            _ => {
-                self.driver(connection)
-                    .await?
-                    .push(queue, payload.encode()?, delay)
-                    .await
+            ConnectionConfig::Discard => return Ok(true),
+            ConnectionConfig::Sync => {
+                // A concurrent dispatch mustn't replace a debounced job running inline...
+                payload.debounce_id = None;
+                return payload.run_once(connection, queue).await;
             }
+            _ => {}
         }
+
+        let driver = self.driver(connection).await?;
+        if let Some(unique) = &mut payload.unique {
+            let lock = unique.lock(&payload.job)?;
+            unique.owner = Some(lock.owner().to_owned());
+            return crate::cache::hand_off(&lock, async { driver.push(queue, payload.encode()?, delay).await }).await;
+        }
+
+        driver.push(queue, payload.encode()?, delay).await?;
+        Ok(true)
     }
 
     pub(crate) async fn bulk(&self, connection: &str, queue: &str, payloads: &[Payload]) -> Result<()> {
@@ -683,14 +696,15 @@ pub fn manager() -> Inject<QueueManager> {
 /// the job's connection, queue, and delay. The `dispatch` method that [`#[job]`](macro@job) adds
 /// to each job calls this function.
 ///
-/// Awaiting returns the job's [`JobId`]. Inside a database transaction, the job waits for the
-/// transaction to commit, and Laravel discards the job if the transaction rolls back.
+/// Awaiting returns the dispatch's [`JobId`], even if a unique job already holds the lock and
+/// Laravel skips this dispatch. Inside a database transaction, Laravel waits for the transaction
+/// to commit before taking the lock or pushing the job, and discards the job on rollback.
 ///
 /// # Errors
 ///
-/// Awaiting fails when the connection isn't defined, the job can't be encoded, or the connection
-/// can't accept the job. A job on the `sync` connection runs as soon as it's pushed, so awaiting
-/// also returns the job's own error.
+/// Awaiting fails when the connection isn't defined, the job can't be encoded, the cache can't
+/// check a unique lock, or the connection can't accept the job. A job on the `sync` connection
+/// runs as soon as it's pushed, so awaiting also returns the job's own error.
 ///
 /// # Panics
 ///
@@ -739,9 +753,9 @@ pub fn chain<Kind>(jobs: impl IntoJobs<Kind>) -> PendingChain {
 /// jobs of one type. This function consumes and encodes an iterable immediately.
 ///
 /// Awaiting returns the jobs' [`JobId`]s in order. Unlike a [`batch`], the jobs aren't tracked
-/// together, so they don't need the batches tables. A debounced job is pushed on its own. Inside
-/// a database transaction, the jobs wait for the transaction to commit, and Laravel discards them
-/// if the transaction rolls back.
+/// together, so they don't need the batches tables. Unique and debounced jobs are pushed
+/// individually. Inside a database transaction, the jobs wait for the transaction to commit, and
+/// Laravel discards them if the transaction rolls back.
 ///
 /// # Errors
 ///

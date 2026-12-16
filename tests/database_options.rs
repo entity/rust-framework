@@ -20,25 +20,32 @@ async fn initialization_runs_on_each_physical_connection_and_replacement() -> la
             .initialize("INSERT INTO session_policy VALUES (42)"),
     )?;
     let mut first = connection.begin().await?;
-    let mut second = connection.begin().await?;
-    for tx in [&mut first, &mut second] {
-        assert_eq!(
-            tx.query("SELECT value FROM session_policy").scalar::<i64>().await?,
-            Some(42)
-        );
-    }
-    // Drop `first` without committing so the pool closes that physical connection and creates a fresh one.
-    drop(first);
-    second.commit().await?;
-    let mut replacement = connection.begin().await?;
     assert_eq!(
-        replacement
+        first.query("SELECT value FROM session_policy").scalar::<i64>().await?,
+        Some(42)
+    );
+    assert_eq!(
+        connection
             .query("SELECT value FROM session_policy")
             .scalar::<i64>()
             .await?,
         Some(42)
     );
-    replacement.commit().await?;
+
+    drop(first);
+    let mut second = connection.begin().await?;
+    assert_eq!(
+        second.query("SELECT value FROM session_policy").scalar::<i64>().await?,
+        Some(42)
+    );
+    assert_eq!(
+        connection
+            .query("SELECT value FROM session_policy")
+            .scalar::<i64>()
+            .await?,
+        Some(42)
+    );
+    second.commit().await?;
     Ok(())
 }
 

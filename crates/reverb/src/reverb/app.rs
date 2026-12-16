@@ -273,7 +273,6 @@ impl Session {
             channel: name,
             auth,
             channel_data,
-            data,
         } = subscription;
         if name.chars().count() > MAX_CHANNEL_NAME {
             self.send(frame::subscription_error(
@@ -296,6 +295,18 @@ impl Session {
             ));
             return Ok(());
         }
+
+        // Public channels carry no authorization signature, so discard any untrusted `channel_data`
+        // instead of decoding and retaining it in memory per subscription...
+        let data = if kind == Kind::Public {
+            Map::new()
+        } else {
+            match channel_data.as_deref().map(serde_json::from_str) {
+                None => Map::new(),
+                Some(Ok(Value::Object(member))) => member,
+                Some(_) => return Err(PusherError::InvalidMessage),
+            }
+        };
 
         // Encode what the other members receive before taking the channel's lock...
         let member = (kind == Kind::Presence).then(|| frame::member_added(&name, &data));
@@ -415,8 +426,57 @@ mod tests {
             channel: channel.to_owned(),
             auth: None,
             channel_data: None,
-            data: Map::new(),
         }
+    }
+
+    #[test]
+    fn public_subscriptions_discard_untrusted_channel_data() {
+        let app = Arc::new(App::new(Settings::new("app", "key", "secret"), Log::default()));
+        let (outbox, _inbox) = Outbox::new();
+        let mut session = app.open(outbox).unwrap();
+
+        session
+            .subscribe(Subscription {
+                channel: "orders".to_owned(),
+                auth: None,
+                channel_data: Some(r#"{"user_id":1,"extra":{"nested":"big"}}"#.to_owned()),
+            })
+            .unwrap();
+
+        let membership = &session.channels["orders"];
+        assert!(membership.user_id.is_none());
+        app.with("orders", |channel| {
+            assert!(channel.user_ids().is_empty());
+        });
+    }
+
+    #[test]
+    fn unauthorized_presence_subscription_rejects_before_parsing_channel_data() {
+        let app = Arc::new(App::new(Settings::new("app", "key", "secret"), Log::default()));
+        let (outbox, _inbox) = Outbox::new();
+        let mut session = app.open(outbox).unwrap();
+
+        let err = session
+            .subscribe(Subscription {
+                channel: "presence-chat".to_owned(),
+                auth: Some("key:bad".to_owned()),
+                channel_data: Some("not-json".to_owned()),
+            })
+            .unwrap_err();
+        assert_eq!(err, PusherError::Unauthorized);
+
+        let valid_auth = format!(
+            "key:{}",
+            hmac::sign(b"secret", [session.id().as_str(), ":presence-chat:not-json"])
+        );
+        let err = session
+            .subscribe(Subscription {
+                channel: "presence-chat".to_owned(),
+                auth: Some(valid_auth),
+                channel_data: Some("not-json".to_owned()),
+            })
+            .unwrap_err();
+        assert_eq!(err, PusherError::InvalidMessage);
     }
 
     #[test]

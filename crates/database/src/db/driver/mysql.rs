@@ -8,7 +8,7 @@ use futures_util::stream::BoxStream;
 use jiff::Timestamp;
 use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::Offset;
-use mysql_async::consts::{ColumnFlags, ColumnType};
+use mysql_async::consts::{ColumnFlags, ColumnType, StatusFlags};
 use mysql_async::prelude::Queryable as _;
 use mysql_async::{
     ClientIdentity, Conn, DriverError, Error as MyError, IoError, OptsBuilder, Params, Row as NativeRow, SslOpts,
@@ -100,6 +100,15 @@ impl MySqlConn {
         self.conn.ping().await.map_err(|error| self.record_error(error))
     }
 
+    pub(crate) async fn transaction_active(&mut self) -> Result<bool, DatabaseError> {
+        // An error clears the last OK packet, so ping for fresh status flags without running SQL...
+        self.ping().await?;
+        Ok(self
+            .conn
+            .last_ok_packet()
+            .is_some_and(|packet| packet.status_flags().contains(StatusFlags::SERVER_STATUS_IN_TRANS)))
+    }
+
     pub(crate) async fn close(self) {
         let _ = tokio::time::timeout(Duration::from_secs(2), self.conn.disconnect()).await;
     }
@@ -118,6 +127,8 @@ impl MySqlConn {
                     break;
                 }
             }
+            // An empty result can still hold an error from the next result set...
+            query_result.drop_result().await?;
             Ok(last)
         }
         .await;
@@ -278,11 +289,12 @@ impl MySqlConn {
 
         let stream = futures_util::stream::try_unfold(result, |mut result| async move {
             loop {
-                match result.next().await {
-                    Ok(Some(row)) => return Ok(Some((DriverRow::MySql(MySqlRow(row)), result))),
-                    Ok(None) if !result.is_empty() => continue,
-                    Ok(None) => return Ok(None),
-                    Err(error) => return Err(map_mysql_error(error)),
+                if let Some(row) = result.next().await.map_err(map_mysql_error)? {
+                    return Ok(Some((DriverRow::MySql(MySqlRow(row)), result)));
+                }
+                if result.is_empty() {
+                    result.drop_result().await.map_err(map_mysql_error)?;
+                    return Ok(None);
                 }
             }
         });
@@ -304,7 +316,10 @@ impl MySqlConn {
         let (stmt, cached) = self.prepare_for(sql, params, persistent).await?;
         let outcome: Result<T, MyError> = async {
             let mut result = self.conn.exec_iter(&stmt, Params::Positional(encoded)).await?;
-            consume(&mut result).await
+            let value = consume(&mut result).await?;
+            // Closing an uncached statement would otherwise consume any pending error...
+            result.drop_result().await?;
+            Ok(value)
         }
         .await;
         let outcome = outcome.map_err(|error| self.record_error(error));

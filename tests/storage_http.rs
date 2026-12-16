@@ -32,6 +32,9 @@ fn app(root: &std::path::Path) -> Application {
             config
                 .filesystems
                 .add_disk("local", LocalDisk::new("private-files").mount("/media/private"));
+            config
+                .filesystems
+                .add_disk("shared", LocalDisk::new("shared-files").mount("/media/a b"));
             config.app.signed_url_ignore = vec!["operation".into()];
         })
         .with_middleware(|middleware, _| {
@@ -197,7 +200,15 @@ async fn mounts_serve_public_files_and_protect_nested_private_files() {
         .await
         .assert_ok()
         .assert_header("content-disposition", "inline; filename=\"hello world.txt\"");
-    app.get("/media/private/invoice.txt").await.assert_not_found();
+    for path in [
+        "/media/private/invoice.txt",
+        "/media/%70rivate/invoice.txt",
+        "/media/private%2Finvoice.txt",
+        "/media/./private/invoice.txt",
+        "/media/%2E/private/invoice.txt",
+    ] {
+        app.get(path).await.assert_not_found();
+    }
     app.get(&private)
         .await
         .assert_ok()
@@ -235,6 +246,14 @@ async fn parent_mount_cannot_issue_urls_for_a_nested_disk() {
             "a public disk must not issue an upload capability for the private disk"
         );
         assert!(public.url("private/invoice.txt").await.is_err());
+        assert!(public.url("private").await.is_err());
+        assert!(
+            public
+                .temporary_url("a b/invoice.txt", Duration::from_secs(60))
+                .await
+                .is_err()
+        );
+        assert!(public.url("a b/invoice.txt").await.is_err());
         assert_eq!(
             public.url("private-other/invoice.txt").await.unwrap(),
             "http://localhost/media/private-other/invoice.txt"

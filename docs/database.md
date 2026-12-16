@@ -23,6 +23,7 @@
 - [Transactions](#transactions)
     - [Handling deadlocks](#retrying-concurrency-failures)
     - [After-commit work](#after-commit-work-from-business-logic)
+    - [Observing a transaction](#observing-a-transaction)
     - [Managing a transaction yourself](#managing-a-transaction-yourself)
 - [Using multiple connections](#driver-neutral-connections)
     - [Scoped default connections](#scoped-default-connections)
@@ -829,7 +830,7 @@ To check whether a transaction is open on the default connection, call `db::in_t
 A few queries behave differently inside a transaction:
 
 - A query from a task started with `task::spawn` fails, because the task could outlive the transaction. Await the work inside the transaction instead, or start it after the commit.
-- To write something that must survive a rollback (like an audit entry), run it on `db::default_connection()?.outside_transaction()`.
+- To keep an audit entry even if the transaction rolls back, write it using `db::default_connection()?.outside_transaction()`. On SQLite, write the entry before or after the transaction instead. Laravel takes the write lock as soon as the transaction begins on a writable SQLite connection.
 - On MySQL and SQLite, a query inside an `each` closure fails, because the cursor holds the transaction's connection. Read the rows with `select` first.
 - MySQL commits the transaction when it runs a statement that changes a table (`CREATE TABLE`, for example), so keep schema changes out of transactions.
 
@@ -884,6 +885,50 @@ When no transaction is active, the callback runs immediately. If the transaction
 The callback runs after the connection is released, so it may query the committed data. Its closure must own what it captures, which is why the example uses `async move`. If the callback fails, `db::transaction` returns an `AfterCommitError`, while the committed data remains saved.
 
 After-commit callbacks are held in memory, so they are lost if the process stops before they run. For durable follow-up work, [dispatch a queued job](queues.md) instead. Jobs dispatched inside a transaction automatically wait for the commit, and so do [events](events.md#database-transactions), except for listeners marked `at_dispatch`.
+
+<a name="observing-a-transaction"></a>
+### Observing a transaction
+
+Sometimes you need to know whether a transaction committed or rolled back, such as recording metrics or writing an audit log. Call `db::observe_transaction()` inside a transaction to get a `TransactionObserver` you can await in a [background task](tasks.md#managed-background-work):
+
+```rust
+use laravel::db::{self, TransactionOutcome};
+use laravel::task;
+
+pub fn track_order_outcome(order_id: i64) -> laravel::Result<()> {
+    let Some(observer) = db::observe_transaction() else {
+        return Ok(());
+    };
+
+    task::background(async move {
+        match observer.wait().await {
+            TransactionOutcome::Committed => {
+                tracing::info!(order_id, "Order committed");
+            }
+            TransactionOutcome::RolledBack => {
+                tracing::warn!(order_id, "Order rolled back");
+            }
+            TransactionOutcome::Unknown => {
+                tracing::warn!(order_id, "Order outcome unknown");
+            }
+        }
+
+        Ok(())
+    })
+}
+```
+
+`db::observe_transaction()` returns `None` outside a transaction. If you're [managing the transaction yourself](#managing-a-transaction-yourself), call `transaction.observe()` directly.
+
+`observer.wait().await` resolves once the transaction finishes and its connection returns to the pool. It yields `Committed` when the outermost transaction commits, `RolledBack` when it rolls back or is dropped, and `Unknown` if the connection drops before the database replies. Don't call `observer.wait().await` inside the transaction you're observing, since the transaction can't finish until its closure returns.
+
+To check whether a transaction has finished without waiting, call `observer.outcome()`:
+
+```rust
+if let Some(outcome) = observer.outcome() {
+    // The transaction has already finished...
+}
+```
 
 <a name="managing-a-transaction-yourself"></a>
 ### Managing a transaction yourself

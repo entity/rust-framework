@@ -12,6 +12,44 @@ use serde_json::{Value, json};
 use crate::validation::errors;
 
 #[tokio::test]
+async fn conditional_rules_match_any_alternative_and_report_one_error() {
+    #[derive(Deserialize, Validate)]
+    struct Order {
+        status: String,
+        #[validate(prohibited_unless(status, ["shipped", "delivered"]))]
+        tracking: Option<String>,
+        #[validate(required_if(status, ["shipped", "delivered"]))]
+        carrier: Option<String>,
+    }
+
+    let rules = Order::declared_rules();
+    for status in ["shipped", "delivered"] {
+        assert_eq!(
+            errors(&rules, json!({"status": status, "tracking": "123"})).await,
+            json!({"carrier": [format!("The carrier field is required when status is {status}.")]})
+        );
+    }
+    assert_eq!(
+        errors(&rules, json!({"status": "draft", "tracking": "123"})).await,
+        json!({"tracking": ["The tracking field is prohibited unless status is in shipped, delivered."]})
+    );
+}
+
+#[tokio::test]
+async fn conditional_alternatives_are_distinct_from_a_single_array_operand() {
+    let rules = Rules::new()
+        .field("one", [Rule::required_if("code", [1, 2])])
+        .field("both", [Rule::required_if("code", json!([1, 2]))]);
+    assert_eq!(
+        errors(&rules, json!({"code": "2"})).await,
+        json!({"one": ["The one field is required when code is 2."]})
+    );
+    let result = errors(&rules, json!({"code": [1, 2]})).await;
+    assert!(result.get("both").is_some());
+    assert!(result.get("one").is_none());
+}
+
+#[tokio::test]
 async fn borrowed_rule_operands_keep_their_json_types_and_snapshot_the_input() {
     let mut roles = vec!["editor".to_owned(), "reviewer".to_owned()];
     let ids = vec![7_i64, 19];
@@ -131,8 +169,8 @@ struct Roles {
         required,
         min_items(2),
         max_items(3),
-        contains("editor", "reviewer"),
-        doesnt_contain("admin", "root"),
+        contains(["editor", "reviewer"]),
+        doesnt_contain(["admin", "root"]),
         distinct.message("Choose a different name for each role."),
         label = "roles",
         each(required, max_length(10)).label("role")
@@ -143,9 +181,9 @@ struct Roles {
 #[derive(Deserialize, Serialize, Validate)]
 #[validate(anyone)]
 struct Codes {
-    #[validate(contains(1), doesnt_contain(2))]
+    #[validate(contains([1]), doesnt_contain([2]))]
     codes: Vec<u32>,
-    #[validate(contains(1), doesnt_contain(2))]
+    #[validate(contains([1]), doesnt_contain([2]))]
     options: Option<BTreeMap<String, u32>>,
 }
 
@@ -153,8 +191,8 @@ struct Codes {
 struct Group {
     #[serde(alias = "permissions")]
     #[validate(
-        contains("editor").message("Group :position needs an editor in its :attribute."),
-        doesnt_contain("admin").message("Group :position cannot include :values."),
+        contains(["editor"]).message("Group :position needs an editor in its :attribute."),
+        doesnt_contain(["admin"]).message("Group :position cannot include :values."),
         label = "roles",
         each(required).label("role")
     )]
@@ -171,7 +209,7 @@ struct Groups {
 #[derive(Deserialize, Serialize, Validate)]
 #[validate(anyone)]
 struct Mixed {
-    #[validate(contains("editor", 1, -2, true, Value::Null, json!({"id": 7})), doesnt_contain(1.0))]
+    #[validate(contains(["editor", 1, -2, true, Value::Null, json!({"id": 7})]), doesnt_contain([1.0]))]
     values: Vec<Value>,
 }
 
@@ -181,8 +219,8 @@ struct Buckets {
     #[validate(each(
         min_items(1),
         max_items(2),
-        contains("editor").message("Bucket :position needs an editor."),
-        doesnt_contain("admin"),
+        contains(["editor"]).message("Bucket :position needs an editor."),
+        doesnt_contain(["admin"]),
     ).label("bucket"))]
     buckets: Vec<Vec<String>>,
 }

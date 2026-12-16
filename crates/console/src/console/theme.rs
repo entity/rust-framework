@@ -242,8 +242,8 @@ impl cliclack::Theme for ConsoleTheme {
 
     fn radio_symbol(&self, state: &ThemeState, selected: bool) -> String {
         match state {
-            ThemeState::Active if selected => Self::marker(Tone::Accent, "●"),
-            ThemeState::Active => Self::marker(Tone::Muted, "○"),
+            ThemeState::Active | ThemeState::Error(_) if selected => Self::marker(Tone::Accent, "●"),
+            ThemeState::Active | ThemeState::Error(_) => Self::marker(Tone::Muted, "○"),
             _ => String::new(),
         }
     }

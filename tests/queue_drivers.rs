@@ -237,13 +237,14 @@ async fn registered_drivers_keep_and_hand_out_jobs_for_the_worker() {
     assert_eq!(sizes, None, "a driver that doesn't count its jobs says so");
 }
 
-struct PollingDriver;
+struct PollingDriver(Arc<tokio::sync::Notify>);
 
 impl Driver for PollingDriver {
     type Job = MemoryJob;
 
     async fn push(&self, _queue: &str, _payload: String, _delay: Duration) -> laravel::Result<()> {
-        Ok(())
+        self.0.notify_one();
+        std::future::pending().await
     }
 
     async fn reserve(&self, _queues: &[String]) -> laravel::Result<Option<MemoryJob>> {
@@ -255,9 +256,8 @@ impl Driver for PollingDriver {
     }
 }
 
-#[tokio::test]
-async fn stopping_the_worker_cancels_a_reserve_that_is_waiting_for_a_job() {
-    let app = Application::configure()
+fn polling_application() -> Application {
+    Application::configure()
         .replace_env(Env::default())
         .with_config(|config, _| {
             config.queue.default = "polling".into();
@@ -267,10 +267,63 @@ async fn stopping_the_worker_cancels_a_reserve_that_is_waiting_for_a_job() {
                 .add_connection("polling", ConnectionConfig::custom("polling"));
         })
         .with_services(|app| {
-            app.queue()
-                .extend("polling", |_app, _definition| async { Ok(PollingDriver) });
+            app.instance(tokio::sync::Notify::new());
+            app.instance(Records::default());
+            app.queue().extend("polling", |app, _definition| async move {
+                Ok(PollingDriver(app.resolve().await?))
+            });
         })
-        .create();
+        .create()
+}
+
+#[derive(Queueable)]
+struct Rebuild {
+    wait: bool,
+}
+
+#[job(unique)]
+impl Rebuild {
+    async fn handle(self, started: Inject<tokio::sync::Notify>, records: Inject<Records>) {
+        if self.wait {
+            started.notify_one();
+            std::future::pending::<()>().await;
+        }
+        records.push("rebuilt");
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_unique_dispatch_during_push_or_inline_execution_releases_its_lock() {
+    for connection in ["polling", "sync"] {
+        let app = polling_application();
+        let started = app.resolve::<tokio::sync::Notify>().await;
+        let rebuild = || app.scope(async || Rebuild { wait: false }.dispatch().on_connection("sync").await);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let dispatch = app.scope(async || Rebuild { wait: true }.dispatch().on_connection(connection).await);
+            tokio::select! {
+                result = dispatch => panic!("the dispatch should still be waiting: {result:?}"),
+                () = async {
+                    started.notified().await;
+                    rebuild().await.unwrap();
+                    assert!(records(&app).await.is_empty(), "the active dispatch holds its lock");
+                } => {}
+            }
+
+            while records(&app).await.is_empty() {
+                rebuild().await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the cancelled dispatch should release its lock");
+        assert_eq!(records(&app).await, ["rebuilt"]);
+    }
+}
+
+#[tokio::test]
+async fn stopping_the_worker_cancels_a_reserve_that_is_waiting_for_a_job() {
+    let app = polling_application();
 
     let result = tokio::time::timeout(
         Duration::from_secs(10),

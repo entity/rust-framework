@@ -412,16 +412,19 @@ impl<P: Model, N: Model, J: JoinItem<N>> ManyToMany<P, N, J> {
 
     /// Returns the keys of the related models that the relation links, in order. When the
     /// relation has a `filter`, it returns only the keys of models that meet it.
+    /// Read from the writer because a replica may still have old links or filter values.
     fn linked(&self, location: &'static Location<'static>) -> BoxFuture<'static, Result<Vec<N::Key>>> {
         match self.filter {
             Some(_) => self
                 .query
                 .clone()
                 .called_at(location)
+                .use_write_connection()
                 .order_by(N::META.key)
                 .pluck(N::META.key),
             None => self
                 .table(location)
+                .use_write_connection()
                 .order_by(self.table.related_column)
                 .pluck::<N::Key>(self.table.related_column),
         }

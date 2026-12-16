@@ -10,10 +10,12 @@ use super::Console;
 use crate::context::Internals;
 
 mod menu;
+mod search;
 
 #[doc(hidden)]
 pub use menu::ChoiceAnswer;
 pub use menu::{Choice, ChoicePrompt, MultiselectPrompt};
+pub use search::SearchPrompt;
 
 /// Why a prompt returned no answer.
 ///
@@ -54,6 +56,16 @@ pub enum PromptError {
         question: String,
         /// Which options conflict.
         reason: String,
+    },
+    /// A [search](Console::search) prompt's options failed to load, such as when their query
+    /// failed.
+    #[error("couldn't search the options for `{question}`")]
+    Search {
+        /// The prompt's question.
+        question: String,
+        /// The error the options returned.
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
     },
     /// Reading or rendering the prompt failed.
     #[error(transparent)]
@@ -109,7 +121,8 @@ impl<F: Fn(&str) -> Vec<String> + Send + Sync + 'static> Suggest for F {
 /// A text or confirmation prompt from [`Console::ask`] or [`Console::confirm`].
 ///
 /// Set its options, then await it for the answer or a [`PromptError`]. Passwords use
-/// [`PasswordPrompt`], and menus use [`ChoicePrompt`] and [`MultiselectPrompt`].
+/// [`PasswordPrompt`], menus use [`ChoicePrompt`] and [`MultiselectPrompt`], and live searches
+/// use [`SearchPrompt`].
 ///
 /// Prompts write to stderr and read input on a blocking thread. If you drop the future early,
 /// that thread keeps waiting for input. Without a terminal, or with `--no-interaction`, the prompt
@@ -351,7 +364,16 @@ impl<'a> IntoFuture for Prompt<'a, bool> {
 trait Input<T>: Send {
     fn kind(&self) -> ExpectedKind;
     fn decode(&self, question: &str, answer: Answer) -> Result<T, PromptError>;
-    fn interact(&self, question: &str, default: Option<&T>, validation: &Validation<T>) -> io::Result<T>;
+    fn interact(&self, question: &str, default: Option<&T>, validation: &Validation<T>) -> Result<T, PromptError>;
+
+    /// Decode a test's scripted answer. A search overrides this to run its query first.
+    fn resolve(&self, question: &str, answer: Answer) -> BoxFuture<'static, Result<T, PromptError>>
+    where
+        T: Send + 'static,
+    {
+        let answer = self.decode(question, answer);
+        Box::pin(async move { answer })
+    }
 
     fn validates_inline(&self) -> bool {
         false
@@ -458,6 +480,7 @@ impl<'a, T> PromptState<'a, T> {
             let answer = answer(console, &question, input, default, validation).await;
 
             if let Err(error) = &answer
+                && !matches!(error, PromptError::Search { .. })
                 && !console.no_interaction
                 && let Some(script) = &mut console.script
             {
@@ -483,7 +506,9 @@ async fn answer<T: Send + 'static, I: Input<T> + 'static>(
     let answer = if console.no_interaction {
         default
     } else if let Some(script) = &mut console.script {
-        let answer = input.decode(question, next_expected(&mut script.expected, question, kind)?)?;
+        let answer = input
+            .resolve(question, next_expected(&mut script.expected, question, kind)?)
+            .await?;
         Some(input.or_default(answer, default.as_ref()))
     } else if console.is_interactive() {
         console.space_after_prompt()?;
@@ -514,13 +539,16 @@ async fn ask_terminal<T: Send + 'static, I: Input<T> + 'static>(
     validation: Validation<T>,
 ) -> Result<T, PromptError> {
     let context = crate::context::Context::current();
+    let span = tracing::Span::current();
 
     tokio::task::spawn_blocking(move || {
-        let ask = || interact(&question, &input, default, &validation);
-        match context {
-            Some(context) => context.sync_scope(ask),
-            None => ask(),
-        }
+        span.in_scope(|| {
+            let ask = || interact(&question, &input, default, &validation);
+            match context {
+                Some(context) => context.sync_scope(ask),
+                None => ask(),
+            }
+        })
     })
     .await
     .map_err(|error| io::Error::other(format!("prompt worker failed: {error}")))?
@@ -536,15 +564,7 @@ fn interact<T, I: Input<T>>(
     let _cursor = PromptCursor(console::Term::stderr());
 
     loop {
-        let answer = input
-            .interact(question, default.as_ref(), validation)
-            .map_err(|error| {
-                if error.kind() == io::ErrorKind::Interrupted {
-                    PromptError::Cancelled
-                } else {
-                    PromptError::Io(error)
-                }
-            })?;
+        let answer = input.interact(question, default.as_ref(), validation)?;
         let answer = input.normalize(answer);
 
         if input.validates_inline() {
@@ -561,6 +581,17 @@ fn interact<T, I: Input<T>>(
         cliclack::log::warning(warning)?;
         default = Some(answer);
     }
+}
+
+/// A terminal prompt's answer, where `Interrupted` means the user pressed Ctrl+C or Escape.
+fn read<T>(answer: io::Result<T>) -> Result<T, PromptError> {
+    answer.map_err(|error| {
+        if error.kind() == io::ErrorKind::Interrupted {
+            PromptError::Cancelled
+        } else {
+            PromptError::Io(error)
+        }
+    })
 }
 
 struct PromptCursor(console::Term);
@@ -647,7 +678,7 @@ impl Input<String> for Text {
         question: &str,
         default: Option<&String>,
         validation: &Validation<String>,
-    ) -> io::Result<String> {
+    ) -> Result<String, PromptError> {
         let mut prompt = cliclack::input(question)
             .required(false)
             .validate(text_validator(default, validation));
@@ -669,7 +700,7 @@ impl Input<String> for Text {
             prompt = prompt.autocomplete(move |input: &str| suggestions.suggest(input));
         }
 
-        prompt.interact::<String>()
+        read(prompt.interact::<String>())
     }
 }
 
@@ -704,13 +735,15 @@ impl Input<String> for Password {
         question: &str,
         default: Option<&String>,
         validation: &Validation<String>,
-    ) -> io::Result<String> {
-        cliclack::password(question)
-            .mask('▪')
-            .allow_empty()
-            .validate(text_validator(default, validation))
-            .interact()
-            .map(|value| self.or_default(value, default))
+    ) -> Result<String, PromptError> {
+        read(
+            cliclack::password(question)
+                .mask('▪')
+                .allow_empty()
+                .validate(text_validator(default, validation))
+                .interact()
+                .map(|value| self.or_default(value, default)),
+        )
     }
 }
 
@@ -732,14 +765,19 @@ impl Input<bool> for Confirmation {
         !value
     }
 
-    fn interact(&self, question: &str, default: Option<&bool>, _validation: &Validation<bool>) -> io::Result<bool> {
+    fn interact(
+        &self,
+        question: &str,
+        default: Option<&bool>,
+        _validation: &Validation<bool>,
+    ) -> Result<bool, PromptError> {
         let mut prompt = cliclack::confirm(question);
 
         if let Some(default) = default {
             prompt = prompt.initial_value(*default);
         }
 
-        prompt.interact()
+        read(prompt.interact())
     }
 }
 
@@ -749,6 +787,7 @@ pub enum Answer {
     Confirmation(bool),
     Choice(ChoiceAnswer),
     Multiple(ChoiceAnswer),
+    Search { query: String, answer: ChoiceAnswer },
 }
 
 impl fmt::Debug for Answer {
@@ -759,6 +798,11 @@ impl fmt::Debug for Answer {
             Self::Confirmation(value) => f.debug_tuple("Confirmation").field(value).finish(),
             Self::Choice(value) => f.debug_tuple("Choice").field(value).finish(),
             Self::Multiple(value) => f.debug_tuple("Multiple").field(value).finish(),
+            Self::Search { query, answer } => f
+                .debug_struct("Search")
+                .field("query", query)
+                .field("answer", answer)
+                .finish(),
         }
     }
 }
@@ -771,6 +815,7 @@ impl Answer {
             Self::Confirmation(_) => ExpectedKind::Confirmation,
             Self::Choice(_) => ExpectedKind::Choice,
             Self::Multiple(_) => ExpectedKind::Multiselect,
+            Self::Search { .. } => ExpectedKind::Search,
         }
     }
 }
@@ -782,6 +827,7 @@ enum ExpectedKind {
     Confirmation,
     Choice,
     Multiselect,
+    Search,
 }
 
 pub struct ExpectedPrompt {
@@ -976,5 +1022,44 @@ impl Console {
     {
         let choices = choices.into_iter().map(Into::into).collect();
         MultiselectPrompt::new(self, question.into(), choices)
+    }
+
+    /// Ask the user to pick one option from the results of a search that runs as they type.
+    ///
+    /// Returns a [`SearchPrompt`] to set options on and await. Each time the input changes, the
+    /// prompt calls `options` with it and lists the options it returns, starting with an empty
+    /// search. Like [`choice`](Self::choice), it returns the picked option's value, so a query
+    /// can show names and return IDs without loading every record first.
+    ///
+    /// The search runs before the prompt redraws, so keep it fast, such as by limiting the
+    /// results. An error from `options` fails the prompt with [`PromptError::Search`]. A search
+    /// prompt has no default, so without interaction it fails with
+    /// [`PromptError::NonInteractive`].
+    ///
+    /// ```no_run
+    /// # async fn example(console: &mut laravel::console::Console) -> laravel::Result<()> {
+    /// use laravel::console::Choice;
+    ///
+    /// let users = [(1u64, "Taylor"), (2, "Jess")];
+    /// let user_id = console
+    ///     .search("Which user?", move |query: String| async move {
+    ///         Ok(users
+    ///             .into_iter()
+    ///             .filter(move |(_, name)| name.to_lowercase().contains(&query.to_lowercase()))
+    ///             .map(|(id, name)| Choice::new(id, name)))
+    ///     })
+    ///     .placeholder("Search by name")
+    ///     .await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn search<T, F, Fut, I, S>(&mut self, question: impl Into<String>, options: F) -> SearchPrompt<'_, T>
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = crate::error::Result<I>> + Send + 'static,
+        I: IntoIterator<Item = S>,
+        S: Into<Choice<T>>,
+        T: Clone + Eq + Send + 'static,
+    {
+        SearchPrompt::new(self, question.into(), options)
     }
 }

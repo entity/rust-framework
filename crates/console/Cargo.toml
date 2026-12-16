@@ -19,6 +19,7 @@ doc = false
 [features]
 
 [dependencies]
+laravel_cache.workspace = true
 laravel_core.workspace = true
 clap.workspace = true
 cliclack.workspace = true

@@ -1104,6 +1104,55 @@ async fn markup_is_displayed_as_it_is() {
 }
 
 #[tokio::test]
+async fn minijinja_values_reach_layouts_without_serializing() {
+    use std::sync::Arc;
+
+    use laravel::view::minijinja::value::{Object, Value};
+
+    #[derive(Debug)]
+    struct Entry(&'static str);
+
+    impl Object for Entry {
+        fn call_method(
+            self: &Arc<Self>,
+            _: &laravel::view::minijinja::State<'_, '_>,
+            method: &str,
+            args: &[Value],
+        ) -> Result<Value, laravel::view::minijinja::Error> {
+            assert_eq!(method, "url");
+            Ok(Value::from(format!("/{}/{}", args[0], self.0)))
+        }
+    }
+
+    let root = root(
+        "values",
+        &[
+            (
+                "resources/views/layout.html",
+                "<a href=\"{{ entry.url('blog') }}\">{{ title }}</a>{% block body %}{% endblock %}",
+            ),
+            (
+                "resources/views/entry.html",
+                r#"{% extends "layout" %}{% block body %}{{ body }}{% endblock %}"#,
+            ),
+        ],
+    );
+
+    let html = render(
+        &root,
+        view("entry", data! { entry => "serialized", title => "Data" })
+            .with_value("entry", Value::from_object(Entry("hello")))
+            .with_value("title", Value::from("<Value>"))
+            .with_value("body", Value::from("replaced"))
+            .with_html("body", Html::raw("<p>Trusted</p>")),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(html, "<a href=\"/blog/hello\">&lt;Value&gt;</a><p>Trusted</p>");
+}
+
+#[tokio::test]
 async fn templates_have_react_refresh_while_vite_runs() {
     let root = root(
         "refresh",

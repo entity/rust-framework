@@ -1,7 +1,5 @@
 //! The input the application never flashes to the session.
 
-use std::sync::Arc;
-
 use serde_json::{Map, Value};
 
 use super::ErrorHandler;
@@ -31,9 +29,8 @@ impl Redirect {
         self.with_input_map(request.form_input())
     }
 
-    pub(crate) fn with_input_map(mut self, input: Arc<Map<String, Value>>) -> Self {
-        self.flash
-            .push_value("_old_input", Value::Object(scrub_input(Arc::unwrap_or_clone(input))));
+    pub(crate) fn with_input_map(mut self, input: Map<String, Value>) -> Self {
+        self.flash.push_value("_old_input", Value::Object(scrub_input(input)));
         self
     }
 }
@@ -78,7 +75,7 @@ impl View {
     /// }
     /// ```
     pub fn with_input(mut self, request: &Request) -> Self {
-        self.set_old_input(scrub_input(Arc::unwrap_or_clone(request.form_input())));
+        self.set_old_input(scrub_input(request.form_input()));
         self
     }
 }

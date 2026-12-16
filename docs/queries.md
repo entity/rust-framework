@@ -163,7 +163,7 @@ A `sum` of integers decodes into `i64` or `Decimal`, and a sum of decimals into 
 <a name="chunking-and-streaming"></a>
 ### Chunking and streaming
 
-When you need to work through thousands of rows, you don't want them all in memory at once. `chunk_by_id` returns a stream of pages of rows, ordered by an integer key. Each page starts after the last key of the previous one, so the loop may update or delete the rows it reads:
+When you need to work through thousands of rows, you don't want them all in memory at once. `chunk_by_id` returns a stream of pages of rows ordered by a unique, non-null key, such as an integer, UUID, ULID, or string. Each page starts after the last key of the previous one, so the loop may update or delete the rows it reads:
 
 ```rust
 use laravel::db::{self, col, values};

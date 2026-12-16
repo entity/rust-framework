@@ -313,7 +313,9 @@ fn misuse_names_the_expected_syntax_or_the_intended_rule() {
             "name the field without quotes, as in `country` or `shipping.country`",
         ),
         (quote!(#[validate(same(a, b))]), "expected `same(other_field)`"),
-        (quote!(#[validate(one_of = "a")]), "expected `one_of(\"value\", ...)`"),
+        (quote!(#[validate(one_of = "a")]), "expected `one_of([value, ...])`"),
+        (quote!(#[validate(one_of("a", "b"))]), "expected `one_of([value, ...])`"),
+        (quote!(#[validate(contains("a"))]), "expected `contains([value, ...])`"),
         (quote!(#[validate(between(1))]), "expected `between(1, 10)`"),
         (
             quote!(#[validate(digits_between(2))]),
@@ -541,11 +543,11 @@ fn collection_membership_accepts_typed_values_and_rejects_empty_declarations() {
     assert!(
         expand(syn::parse_quote!(
             struct Input {
-                #[validate(contains("editor", "reviewer"), doesnt_contain("admin"))]
+                #[validate(contains(["editor", "reviewer"]), doesnt_contain(["admin"]))]
                 roles: Vec<String>,
-                #[validate(contains(1, -2, 1.0, true, serde_json::Value::Null,))]
+                #[validate(contains([1, -2, 1.0, true, serde_json::Value::Null,]))]
                 values: Vec<serde_json::Value>,
-                #[validate(each(contains("a").message("Missing a.")))]
+                #[validate(each(contains(["a"]).message("Missing a.")))]
                 groups: Vec<serde_json::Value>,
                 #[validate(contains::Custom)]
                 name: String,
@@ -559,7 +561,10 @@ fn collection_membership_accepts_typed_values_and_rejects_empty_declarations() {
         quote!(#[validate(contains)]),
         quote!(#[validate(doesnt_contain = "admin")]),
         quote!(#[validate(each(contains()))]),
-        quote!(#[validate(contains("a"), contains("b"))]),
+        quote!(#[validate(contains(["a"]), contains(["b"]))]),
+        quote!(#[validate(contains([]))]),
+        quote!(#[validate(not_one_of([]))]),
+        quote!(#[validate(doesnt_contain(["a"], ["b"]))]),
     ] {
         assert!(expand(syn::parse2(quote!(struct Input { #attribute value: Vec<String> })).unwrap()).is_err());
     }
@@ -710,7 +715,7 @@ fn rejects_rules_it_cannot_apply_reliably() {
         ),
         (
             quote!(#[validate(one_of())] value: String),
-            "expected `one_of(\"value\", ...)`",
+            "expected `one_of([value, ...])`",
         ),
         (
             quote!(#[validate(digits_between(4, 2))] value: String),

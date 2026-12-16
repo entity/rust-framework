@@ -21,7 +21,7 @@ use super::driver::LastInsertId;
 use super::driver::{DatabaseError, DriverConn, DriverResult};
 use super::pools::Lease;
 use super::routing::RoutingState;
-use super::transaction::{Holder, Locked, Pinned};
+use super::transaction::{Holder, Locked, Pinned, State};
 use super::{Binding, Connection, Decode, Driver, Entry, FromRow, QueryInfo, Row, SqlSafeStr, SqlStr, Value};
 
 pub(super) enum Source<'c> {
@@ -885,8 +885,9 @@ impl<'c> Query<'c> {
                     match rows.try_next().await {
                         Ok(row) => {
                             if !observed {
-                                if let Some(state) = state.take() {
-                                    state.answered();
+                                if let Some(state) = state.as_deref_mut() {
+                                    // Dropping the stream can hide a later error or interrupt a write...
+                                    *state = State::NeedsVerification;
                                 }
                                 info.elapsed = started.elapsed().into();
                                 entry.record_query(&info);

@@ -2,6 +2,8 @@
 //! read-through disks.
 
 use super::Env;
+use crate::time::ExactDuration;
+use jiff::ZonedDateTimeArithmetic;
 use serde::Deserialize;
 use std::{collections::BTreeMap, path::PathBuf, str::FromStr};
 
@@ -203,6 +205,8 @@ pub struct S3Disk {
     pub bucket: String,
     /// The region that requests are signed for, read from `AWS_DEFAULT_REGION`.
     pub region: String,
+    /// The path prefix within the bucket, read from `AWS_PREFIX`. Defaults to the bucket root.
+    pub prefix: String,
     /// The endpoint of an S3-compatible service other than AWS, read from `AWS_ENDPOINT`.
     pub endpoint: Option<String>,
     /// Whether URLs put the bucket in the path instead of the host, read from
@@ -212,13 +216,20 @@ pub struct S3Disk {
     pub credentials: Option<S3Credentials>,
     /// The base of the disk's public URLs, such as a CDN's URL, read from `AWS_URL`.
     pub public_url: Option<String>,
+    /// How long opening a connection may take, or `None` for the AWS SDK's default of 3.1
+    /// seconds.
+    pub connect_timeout: Option<ExactDuration>,
+    /// How long each attempt at a request may take, or `None` to wait without a limit. The limit
+    /// includes sending a file's contents, but not reading a downloaded file's contents. The AWS
+    /// SDK retries an attempt that times out, as it retries other failed attempts.
+    pub timeout: Option<ExactDuration>,
 }
 
 impl S3Disk {
     /// Reads the disk from the environment. Unless both an access key ID and a secret access key
     /// are set, the disk uses the AWS SDK's default credential chain.
     ///
-    /// `from_env` reads `AWS_BUCKET`, `AWS_DEFAULT_REGION`, `AWS_ENDPOINT`, `AWS_URL`,
+    /// `from_env` reads `AWS_BUCKET`, `AWS_DEFAULT_REGION`, `AWS_PREFIX`, `AWS_ENDPOINT`, `AWS_URL`,
     /// `AWS_USE_PATH_STYLE_ENDPOINT`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and
     /// `AWS_SESSION_TOKEN`. The region defaults to `us-east-1`. Looking up the disk fails when the
     /// bucket name is empty.
@@ -228,6 +239,7 @@ impl S3Disk {
             env.get::<String>("AWS_DEFAULT_REGION")
                 .unwrap_or_else(|| "us-east-1".into()),
         );
+        disk.prefix = env.get("AWS_PREFIX").unwrap_or_default();
         disk.endpoint = env.get("AWS_ENDPOINT");
         disk.public_url = env.get("AWS_URL");
         disk.path_style = env.get("AWS_USE_PATH_STYLE_ENDPOINT").unwrap_or(false);
@@ -246,11 +258,20 @@ impl S3Disk {
         Self {
             bucket: bucket.into(),
             region: region.into(),
+            prefix: String::new(),
             endpoint: None,
             path_style: false,
             credentials: None,
             public_url: None,
+            connect_timeout: None,
+            timeout: None,
         }
+    }
+
+    /// Stores files under this prefix. Paths and listings stay relative to the disk root.
+    pub fn prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.prefix = prefix.into();
+        self
     }
 
     /// Sends requests to another S3-compatible endpoint, such as Cloudflare R2 or MinIO.
@@ -280,6 +301,29 @@ impl S3Disk {
     /// Sets the base URL for public file URLs, such as a CDN domain.
     pub fn public_url(mut self, url: impl Into<String>) -> Self {
         self.public_url = Some(url.into());
+        self
+    }
+
+    /// Sets how long opening a connection may take, such as `1.seconds()`. The default is the AWS
+    /// SDK's 3.1 seconds.
+    pub fn connect_timeout(mut self, timeout: impl Into<ZonedDateTimeArithmetic>) -> Self {
+        self.connect_timeout = Some(crate::clock::exact_duration(timeout).into());
+        self
+    }
+
+    /// Sets how long each attempt at a request may take, such as `30.seconds()`. By default,
+    /// requests wait without a limit.
+    ///
+    /// ```
+    /// use laravel::config::filesystems::S3Disk;
+    /// use laravel::time::ToSpan;
+    ///
+    /// let documents = S3Disk::new("acme-documents", "eu-west-1")
+    ///     .connect_timeout(1.seconds())
+    ///     .timeout(30.seconds());
+    /// ```
+    pub fn timeout(mut self, timeout: impl Into<ZonedDateTimeArithmetic>) -> Self {
+        self.timeout = Some(crate::clock::exact_duration(timeout).into());
         self
     }
 }

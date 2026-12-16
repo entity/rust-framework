@@ -891,7 +891,7 @@ impl Disk {
                         || fallback.deletes_destination(path, other, destination).await?)
                 }
                 Backend::Store(store) => {
-                    if path == destination && store.same_backend(other).await? {
+                    if store.same_location(path, other, destination).await? {
                         return Ok(true);
                     }
                     if !self.exists(path).await? {
@@ -961,7 +961,7 @@ impl Store {
         let location = match self {
             Self::Local(local) => local.root.join(path).display().to_string(),
             #[cfg(feature = "s3")]
-            Self::S3(s3) => format!("s3://{}/{path}", s3.config.bucket),
+            Self::S3(s3) => format!("s3://{}/{}", s3.config.bucket, s3.key(path)),
             Self::LaravelCloud(cloud) => format!("laravel-cloud://{}/{path}", cloud.config.bucket),
         };
 
@@ -1004,12 +1004,13 @@ impl Store {
         }
     }
 
-    async fn same_backend(&self, other: &Store) -> Result<bool> {
+    async fn same_location(&self, path: &str, other: &Store, destination: &str) -> Result<bool> {
         match (self, other) {
-            (Self::Local(a), Self::Local(b)) => a.same_root(b).await,
             #[cfg(feature = "s3")]
             // Different endpoints and signing regions may still address the same bucket...
-            (Self::S3(a), Self::S3(b)) => Ok(a.config.bucket == b.config.bucket),
+            (Self::S3(a), Self::S3(b)) => Ok(a.config.bucket == b.config.bucket && a.key(path) == b.key(destination)),
+            _ if path != destination => Ok(false),
+            (Self::Local(a), Self::Local(b)) => a.same_root(b).await,
             (Self::LaravelCloud(a), Self::LaravelCloud(b)) => {
                 Ok(a.config.bucket == b.config.bucket && a.config.endpoint == b.config.endpoint)
             }
@@ -1018,7 +1019,7 @@ impl Store {
     }
 
     async fn same_object(&self, path: &str, other: &Store, destination: &str) -> Result<bool> {
-        if path == destination && self.same_backend(other).await? {
+        if self.same_location(path, other, destination).await? {
             return Ok(true);
         }
         match (self, other) {

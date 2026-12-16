@@ -636,7 +636,7 @@ impl<M: Model> Builder<M> {
         self.loading(self.model_rows().chunk::<M>(size))
     }
 
-    /// Streams pages of `size` models ordered by their integer key.
+    /// Streams pages of `size` models ordered by their key, such as an integer, UUID, or ULID.
     ///
     /// Each page starts after the last key of the previous page, so the pages stay correct when
     /// the loop body updates or deletes rows. The method replaces the query's ordering.
@@ -659,8 +659,7 @@ impl<M: Model> Builder<M> {
     ///
     /// # Errors
     ///
-    /// Returns the same errors as [`Builder::chunk_by_id`], and an error when the key isn't an
-    /// integer.
+    /// Returns the same errors as [`Builder::chunk_by_id`].
     #[track_caller]
     pub fn chunk_by_id(&self, size: u64) -> BoxStream<'static, Result<Vec<M>>> {
         self.loading(self.model_rows().chunk_by_id::<M>(size, M::META.key.expr()))

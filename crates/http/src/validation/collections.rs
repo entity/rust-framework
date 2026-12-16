@@ -1,11 +1,15 @@
-use std::borrow::Cow;
 use std::collections::HashSet;
+use std::fmt::Write;
 use std::hash::Hash;
 
 use super::Field;
 use super::decoded::{Decoded, raw_strict_eq};
 use super::messages::{Message, display_value};
-use crate::http::input::InputValue;
+use crate::http::input::{InputObject, InputValue};
+
+// Cap the `:unexpected` placeholder so rejecting a large array or map doesn't
+// materialize millions of unexpected keys into a single validation message.
+const MAX_UNEXPECTED_BYTES: usize = 4 * 1024;
 
 pub(super) fn min_items(field: &Field<'_>, min: usize) -> Option<Message> {
     decoded_item_count(field).map_or_else(
@@ -30,30 +34,79 @@ pub(super) fn list(field: &Field<'_>) -> Option<Message> {
 }
 
 pub(super) fn allowed_keys(field: &Field<'_>, keys: &[String]) -> Option<Message> {
-    let failure = |unexpected: &[&str]| {
+    let failure = |unexpected: String| {
         Message::rule("allowed_keys")
             .with("values", keys.join(", "))
-            .with("unexpected", unexpected.join(", "))
+            .with("unexpected", unexpected)
     };
     let Some(submitted) = collection_keys(field) else {
-        return Some(failure(&[]));
+        return Some(failure(String::new()));
     };
-    let unexpected: Vec<_> = submitted
-        .iter()
-        .map(AsRef::as_ref)
-        .filter(|key| !keys.iter().any(|allowed| allowed == key))
-        .collect();
-    (!unexpected.is_empty()).then(|| failure(&unexpected))
+    let mut unexpected = String::new();
+    let mut has_unexpected = false;
+    match submitted {
+        SubmittedKeys::Indices(len) => {
+            let allowed: HashSet<usize> = keys
+                .iter()
+                .filter_map(|key| super::parse_list_index(key).filter(|&index| index < len))
+                .collect();
+            if allowed.len() == len {
+                return None;
+            }
+            has_unexpected = true;
+            for index in 0..len {
+                if allowed.contains(&index) {
+                    continue;
+                }
+                if !unexpected.is_empty() {
+                    if unexpected.len() >= MAX_UNEXPECTED_BYTES {
+                        break;
+                    }
+                    unexpected.push_str(", ");
+                }
+                let _ = write!(unexpected, "{index}");
+            }
+        }
+        SubmittedKeys::Object(items) => {
+            let allowed: HashSet<&str> = keys.iter().map(String::as_str).collect();
+            for key in items.keys() {
+                if !allowed.contains(key.as_str()) {
+                    let was_empty = !has_unexpected;
+                    has_unexpected = true;
+                    if !push_unexpected(&mut unexpected, key, was_empty) {
+                        break;
+                    }
+                }
+            }
+        }
+        SubmittedKeys::DecodedMap(entries) => {
+            let allowed: HashSet<&str> = keys.iter().map(String::as_str).collect();
+            for (key, _, _) in entries {
+                if !allowed.contains(key.as_str()) {
+                    let was_empty = !has_unexpected;
+                    has_unexpected = true;
+                    if !push_unexpected(&mut unexpected, key, was_empty) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    has_unexpected.then(|| failure(unexpected))
 }
 
 pub(super) fn required_keys(field: &Field<'_>, keys: &[String]) -> Option<Message> {
-    collection_keys(field)
-        .is_none_or(|submitted| {
-            !keys
-                .iter()
-                .all(|key| submitted.iter().any(|actual| key == actual.as_ref()))
-        })
-        .then(|| Message::rule("required_keys").with("values", keys.join(", ")))
+    let valid = match collection_keys(field) {
+        Some(SubmittedKeys::Indices(len)) => keys
+            .iter()
+            .all(|key| super::parse_list_index(key).is_some_and(|index| index < len)),
+        Some(SubmittedKeys::Object(items)) => keys.iter().all(|key| items.contains_key(key.as_str())),
+        Some(SubmittedKeys::DecodedMap(entries)) => keys
+            .iter()
+            .all(|key| entries.iter().any(|(actual, _, _)| actual == key)),
+        None => false,
+    };
+    (!valid).then(|| Message::rule("required_keys").with("values", keys.join(", ")))
 }
 
 pub(super) fn contains(field: &Field<'_>, values: &[InputValue]) -> Option<Message> {
@@ -140,7 +193,7 @@ fn is_list(value: Option<&InputValue>) -> bool {
     }
 }
 
-fn raw_item_count(value: Option<&InputValue>) -> Option<usize> {
+pub(super) fn raw_item_count(value: Option<&InputValue>) -> Option<usize> {
     use crate::http::input::InputKind;
 
     match value.map(InputValue::kind) {
@@ -179,24 +232,44 @@ fn raw_or_decoded_item_count(field: &Field<'_>) -> Option<usize> {
     }
 }
 
-fn collection_keys<'a>(field: &'a Field<'a>) -> Option<Vec<Cow<'a, str>>> {
+enum SubmittedKeys<'a> {
+    Indices(usize),
+    Object(&'a InputObject),
+    DecodedMap(&'a [(String, Decoded<'a>, Decoded<'a>)]),
+}
+
+fn collection_keys<'a>(field: &'a Field<'a>) -> Option<SubmittedKeys<'a>> {
     use crate::http::input::InputKind;
 
     if let Some(value) = field.value {
         return match value.kind() {
-            InputKind::Array(items) => Some(index_keys(items.len())),
-            InputKind::Object(items) => Some(items.keys().map(|key| Cow::Borrowed(key.as_str())).collect()),
+            InputKind::Array(items) => Some(SubmittedKeys::Indices(items.len())),
+            InputKind::Object(items) => Some(SubmittedKeys::Object(items)),
             _ => None,
         };
     }
     match field.decoded {
-        Decoded::List(items) => Some(index_keys(items.len())),
-        Decoded::Set(set) => Some(index_keys(set.len)),
-        Decoded::Map(map) => Some(map.entries.iter().map(|(k, _, _)| Cow::Borrowed(k.as_str())).collect()),
+        Decoded::List(items) => Some(SubmittedKeys::Indices(items.len())),
+        Decoded::Set(set) => Some(SubmittedKeys::Indices(set.len)),
+        Decoded::Map(map) => Some(SubmittedKeys::DecodedMap(&map.entries)),
         _ => None,
     }
 }
 
-fn index_keys<'a>(len: usize) -> Vec<Cow<'a, str>> {
-    (0..len).map(|index| Cow::Owned(index.to_string())).collect()
+fn push_unexpected(unexpected: &mut String, key: &str, first: bool) -> bool {
+    if first {
+        if key.len() <= MAX_UNEXPECTED_BYTES {
+            unexpected.push_str(key);
+            return true;
+        }
+        let end = key.floor_char_boundary(MAX_UNEXPECTED_BYTES);
+        unexpected.push_str(&key[..end]);
+        return false;
+    }
+    if unexpected.len().saturating_add(2).saturating_add(key.len()) > MAX_UNEXPECTED_BYTES {
+        return false;
+    }
+    unexpected.push_str(", ");
+    unexpected.push_str(key);
+    true
 }

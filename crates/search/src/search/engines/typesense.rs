@@ -244,10 +244,14 @@ impl Typesense {
             }));
         } else if let Some(model) = &self.settings.embedding_model {
             let from: Vec<&str> = queried(index).iter().map(|field| field.name).collect();
+            let mut model_config = json!({ "model_name": model });
+            if let Some(api_key) = &self.settings.embedding_api_key {
+                model_config["api_key"] = json!(api_key);
+            }
             fields.push(json!({
                 "name": EMBEDDING_COLUMN,
                 "type": "float[]",
-                "embed": { "from": from, "model_config": { "model_name": model } },
+                "embed": { "from": from, "model_config": model_config },
             }));
         }
 

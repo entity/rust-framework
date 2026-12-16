@@ -256,6 +256,10 @@ fn app_with(configure: impl FnOnce(&mut laravel::config::Config) + 'static) -> A
                     })
                     .middleware(LimitUploads::bytes(10_000))
                     .middleware(LimitBody::bytes(100));
+                route
+                    .post("/raw", async |body: String| body.len().to_string())
+                    .middleware(LimitUploads::bytes(10_000))
+                    .middleware(LimitBody::bytes(100));
             });
             routing.api(|route: &mut Router| {
                 route.delete("/posts/1", || async { "deleted" });
@@ -392,6 +396,34 @@ async fn text_fields_are_held_to_the_body_limit_and_files_to_the_upload_limit() 
         .await
         .assert_ok()
         .assert_see("60");
+}
+
+#[tokio::test]
+async fn multipart_bodies_read_whole_are_held_to_the_body_limit() {
+    let app = app();
+    for content_type in ["text/plain", "multipart/form-data; boundary=x"] {
+        app.post("/raw")
+            .header("content-type", content_type)
+            .body("x".repeat(1000))
+            .await
+            .assert_status(413);
+    }
+    app.post("/raw")
+        .header("content-type", "multipart/form-data; boundary=x")
+        .body("x".repeat(100))
+        .await
+        .assert_ok()
+        .assert_see("100");
+}
+
+#[tokio::test]
+async fn axum_multipart_may_exceed_the_upload_limit() {
+    app()
+        .put("/api/stream")
+        .attach("avatar", Attachment::from_data(vec![0; 2_500], "photo.png"))
+        .await
+        .assert_ok()
+        .assert_see("avatar:2500");
 }
 
 #[tokio::test]
@@ -1006,4 +1038,60 @@ async fn custom_rules_and_dotted_map_keys_inspect_uploaded_files_through_input_v
                 "documents": ["The documents field must be an image."],
             }),
         );
+}
+
+#[tokio::test]
+async fn multipart_rejects_oversized_part_headers_field_names_and_empty_parts() {
+    use laravel::http::middleware::LimitBody;
+
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(|config, _| {
+            config.server.max_input_vars = 5;
+            config.server.max_file_uploads = 2;
+        })
+        .with_routing(|routing, _| {
+            routing.api(|route: &mut Router| {
+                route
+                    .post("/upload", |request: Request| async move {
+                        request.parse::<serde_json::Value>().map(|_| "ok")
+                    })
+                    .middleware(LimitBody::bytes(1024));
+            });
+        })
+        .create();
+
+    let boundary = "----boundary";
+    let content_type = format!("multipart/form-data; boundary={boundary}");
+
+    // 1. Part header over the 16 KB per-part limit is rejected with 413.
+    let huge_header = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"ok\"\r\nX-Junk: {}\r\n\r\nhi\r\n--{boundary}--\r\n",
+        "x".repeat(20 * 1024)
+    );
+    app.post("/api/upload")
+        .header("content-type", &content_type)
+        .body(huge_header)
+        .await
+        .assert_status(413);
+
+    // 2. Field names count toward `LimitBody` (1024 bytes).
+    let huge_name = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n1\r\n--{boundary}--\r\n",
+        "k".repeat(2048)
+    );
+    app.post("/api/upload")
+        .header("content-type", &content_type)
+        .body(huge_name)
+        .await
+        .assert_status(413);
+
+    // 3. Unbounded unnamed parts are capped by `max_fields`.
+    let part = format!("--{boundary}\r\nContent-Disposition: form-data\r\n\r\n\r\n");
+    let many_unnamed = format!("{}--{boundary}--\r\n", part.repeat(100));
+    app.post("/api/upload")
+        .header("content-type", &content_type)
+        .body(many_unnamed)
+        .await
+        .assert_status(413);
 }

@@ -117,7 +117,10 @@ const GRAPH: &[(&str, &[&str])] = &[
     ("laravel-rust-cache", &["laravel-rust-core", "laravel-rust-redis"]),
     ("laravel-rust-client", &["laravel-rust-core"]),
     ("laravel-rust-reverb", &["laravel-rust-console", "laravel-rust-core"]),
-    ("laravel-rust-console", &["laravel-rust-core", "laravel-rust-macros"]),
+    (
+        "laravel-rust-console",
+        &["laravel-rust-cache", "laravel-rust-core", "laravel-rust-macros"],
+    ),
     (
         "laravel-rust-database",
         &["laravel-rust-core", "laravel-rust-database-macros"],

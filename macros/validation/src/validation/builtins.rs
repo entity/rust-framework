@@ -134,8 +134,8 @@ pub(super) const BUILTINS: &[Builtin] = {
         rule("ends_with", Choices),
         rule("doesnt_start_with", Choices),
         rule("doesnt_end_with", Choices),
-        rule("one_of", Choices),
-        rule("not_one_of", Choices),
+        rule("one_of", ChoiceList),
+        rule("not_one_of", ChoiceList),
         rule("digits_between", Range),
         rule("file", Bare),
         rule("image", Bare),
@@ -158,6 +158,7 @@ pub(super) enum Arguments {
     Reference,
     References,
     Choices,
+    ChoiceList,
     Values,
     Schemes,
     Number,
@@ -181,7 +182,7 @@ impl Arguments {
             Self::Reference => format!("expected `{name}(other_field)`"),
             Self::References => format!("expected `{name}(other_field, ...)`"),
             Self::Choices => format!("expected `{name}(\"value\", ...)`"),
-            Self::Values => format!("expected `{name}(value, ...)`"),
+            Self::ChoiceList | Self::Values => format!("expected `{name}([value, ...])`"),
             Self::Schemes => format!("expected `{name}` or `{name}(\"https\", ...)`"),
             Self::Bounds => format!("expected `{name}(1, 10)`"),
             Self::Places => format!("expected `{name}(2)` or `{name}(2, 4)`"),
@@ -333,13 +334,18 @@ impl Arguments {
                 let resolved = reference(&other, target.fields)?;
                 quote!(#rule::#ident(#resolved, #value))
             }
-            (Self::Values, Shape::Listed(content)) => {
-                let values = content.parse_terminated(Expr::parse, Token![,]).map_err(fix)?;
-                if values.is_empty() {
+            (Self::ChoiceList | Self::Values, Shape::Listed(content)) => {
+                let values: syn::ExprArray = content.parse().map_err(fix)?;
+                content.parse::<Option<Token![,]>>()?;
+                if values.elems.is_empty() || !content.is_empty() {
                     return Err(usage(span));
                 }
-                let values = values.iter();
-                quote!(#rule::#ident([#(::laravel::validation::__private::value(#values)),*]))
+                if matches!(self, Self::ChoiceList) {
+                    quote!(#rule::#ident(#values))
+                } else {
+                    let values = values.elems.iter();
+                    quote!(#rule::#ident([#(::laravel::validation::__private::value(#values)),*]))
+                }
             }
             (Self::Lookup | Self::UniqueLookup, Shape::Listed(content)) => {
                 let (table, typed) = if content.peek(LitStr) {

@@ -544,9 +544,21 @@ pub(crate) fn from_json_map(map: Map<String, Value>) -> InputObject {
 /// default recursion limit.
 const MAX_JSON_DEPTH: usize = 128;
 
+// Charge non-empty JSON containers toward the cumulative key-byte budget so payloads made of
+// hundreds of thousands of tiny objects (`[{"":0},...]`) or arrays (`[[0],...]`) cannot bypass
+// the budget and explode into tens or hundreds of megabytes of `IndexMap`/`BTreeMap`/`Vec` heap.
+const JSON_OBJECT_OVERHEAD_BYTES: usize = 512;
+const JSON_ARRAY_OVERHEAD_BYTES: usize = 128;
+
+/// Limits for converting request input into a `serde_json::Map` for flashed `_old_input` or `Debug`
+/// output, capping both payload bytes and container/value allocations.
+pub(crate) const MAX_OLD_INPUT_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_OLD_INPUT_UNITS: usize = 4_096;
+
 /// Validates a raw JSON value's nesting depth and cumulative key-byte budget without allocating
-/// an [`InputValue`] tree. Returns the cumulative key bytes counted across all keys and array
-/// indexes (each counted with its parent prefix), matching [`from_raw_json`].
+/// an [`InputValue`] tree. Returns the cumulative budget counted across all keys, array indexes
+/// (each counted with its parent prefix), and non-empty container overheads, matching
+/// [`from_raw_json`].
 pub(crate) fn validate_raw_json(
     raw: &serde_json::value::RawValue,
     max_key_bytes: Option<usize>,
@@ -563,13 +575,18 @@ pub(crate) fn validate_raw_json(
     let mut key_bytes = 0usize;
     let mut stack: Vec<Frame> = Vec::new();
 
-    let enter = |prefix: &mut usize, key_bytes: &mut usize, len: usize| -> Result<usize, Error> {
-        *key_bytes = key_bytes.saturating_add(prefix.saturating_add(len));
+    let charge = |key_bytes: &mut usize, cost: usize| -> Result<(), Error> {
+        *key_bytes = key_bytes.saturating_add(cost);
         if let Some(limit) = max_key_bytes
             && *key_bytes > limit
         {
             return Err(crate::http::middleware::limits::json_keys_too_large(limit));
         }
+        Ok(())
+    };
+
+    let enter = |prefix: &mut usize, key_bytes: &mut usize, len: usize| -> Result<usize, Error> {
+        charge(key_bytes, prefix.saturating_add(len))?;
         let parent = *prefix;
         *prefix = prefix.saturating_add(len).saturating_add(1);
         Ok(parent)
@@ -595,6 +612,7 @@ pub(crate) fn validate_raw_json(
                         pos += 1;
                         expect_value = false;
                     } else {
+                        charge(&mut key_bytes, JSON_ARRAY_OVERHEAD_BYTES)?;
                         let parent_prefix = enter(&mut prefix, &mut key_bytes, 1)?;
                         stack.push(Frame::Array {
                             index: 0,
@@ -618,6 +636,7 @@ pub(crate) fn validate_raw_json(
                             return Err(invalid_json(&"expected `:`"));
                         }
                         pos += 1;
+                        charge(&mut key_bytes, JSON_OBJECT_OVERHEAD_BYTES)?;
                         let parent_prefix = enter(&mut prefix, &mut key_bytes, key_len)?;
                         stack.push(Frame::Object { parent_prefix });
                     }
@@ -931,15 +950,20 @@ pub(crate) fn from_raw_json(
     }
 
     impl Cursor<'_> {
-        /// Counts a key of `len` bytes under the current prefix, then makes the key and a dot the
-        /// prefix of the keys in its value. Returns the prefix to restore after the value.
-        fn enter(&mut self, len: usize) -> Result<usize, ParseError> {
-            self.key_bytes = self.key_bytes.saturating_add(self.prefix.saturating_add(len));
+        fn charge(&mut self, cost: usize) -> Result<(), ParseError> {
+            self.key_bytes = self.key_bytes.saturating_add(cost);
             if let Some(limit) = self.max_key_bytes
                 && self.key_bytes > limit
             {
                 return Err(ParseError::TooLarge(limit));
             }
+            Ok(())
+        }
+
+        /// Counts a key of `len` bytes under the current prefix, then makes the key and a dot the
+        /// prefix of the keys in its value. Returns the prefix to restore after the value.
+        fn enter(&mut self, len: usize) -> Result<usize, ParseError> {
+            self.charge(self.prefix.saturating_add(len))?;
             let parent = self.prefix;
             self.prefix = self.prefix.saturating_add(len).saturating_add(1);
             Ok(parent)
@@ -1045,6 +1069,7 @@ pub(crate) fn from_raw_json(
                 return Ok(InputValue::empty_array());
             }
 
+            self.charge(JSON_ARRAY_OVERHEAD_BYTES)?;
             let parent = self.enter(1)?;
             let first = self.parse_value()?;
             self.prefix = parent;
@@ -1091,7 +1116,7 @@ pub(crate) fn from_raw_json(
             }
         }
 
-        fn parse_object_entry(&mut self) -> Result<(String, InputValue), ParseError> {
+        fn parse_object_entry(&mut self, overhead: usize) -> Result<(String, InputValue), ParseError> {
             self.skip_ws();
             if self.peek() != Some(b'"') {
                 return Err(invalid("expected object key string"));
@@ -1102,6 +1127,9 @@ pub(crate) fn from_raw_json(
                 return Err(invalid("expected `:`"));
             }
             self.pos += 1;
+            if overhead > 0 {
+                self.charge(overhead)?;
+            }
             let parent = self.enter(key.len())?;
             let value = self.parse_value()?;
             self.prefix = parent;
@@ -1115,7 +1143,7 @@ pub(crate) fn from_raw_json(
                 return Ok(InputValue::empty_object());
             }
 
-            let (key, value) = self.parse_object_entry()?;
+            let (key, value) = self.parse_object_entry(JSON_OBJECT_OVERHEAD_BYTES)?;
             self.skip_ws();
             match self.peek() {
                 Some(b'}') => {
@@ -1131,7 +1159,7 @@ pub(crate) fn from_raw_json(
             let mut map = InputObject::with_capacity(2);
             map.insert(key, value);
             loop {
-                let (key, value) = self.parse_object_entry()?;
+                let (key, value) = self.parse_object_entry(0)?;
                 map.insert(key, value);
                 self.skip_ws();
                 match self.peek() {
@@ -1260,6 +1288,90 @@ pub(crate) fn to_json_map(object: &InputObject) -> Map<String, Value> {
         .iter()
         .filter_map(|(key, value)| value.to_json().map(|value| (key.clone(), value)))
         .collect()
+}
+
+/// Converts `object` to a `serde_json::Map` within a byte and node budget, skipping entries that
+/// would exceed the budget. Used for flashed `_old_input` and `Debug` formatting so large JSON
+/// payloads or deeply nested forms cannot allocate hundreds of megabytes of `BTreeMap` nodes.
+pub(crate) fn to_bounded_json_map(object: &InputObject, max_bytes: usize, max_units: usize) -> Map<String, Value> {
+    struct Budget {
+        bytes_left: usize,
+        units_left: usize,
+    }
+
+    impl Budget {
+        fn take(&mut self, units: usize, bytes: usize) -> bool {
+            if units > self.units_left || bytes > self.bytes_left {
+                return false;
+            }
+            self.units_left -= units;
+            self.bytes_left -= bytes;
+            true
+        }
+
+        fn convert_value(&mut self, value: &InputValue, key_len: usize) -> Option<Value> {
+            match value.kind() {
+                InputKind::File(_) => None,
+                InputKind::Null => self.take(1, key_len.saturating_add(4)).then_some(Value::Null),
+                InputKind::Bool(b) => self
+                    .take(1, key_len.saturating_add(if b { 4 } else { 5 }))
+                    .then_some(Value::Bool(b)),
+                InputKind::Number(n) => self
+                    .take(1, key_len.saturating_add(n.as_str().len()))
+                    .then(|| n.to_json()),
+                InputKind::String(s) => self
+                    .take(1, key_len.saturating_add(s.len()))
+                    .then(|| Value::String(s.to_owned())),
+                InputKind::Array(items) => {
+                    if items.is_empty() {
+                        return self.take(1, key_len).then(|| Value::Array(Vec::new()));
+                    }
+                    if !self.take(2, key_len) {
+                        return None;
+                    }
+                    let mut values = Vec::new();
+                    for item in items {
+                        if let Some(converted) = self.convert_value(item, 0) {
+                            values.push(converted);
+                        }
+                    }
+                    (!values.is_empty()).then_some(Value::Array(values))
+                }
+                InputKind::Object(sub) => {
+                    if sub.is_empty() {
+                        return self.take(1, key_len).then(|| Value::Object(Map::new()));
+                    }
+                    if !self.take(8, key_len) {
+                        return None;
+                    }
+                    let map = self.convert_object(sub);
+                    (!map.is_empty()).then_some(Value::Object(map))
+                }
+            }
+        }
+
+        fn convert_object(&mut self, object: &InputObject) -> Map<String, Value> {
+            let mut map = Map::new();
+            for (key, value) in object {
+                if self.units_left == 0 {
+                    break;
+                }
+                if let Some(converted) = self.convert_value(value, key.len()) {
+                    map.insert(key.clone(), converted);
+                }
+            }
+            map
+        }
+    }
+
+    let mut budget = Budget {
+        bytes_left: max_bytes,
+        units_left: max_units,
+    };
+    if object.is_empty() || !budget.take(8, 0) {
+        return Map::new();
+    }
+    budget.convert_object(object)
 }
 
 fn push_array_item(items: &mut Box<[InputValue]>, item: InputValue) -> &mut InputValue {
@@ -1640,21 +1752,44 @@ impl fmt::Debug for Transforms {
     }
 }
 
-pub fn parse_form(query: &str) -> Map<String, Value> {
+pub fn parse_form(query: &str) -> InputObject {
     parse_pairs(fields(query.as_bytes()))
 }
 
-/// Parse an `application/x-www-form-urlencoded` body of at most
-/// `max_fields` fields, since a field takes far more memory than the few
-/// bytes it may be sent in.
-pub fn parse_form_body(body: &[u8], max_fields: usize) -> Result<Map<String, Value>, Error> {
-    let pairs: Vec<(String, String)> = fields(body).take(max_fields.saturating_add(1)).collect();
-
-    if pairs.len() > max_fields {
+/// Check that an `application/x-www-form-urlencoded` body has at most `max_fields` fields, since a
+/// field takes far more memory than the few bytes it may be sent in.
+pub fn check_form_fields(body: &[u8], max_fields: usize) -> Result<(), Error> {
+    if url::form_urlencoded::parse(body).nth(max_fields).is_some() {
         return Err(too_many_fields(max_fields));
     }
 
-    Ok(parse_pairs(pairs))
+    Ok(())
+}
+
+/// Parse an `application/x-www-form-urlencoded` body that [`check_form_fields`] accepted.
+pub fn parse_form_body(body: &[u8]) -> InputObject {
+    parse_pairs(fields(body))
+}
+
+/// The string a form body's top-level `name` field would hold in [`parse_form_body`]'s input, read
+/// without building that input. The last field named `name` wins, and a later `name[...]` field
+/// turns it into a list or map. `name` must be a plain key, without brackets, as `_method`,
+/// `_token`, and `_form` are.
+pub(crate) fn top_level_form_string(body: &[u8], name: &str) -> Option<String> {
+    let mut found = None;
+
+    for (key, value) in url::form_urlencoded::parse(body) {
+        let Some(rest) = key.strip_prefix(name) else { continue };
+        if rest.is_empty() {
+            found = Some(value);
+        } else if rest.starts_with('[')
+            && let Some(segments) = key_segments(&key)
+        {
+            found = (segments.len() == 1).then_some(value);
+        }
+    }
+
+    found.map(std::borrow::Cow::into_owned)
 }
 
 fn fields(form: &[u8]) -> impl Iterator<Item = (String, String)> {
@@ -1667,8 +1802,8 @@ pub fn too_many_fields(max_fields: usize) -> Error {
     ))
 }
 
-pub fn parse_pairs(pairs: impl IntoIterator<Item = (String, String)>) -> Map<String, Value> {
-    let mut input = Value::Object(Map::new());
+pub fn parse_pairs(pairs: impl IntoIterator<Item = (String, String)>) -> InputObject {
+    let mut input = IndexMap::new();
 
     for (key, value) in pairs {
         let Some(segments) = key_segments(&key) else { continue };
@@ -1676,14 +1811,35 @@ pub fn parse_pairs(pairs: impl IntoIterator<Item = (String, String)>) -> Map<Str
         let Some(first) = segments.next().filter(|first| !first.is_empty()) else {
             continue;
         };
-        insert(&mut input, first, segments, value);
+        insert_field(&mut input, first, segments, value);
     }
 
-    let Value::Object(map) = input else {
-        unreachable!("nonempty field names keep the form root an object");
-    };
+    form_object(input)
+}
 
-    map
+/// A form value while its fields are inserted. A list stays a `Vec`, so each `[]` field appends
+/// in constant time, until [`form_object`] turns the form into compact [`InputValue`]s.
+enum FormValue {
+    Text(String),
+    List(Vec<Self>),
+    Map(Box<IndexMap<String, Self>>),
+}
+
+impl FormValue {
+    fn into_input(self) -> InputValue {
+        match self {
+            Self::Text(text) => InputValue::from_owned_string(text),
+            Self::List(items) => InputValue::array(items.into_iter().map(Self::into_input).collect()),
+            Self::Map(fields) => InputValue::object(form_object(*fields)),
+        }
+    }
+}
+
+fn form_object(fields: IndexMap<String, FormValue>) -> InputObject {
+    fields
+        .into_iter()
+        .map(|(key, value)| (key, value.into_input()))
+        .collect()
 }
 
 /// The deepest bracket nesting a key may have. `insert` recurses once per level, so without
@@ -1710,37 +1866,43 @@ pub fn key_segments(key: &str) -> Option<Vec<String>> {
     Some(segments)
 }
 
-fn insert(target: &mut Value, segment: String, mut rest: impl Iterator<Item = String>, value: String) {
-    let next = rest.next();
-
+fn insert(target: &mut FormValue, segment: String, mut rest: impl Iterator<Item = String>, value: String) {
     if segment.is_empty() {
-        if !target.is_array() {
-            *target = Value::Array(Vec::new());
-        }
-        let Value::Array(items) = target else { unreachable!() };
-
-        match next {
-            None => items.push(Value::String(value)),
+        let item = match rest.next() {
+            None => FormValue::Text(value),
             Some(next) => {
-                let mut item = Value::Object(Map::new());
+                let mut item = FormValue::Text(String::new());
                 insert(&mut item, next, rest, value);
-                items.push(item);
+                item
             }
+        };
+        match target {
+            FormValue::List(items) => items.push(item),
+            _ => *target = FormValue::List(vec![item]),
         }
         return;
     }
 
-    if !target.is_object() {
-        *target = Value::Object(Map::new());
+    if !matches!(target, FormValue::Map(_)) {
+        *target = FormValue::Map(Box::new(IndexMap::with_capacity(1)));
     }
-    let Value::Object(map) = target else { unreachable!() };
+    let FormValue::Map(fields) = target else { unreachable!() };
 
-    match next {
+    insert_field(fields, segment, rest, value);
+}
+
+fn insert_field(
+    fields: &mut IndexMap<String, FormValue>,
+    segment: String,
+    mut rest: impl Iterator<Item = String>,
+    value: String,
+) {
+    match rest.next() {
         None => {
-            map.insert(segment, Value::String(value));
+            fields.insert(segment, FormValue::Text(value));
         }
         Some(next) => {
-            let child = map.entry(segment).or_insert(Value::Null);
+            let child = fields.entry(segment).or_insert_with(|| FormValue::Text(String::new()));
             insert(child, next, rest, value);
         }
     }
@@ -1843,7 +2005,7 @@ mod tests {
         let input = parse_form("name=Taylor&tags[]=a&tags[]=b&user[address][city]=Little+Rock&empty=");
 
         assert_eq!(
-            Value::Object(input),
+            Value::Object(to_json_map(&input)),
             json!({
                 "name": "Taylor",
                 "tags": ["a", "b"],
@@ -1857,7 +2019,7 @@ mod tests {
     fn fields_without_a_name_are_dropped() {
         let input = parse_form("name=Taylor&=x&[role]=admin&[]=y");
 
-        assert_eq!(Value::Object(input), json!({ "name": "Taylor" }));
+        assert_eq!(Value::Object(to_json_map(&input)), json!({ "name": "Taylor" }));
     }
 
     #[test]
@@ -1868,7 +2030,7 @@ mod tests {
 
         assert!(input.contains_key("ok"));
         assert!(!input.contains_key("deep"));
-        assert_eq!(input.get("name"), Some(&json!("Taylor")));
+        assert_eq!(input.get("name").and_then(InputValue::as_str), Some("Taylor"));
     }
 
     #[test]
@@ -1882,6 +2044,52 @@ mod tests {
             .expect("parsing doesn't panic");
 
         assert!(input.is_empty());
+    }
+
+    #[test]
+    fn reads_a_top_level_form_string_as_the_parsed_form_holds_it() {
+        let deep = format!("_method{}=PUT", "[a]".repeat(MAX_NESTING + 1));
+        for body in [
+            "",
+            "_method=PUT",
+            "_method=PATCH&_method=PUT",
+            "_method[x]=1&_method=PUT",
+            "_method=PUT&_method[x]=1",
+            "_method=PUT&_method[]=1",
+            "_method[=PUT",
+            "_method=PUT&_method[=PATCH",
+            "_methods=PUT&_method_=PATCH",
+            "%5Fmethod=PU%54",
+            "_method=PUT&other[_method]=PATCH",
+            &format!("_method=PUT&{deep}"),
+        ] {
+            let parsed = parse_form_body(body.as_bytes());
+
+            assert_eq!(
+                top_level_form_string(body.as_bytes(), "_method").as_deref(),
+                parsed.get("_method").and_then(InputValue::as_str),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn builds_long_lists_and_replaces_values_as_later_fields_nest_them() {
+        let input = parse_form(&format!(
+            "{}&a=x&a[k]=y&b[k]=y&b[]=z&c[0]=x&c[0]=y",
+            "list[]=1&".repeat(100_000)
+        ));
+
+        assert_eq!(input["list"].as_array().map(<[InputValue]>::len), Some(100_000));
+        assert_eq!(
+            Value::Object(to_json_map(&input)),
+            json!({
+                "list": vec!["1"; 100_000],
+                "a": { "k": "y" },
+                "b": ["z"],
+                "c": { "0": "y" },
+            })
+        );
     }
 
     fn user() -> Map<String, Value> {
@@ -1955,13 +2163,15 @@ mod tests {
     #[test]
     fn from_raw_json_counts_nested_key_bytes_and_restores_sibling_prefixes() {
         let json = r#"{"outer":{"inner":[10,20]},"sibling":[0,0,0]}"#;
-        // outer (5) + outer.inner (11) + outer.inner.0 (13) + outer.inner.1 (13)...
-        // + sibling (7) + sibling.0 (9) + sibling.1 (9) + sibling.2 (9) = 76...
+        // Key bytes: outer (5) + outer.inner (11) + outer.inner.0 (13) + outer.inner.1 (13)
+        // + sibling (7) + sibling.0 (9) + sibling.1 (9) + sibling.2 (9) = 76.
+        // Container overhead: 2 non-empty objects (2 * 512) + 2 non-empty arrays (2 * 128) = 1280.
+        let expected = 76 + 2 * JSON_OBJECT_OVERHEAD_BYTES + 2 * JSON_ARRAY_OVERHEAD_BYTES;
         let raw: &serde_json::value::RawValue = serde_json::from_str(json).unwrap();
-        let (_, key_bytes) = from_raw_json(raw, Some(76)).unwrap();
-        assert_eq!(key_bytes, 76);
+        let (_, key_bytes) = from_raw_json(raw, Some(expected)).unwrap();
+        assert_eq!(key_bytes, expected);
 
-        let err = from_raw_json(raw, Some(75)).unwrap_err();
+        let err = from_raw_json(raw, Some(expected - 1)).unwrap_err();
         assert_eq!(err.status(), http::StatusCode::PAYLOAD_TOO_LARGE);
     }
 

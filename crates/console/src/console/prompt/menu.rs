@@ -1,15 +1,15 @@
 use std::any::{Any, type_name};
 use std::fmt;
 use std::future::IntoFuture;
-use std::io;
 
 use futures_util::future::BoxFuture;
 
-use super::{Answer, ExpectedKind, Input, PromptError, PromptState, Validation};
+use super::{Answer, ExpectedKind, Input, PromptError, PromptState, Validation, read};
 use crate::console::Console;
 
-/// A menu option for [`Console::choice`](super::Console::choice) and
-/// [`Console::multiselect`](super::Console::multiselect).
+/// A menu option for [`Console::choice`](super::Console::choice),
+/// [`Console::multiselect`](super::Console::multiselect), and
+/// [`Console::search`](super::Console::search).
 ///
 /// An option has the value the prompt returns, the label it shows, and an optional hint. The
 /// value may be any `Clone + Eq + Send + 'static` type, such as an enum, without converting it to
@@ -31,9 +31,9 @@ use crate::console::Console;
 /// ```
 #[derive(Clone, Debug)]
 pub struct Choice<T = String> {
-    value: T,
-    label: String,
-    hint: String,
+    pub(super) value: T,
+    pub(super) label: String,
+    pub(super) hint: String,
 }
 
 impl<T> Choice<T> {
@@ -311,13 +311,13 @@ fn is_string_type<T: 'static>() -> bool {
         || std::any::TypeId::of::<T>() == std::any::TypeId::of::<&str>()
 }
 
-struct Menu<T> {
+pub(super) struct Menu<T> {
     choices: Vec<Choice<T>>,
     searchable: bool,
 }
 
 impl<T> Menu<T> {
-    const fn new(choices: Vec<Choice<T>>) -> Self {
+    pub(super) const fn new(choices: Vec<Choice<T>>) -> Self {
         Self {
             choices,
             searchable: false,
@@ -365,7 +365,7 @@ impl<T: Clone + Eq + 'static> Menu<T> {
         Ok(())
     }
 
-    fn decode(&self, question: &str, answer: &ChoiceAnswer) -> Result<T, PromptError> {
+    pub(super) fn decode(&self, question: &str, answer: &ChoiceAnswer) -> Result<T, PromptError> {
         let typed = answer.value.downcast_ref::<T>();
         let text = string_value(&*answer.value);
         let string_menu = is_string_type::<T>();
@@ -425,7 +425,7 @@ impl<T: Clone + Eq + Send + 'static> Input<T> for Single<T> {
         self.is_blank.is_some_and(|is_blank| is_blank(value))
     }
 
-    fn interact(&self, question: &str, default: Option<&T>, _validation: &Validation<T>) -> io::Result<T> {
+    fn interact(&self, question: &str, default: Option<&T>, _validation: &Validation<T>) -> Result<T, PromptError> {
         let mut prompt = cliclack::select(question).max_rows(menu_height());
         if self.menu.searchable {
             prompt = prompt.filter_mode();
@@ -436,7 +436,7 @@ impl<T: Clone + Eq + Send + 'static> Input<T> for Single<T> {
         if let Some(default) = default {
             prompt = prompt.initial_value(default.clone());
         }
-        prompt.interact()
+        read(prompt.interact())
     }
 }
 
@@ -494,7 +494,7 @@ impl<T: Clone + Eq + Send + 'static> Input<Vec<T>> for Multiple<T> {
         question: &str,
         default: Option<&Vec<T>>,
         validation: &Validation<Vec<T>>,
-    ) -> io::Result<Vec<T>> {
+    ) -> Result<Vec<T>, PromptError> {
         let mut prompt = cliclack::multiselect(question)
             .max_rows(menu_height())
             .required(validation.required);
@@ -507,10 +507,10 @@ impl<T: Clone + Eq + Send + 'static> Input<Vec<T>> for Multiple<T> {
         if let Some(default) = default {
             prompt = prompt.initial_values(default.clone());
         }
-        prompt.interact()
+        read(prompt.interact())
     }
 }
 
-fn menu_height() -> usize {
+pub(super) fn menu_height() -> usize {
     usize::from(console::Term::stderr().size().0.saturating_sub(4).max(1))
 }

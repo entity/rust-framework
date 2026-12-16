@@ -3,6 +3,7 @@ use std::fmt;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use axum::body::{Body, Bytes};
@@ -10,11 +11,10 @@ use bytes::BytesMut;
 use futures_util::StreamExt;
 use http::StatusCode;
 use http_body::Body as _;
-use serde_json::{Map, Value};
 use tempfile::TempPath;
 use tokio::io::AsyncWriteExt;
 
-use super::input;
+use super::input::{self, InputObject};
 use super::middleware::limits;
 use super::request::{BodyKind, body_timed_out, is_over_limit, is_timed_out};
 use crate::error::{Error, Result};
@@ -259,25 +259,47 @@ fn take_decoding_file() -> Option<UploadedFile> {
 
 const SNIFFED: usize = 8192;
 
-/// Read a `multipart/form-data` body. Its text fields become input, as a form's fields do, up to
-/// `text_limit` bytes together, and its files are written to temporary files with their parsed
-/// bracket-notation path segments.
+// Cap each multipart part's header block so an attacker cannot bypass `LimitBody` with a
+// multi-megabyte part header (`X-Junk: ...`) or field name before `multer` yields the field.
+const MAX_PART_HEADERS: u64 = 16 * 1024;
+
+// Slack above `max_input_vars + max_file_uploads` for unnamed or empty file-input parts so normal
+// forms still hit the specific `SERVER_MAX_INPUT_VARS` / `SERVER_MAX_FILE_UPLOADS` errors first,
+// while preventing unbounded empty/unnamed parts from bypassing the part count limit.
+const EXTRA_PART_SLACK: usize = 64;
+
+/// Read a `multipart/form-data` body. Its text fields (including field names and upload metadata)
+/// become input, as a form's fields do, up to `text_limit` bytes together, and its files are
+/// written to temporary files with their parsed bracket-notation path segments.
 pub async fn read(
     body: Body,
     content_type: &str,
     limit: usize,
     text_limit: usize,
     server: &crate::config::server::Server,
-) -> Result<(Map<String, Value>, Vec<(Vec<String>, UploadedFile)>, usize)> {
+) -> Result<(InputObject, Vec<(Vec<String>, UploadedFile)>, usize)> {
     let boundary = multer::parse_boundary(content_type)
         .map_err(|error| crate::abort_with(StatusCode::BAD_REQUEST, format!("Invalid multipart body: {error}")))?;
-    let stream = http_body_util::BodyExt::into_data_stream(http_body_util::Limited::new(body, limit));
-    let mut multipart = multer::Multipart::new(stream, boundary);
+    let wire_bytes = Arc::new(AtomicUsize::new(0));
+    let counted_bytes = Arc::clone(&wire_bytes);
+    let stream =
+        http_body_util::BodyExt::into_data_stream(http_body_util::Limited::new(body, limit)).inspect(move |chunk| {
+            if let Ok(bytes) = chunk {
+                counted_bytes.fetch_add(bytes.len(), Ordering::Relaxed);
+            }
+        });
+    let max_parts = server
+        .max_input_vars
+        .saturating_add(server.max_file_uploads)
+        .saturating_add(EXTRA_PART_SLACK);
+    let constraints = multer::Constraints::new()
+        .size_limit(multer::SizeLimit::new().per_header(MAX_PART_HEADERS))
+        .max_fields(max_parts);
+    let mut multipart = multer::Multipart::with_constraints(stream, boundary, constraints);
 
     let mut fields = Vec::new();
     let mut files: Vec<(Vec<String>, UploadedFile)> = Vec::new();
-    let mut read = 0;
-    let mut text_read = 0;
+    let mut text_read = 0usize;
 
     while let Some(mut field) = multipart
         .next_field()
@@ -292,15 +314,18 @@ pub async fn read(
             if fields.len() >= server.max_input_vars {
                 return Err(input::too_many_fields(server.max_input_vars));
             }
+            text_read = text_read.saturating_add(name.len());
+            if text_read > text_limit {
+                return Err(limits::text_fields_too_large(text_limit));
+            }
             let mut text = Vec::new();
             while let Some(chunk) = next_chunk(&mut field, limit).await? {
-                text_read += chunk.len();
+                text_read = text_read.saturating_add(chunk.len());
                 if text_read > text_limit {
                     return Err(limits::text_fields_too_large(text_limit));
                 }
                 text.extend_from_slice(&chunk);
             }
-            read += text.len();
             fields.push((name, String::from_utf8_lossy(&text).into_owned()));
             continue;
         };
@@ -323,12 +348,20 @@ pub async fn read(
             )));
         }
 
+        let meta_len = name
+            .len()
+            .saturating_add(client_name.len())
+            .saturating_add(field.content_type().map_or(0, |ct| ct.as_ref().len()));
+        text_read = text_read.saturating_add(meta_len);
+        if text_read > text_limit {
+            return Err(limits::text_fields_too_large(text_limit));
+        }
+
         let file = store(field, first_chunk, client_name, limit).await?;
-        read += file.0.size as usize;
         files.push((segments, file));
     }
 
-    Ok((input::parse_pairs(fields), files, read))
+    Ok((input::parse_pairs(fields), files, wire_bytes.load(Ordering::Relaxed)))
 }
 
 async fn store(
@@ -385,6 +418,10 @@ fn multipart_error(error: &multer::Error, limit: usize) -> Error {
         limits::too_large(BodyKind::Multipart, limit)
     } else if timed_out {
         body_timed_out()
+    } else if let multer::Error::HeaderSizeExceeded { limit, .. } = error {
+        limits::post_too_large(format!("a multipart part header is larger than {limit} bytes"))
+    } else if let multer::Error::TooManyFields { limit } = error {
+        limits::post_too_large(format!("the multipart body has more than {limit} parts"))
     } else {
         crate::abort_with(StatusCode::BAD_REQUEST, format!("Invalid multipart body: {error}"))
     }
@@ -565,7 +602,7 @@ mod tests {
         .expect("each byte is scanned once, not once for every piece after it")
         .expect("the form is valid");
 
-        assert_eq!(body["_method"], "PUT");
+        assert_eq!(body["_method"].as_str(), Some("PUT"));
         assert_eq!(files.len(), 1);
     }
 

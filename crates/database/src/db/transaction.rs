@@ -4,7 +4,7 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::panic::Location;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, PoisonError, Weak};
 
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -12,7 +12,7 @@ use crate::context::Internals;
 use crate::error::ErrorInternals as _;
 use crate::{Error, Result};
 
-use super::callbacks::{self, Frame};
+use super::callbacks::{self, Frame, TransactionObserver, TransactionOutcome};
 use super::driver::{DatabaseError, DriverConn};
 use super::pools::Lease;
 use super::query::Source;
@@ -27,11 +27,17 @@ pub(super) enum State {
     /// A statement built at this location is running. A statement dropped before the database answers
     /// leaves this behind, because it may or may not have run.
     Running(&'static Location<'static>),
+    /// The driver must confirm the transaction is still open before the next command.
+    NeedsVerification,
+    /// PostgreSQL rejects further statements until we roll back the transaction or savepoint.
+    Aborted(Error),
     /// The server's transaction state is unknown, so the connection must be discarded.
     Uncertain(Uncertainty),
 }
 
 pub(super) enum Uncertainty {
+    /// The driver couldn't confirm the transaction is still open.
+    Verification,
     /// A command that begins, commits or rolls back a level was interrupted.
     Lifecycle,
     /// A statement failed in a way that leaves the transaction uncertain, such as a lost connection.
@@ -45,9 +51,13 @@ impl State {
         matches!(self, Self::Usable)
     }
 
+    const fn can_roll_back(&self) -> bool {
+        matches!(self, Self::Usable | Self::Aborted(_))
+    }
+
     /// The database answered the running statement.
     pub(super) fn answered(&mut self) {
-        if matches!(self, Self::Running(_)) {
+        if matches!(self, Self::Running(_) | Self::NeedsVerification) {
             *self = Self::Usable;
         }
     }
@@ -55,6 +65,14 @@ impl State {
     fn ensure_usable(&self) -> Result<()> {
         let message = match self {
             Self::Usable => return Ok(()),
+            Self::Aborted(cause) => format!(
+                "the database rejects further statements in this transaction until it rolls back to before \
+                 the failure, such as by returning the error from a `db::transaction` closure. The query {}",
+                describe(cause)
+            ),
+            Self::NeedsVerification | Self::Uncertain(Uncertainty::Verification) => {
+                "couldn't confirm that the transaction is still open; start a new transaction".to_owned()
+            }
             Self::Running(at) => format!(
                 "the query at {at} was canceled before the database answered, such as by a timeout, so it may or \
                  may not have run; roll this transaction back and start again"
@@ -128,8 +146,9 @@ where
 /// with these methods, not with SQL such as `COMMIT`.
 pub struct Transaction<'c> {
     connection: Connection,
-    level: Level,
+    // Drop `active` before `level` so routing leaves the transaction before observers wake up...
     active: ActiveTransaction,
+    level: Level,
     parent: PhantomData<&'c mut ()>,
 }
 
@@ -137,7 +156,7 @@ impl fmt::Debug for Transaction<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Transaction")
             .field("connection", &self.connection)
-            .field("level", &self.level.pinned.depth)
+            .field("level", &self.level.pinned().depth)
             .finish_non_exhaustive()
     }
 }
@@ -149,37 +168,34 @@ impl<'c> Transaction<'c> {
         let shared = Arc::clone(&outer.shared);
         let pinned = Pinned {
             shared: Arc::clone(&shared),
-            failed: Arc::default(),
             depth: outer.depth + 1,
         };
         let handle = Handle {
             shared: Arc::downgrade(&shared),
-            failed: Arc::clone(&pinned.failed),
             depth: pinned.depth,
         };
         let frame = Frame::new(connection.entry.id, Box::new(handle), parent.as_ref());
 
-        let begun = outer
-            .lock()
-            .await?
-            .lifecycle(Lifecycle::Begin, &connection.entry)
-            .await?;
-        connection.entry.record_query(&begun);
+        let mut locked = outer.lock().await?;
+        let begun = locked.lifecycle(Lifecycle::Begin, &connection.entry).await?;
         if let Some(parent) = parent {
             parent.nest(Arc::clone(&frame));
         }
+        drop(locked);
 
         let active = ActiveTransaction::new(connection.entry.routing());
-        Ok(Self {
+        let transaction = Self {
             connection,
-            level: Level {
-                pinned,
-                frame,
-                open: true,
-            },
             active,
+            level: Level {
+                pinned: Some(pinned),
+                frame,
+                on_drop: Some(TransactionOutcome::RolledBack),
+            },
             parent: PhantomData,
-        })
+        };
+        transaction.connection.entry.record_query(&begun);
+        Ok(transaction)
     }
 
     /// Start a raw SQL query on this transaction's connection, with the backend's own placeholders.
@@ -188,7 +204,7 @@ impl<'c> Transaction<'c> {
     pub fn query(&mut self, sql: impl SqlSafeStr) -> Query<'_> {
         Query::new(
             Source::Transaction {
-                pinned: self.level.pinned.clone(),
+                pinned: self.level.pinned().clone(),
                 entry: Arc::clone(&self.connection.entry),
                 joined: false,
                 parent: PhantomData,
@@ -211,7 +227,7 @@ impl<'c> Transaction<'c> {
     /// Return the nesting level: 1 for a root transaction, and 2 or more for a savepoint.
     #[must_use]
     pub fn level(&self) -> usize {
-        self.level.pinned.depth
+        self.level.pinned().depth
     }
 
     /// Begin a savepoint inside this transaction. Committing the savepoint releases it, and its writes
@@ -226,7 +242,7 @@ impl<'c> Transaction<'c> {
         self.connection.entry.before_transaction(self.level())?;
         Transaction::new(
             self.connection.clone(),
-            self.level.pinned.clone(),
+            self.level.pinned().clone(),
             Some(Arc::clone(&self.level.frame)),
         )
         .await
@@ -246,6 +262,30 @@ impl<'c> Transaction<'c> {
         F: AsyncFnOnce(&mut Transaction<'_>) -> Result<T>,
     {
         callbacks::scope(Arc::clone(&self.level.frame), async move { callback(self).await }).await
+    }
+
+    /// Observe the outcome of this transaction or savepoint. Unlike
+    /// [`db::observe_transaction`](super::observe_transaction), this works outside
+    /// [`scope`](Self::scope).
+    ///
+    /// ```no_run
+    /// # async fn example() -> laravel::Result<()> {
+    /// use laravel::db;
+    ///
+    /// let mut transaction = db::begin().await?;
+    /// let savepoint = transaction.begin().await?;
+    /// let observer = savepoint.observe();
+    ///
+    /// savepoint.commit().await?;
+    /// assert_eq!(observer.outcome(), None);
+    ///
+    /// transaction.rollback().await?;
+    /// assert_eq!(observer.wait().await, db::TransactionOutcome::RolledBack);
+    /// # Ok(()) }
+    /// ```
+    #[must_use]
+    pub fn observe(&self) -> TransactionObserver {
+        self.level.frame.observe()
     }
 
     /// Run `callback` once the outermost transaction commits. A rollback discards it. Unlike
@@ -274,7 +314,8 @@ impl<'c> Transaction<'c> {
     /// [`AfterCommitError`](super::AfterCommitError) means the commit succeeded and after-commit work
     /// failed, so don't run the transaction again.
     pub async fn commit(self) -> Result<()> {
-        if self.level.pinned.depth > 1 {
+        self.level.frame.begin_finalization();
+        if self.level.pinned().depth > 1 {
             return self.finish_commit().await.map(drop);
         }
 
@@ -283,14 +324,14 @@ impl<'c> Transaction<'c> {
         // the work that depends on it.
         let Self {
             connection,
-            level,
             active,
+            level,
             parent: _,
         } = self;
         let root = Transaction::<'static> {
             connection,
-            level,
             active,
+            level,
             parent: PhantomData,
         };
         let context = crate::context::Context::current();
@@ -314,33 +355,49 @@ impl<'c> Transaction<'c> {
     }
 
     async fn finish_commit(mut self) -> Result<Vec<callbacks::Callback>> {
-        let committed = match self.level.pinned.lock().await {
-            Ok(mut locked) => locked
-                .lifecycle(Lifecycle::Commit, &self.connection.entry)
-                .await
-                .map(Ok),
-            Err(unusable) => Ok(Err(unusable)),
-        };
-        match committed {
-            Ok(Ok(committed)) => self.connection.entry.record_query(&committed),
-            Ok(Err(unusable)) => {
+        let mut locked = match self.level.pinned().lock().await {
+            Ok(locked) => locked,
+            Err(unusable) => {
                 self.rollback().await?;
                 return Err(unusable);
             }
+        };
+        let is_root = self.level.pinned().depth == 1;
+        if is_root {
+            // If we lose the connection or the task is canceled before the server replies...
+            // we can't tell whether it committed...
+            self.level.on_drop = Some(TransactionOutcome::Unknown);
+        }
+        let committed = match locked.lifecycle(Lifecycle::Commit, &self.connection.entry).await {
+            Ok(committed) => committed,
             Err(error) => {
-                if rejected_by_database(&error) {
+                if locked.state().is_usable() {
+                    drop(locked);
+                    self.level.on_drop = Some(TransactionOutcome::RolledBack);
                     self.rollback_after_error(&error).await?;
                 }
                 return Err(error);
             }
-        }
+        };
 
-        // Return the connection to its pool before after-commit work, which may need it.
-        self.level.open = false;
-        let frame = Arc::clone(&self.level.frame);
-        drop(self.level);
-        drop(self.active);
-        Ok(frame.commit())
+        self.level.on_drop = None;
+        let finished = if is_root {
+            // Return the connection to its pool before waking observers or running after-commit work...
+            let frame = Arc::clone(&self.level.frame);
+            drop(locked);
+            drop(self.active);
+            drop(self.level);
+            frame.commit()
+        } else {
+            let finished = self.level.frame.commit();
+            drop(locked);
+            drop(self.active);
+            drop(self.level);
+            finished
+        };
+        drop(finished.discard);
+        self.connection.entry.record_query(&committed);
+        Ok(finished.run)
     }
 
     /// Roll back the transaction or savepoint and discard its after-commit work. Its writes still
@@ -359,14 +416,21 @@ impl<'c> Transaction<'c> {
     }
 
     async fn roll_back(mut self, error: Option<&Error>) -> Result<()> {
+        self.level.frame.begin_finalization();
+        let is_root = self.level.pinned().depth == 1;
+        let mut locked = self.level.pinned().lock_for_rollback().await;
+        if let Some(locked) = &mut locked {
+            if let Some(error) = error {
+                locked.discard_if_invalid(error);
+            }
+            // If verification fails, leave the savepoint for `Level::drop` to roll back...
+            locked.verify().await?;
+        }
         let rolled_back = async {
-            let Some(mut locked) = self.level.pinned.lock_for_rollback().await else {
+            let Some(locked) = &mut locked else {
                 return Ok(None);
             };
-            if let Some(error) = error {
-                locked.record(error);
-            }
-            if !locked.state().is_usable() {
+            if !locked.state().can_roll_back() {
                 return Ok(None);
             }
             if let Err(error) = locked.ensure_innermost() {
@@ -379,8 +443,21 @@ impl<'c> Transaction<'c> {
                 .map(Some)
         }
         .await;
-        self.level.open = false;
-        self.level.frame.abort();
+        self.level.on_drop = None;
+        let discarded = if is_root {
+            let frame = Arc::clone(&self.level.frame);
+            drop(locked);
+            drop(self.active);
+            drop(self.level);
+            frame.finish(TransactionOutcome::RolledBack)
+        } else {
+            let discarded = self.level.frame.finish(TransactionOutcome::RolledBack);
+            drop(locked);
+            drop(self.active);
+            drop(self.level);
+            discarded
+        };
+        drop(discarded);
         if let Ok(Some(rolled_back)) = &rolled_back {
             self.connection.entry.record_query(rolled_back);
         }
@@ -388,13 +465,35 @@ impl<'c> Transaction<'c> {
     }
 }
 
-/// Whether the server answered a commit with an error, so the transaction is still open there and
-/// can roll back, unlike a lost connection, whose state is uncertain.
-fn rejected_by_database(error: &Error) -> bool {
-    !super::is_lost_connection(error)
-        && error
-            .downcast_ref::<DatabaseError>()
-            .is_some_and(|error| error.as_server_error().is_some())
+/// Primary SQLite result code for `SQLITE_IOERR`.
+const SQLITE_IOERR: i32 = 10;
+
+/// A server error doesn't always mean the database rejected the transaction command.
+fn rejected_by_database(driver: Driver, error: &Error, committing: bool) -> bool {
+    let Some(cause) = error.downcast_ref::<DatabaseError>() else {
+        return false;
+    };
+    let Some(server) = cause.as_server_error() else {
+        return false;
+    };
+    // SQLSTATE 40003 means the server couldn't determine whether the statement completed...
+    if server.is_lost_connection() || server.code.as_deref() == Some("40003") {
+        return false;
+    }
+    match driver {
+        // SQLite can report `SQLITE_IOERR` after it has already deleted the rollback journal...
+        Driver::Sqlite => server
+            .code
+            .as_deref()
+            .and_then(|code| code.parse::<i32>().ok())
+            .is_some_and(|code| code & 0xff != SQLITE_IOERR),
+        // MySQL can report a binary log error after InnoDB commits. Only a known rollback...
+        // or a lock timeout on the command itself tells us that `COMMIT` failed...
+        Driver::MySql | Driver::MariaDb if committing => {
+            cause.invalidates_transaction(driver) || server.mysql_errno == Some(1205)
+        }
+        Driver::Postgres | Driver::MySql | Driver::MariaDb => true,
+    }
 }
 
 pub(super) struct SharedState {
@@ -458,61 +557,48 @@ pub(super) fn share(connection: Lease, driver: Driver) -> Pinned {
         unclosed_cursors: std::sync::Mutex::default(),
         driver,
     });
-    Pinned {
-        shared,
-        failed: Arc::default(),
-        depth: 0,
-    }
+    Pinned { shared, depth: 0 }
 }
 
-/// One transaction level's view of the shared connection, with its own failure state, so rolling back
-/// a failed savepoint leaves its parent usable. A newly shared connection is level zero.
+/// One transaction level's view of the shared connection. A newly shared connection is level zero.
 #[derive(Clone)]
 pub(super) struct Pinned {
     shared: Arc<SharedState>,
-    /// The statement error that failed this level, after which PostgreSQL rejects other statements.
-    failed: Arc<OnceLock<Error>>,
     pub(super) depth: usize,
 }
 
 impl Pinned {
     /// Lock the connection for a statement in this level.
     pub(super) async fn lock(&self) -> Result<Locked> {
-        let mut locked = self.lock_usable().await?;
+        let locked = self.lock_usable().await?;
         locked.ensure_innermost()?;
-        locked.flush_pending_rollback().await?;
         Ok(locked)
     }
 
     /// Lock the connection to read from a server-side cursor this level declared.
     pub(super) async fn lock_for_cursor(&self) -> Result<Locked> {
-        let mut locked = self.lock_usable().await?;
+        let locked = self.lock_usable().await?;
         if locked.physical.depth < self.depth {
             return Err(crate::error::fail(
                 "the nested transaction this cursor was opened in has ended, which closed the cursor; read the \
                  cursor before the nested transaction finishes, or open it in the enclosing transaction",
             ));
         }
-        locked.flush_pending_rollback().await?;
         Ok(locked)
     }
 
     async fn lock_usable(&self) -> Result<Locked> {
         let mut locked = self.lock_any().await?;
-        locked.state().ensure_usable()?;
-        if let Some(failed) = self.failed.get() {
-            return Err(crate::error::fail(format!(
-                "the database rejects further statements in this transaction until it rolls back to before \
-                     the failure, such as by returning the error from a `db::transaction` closure. The query {}",
-                describe(failed)
-            ))
-            .without_location());
+        // Rolling back a dropped savepoint can clear a PostgreSQL error in that savepoint...
+        if locked.state().can_roll_back() {
+            locked.flush_pending_rollback().await?;
         }
+        locked.state().ensure_usable()?;
         Ok(locked)
     }
 
     async fn lock_for_rollback(&self) -> Option<Locked> {
-        match self.lock_any().await {
+        match self.acquire().await {
             Ok(locked) => Some(locked),
             Err(_) => {
                 self.shared.abandoned.store(true, Ordering::Release);
@@ -522,21 +608,28 @@ impl Pinned {
     }
 
     async fn lock_any(&self) -> Result<Locked> {
+        let mut locked = self.acquire().await?;
+        locked.verify().await?;
+        Ok(locked)
+    }
+
+    async fn acquire(&self) -> Result<Locked> {
         let mut held = self.shared.held.subscribe();
         let physical = Arc::clone(&self.shared.physical).lock_owned();
         tokio::pin!(physical);
 
-        loop {
+        let physical = loop {
             self.shared.ensure_free()?;
             tokio::select! {
                 biased;
                 _ = held.changed() => {}
-                physical = &mut physical => return Ok(Locked {
-                    physical,
-                    pinned: self.clone(),
-                }),
+                physical = &mut physical => break physical,
             }
-        }
+        };
+        Ok(Locked {
+            physical,
+            pinned: self.clone(),
+        })
     }
 
     pub(super) fn hold(&self, holder: Holder) -> Hold {
@@ -576,9 +669,39 @@ impl Locked {
         &self.pinned
     }
 
+    async fn verify(&mut self) -> Result<()> {
+        let physical = &mut *self.physical;
+        if !matches!(physical.state, State::NeedsVerification) {
+            return Ok(());
+        }
+
+        let driver = self.pinned.shared.driver;
+        // Cancellation during the check must leave the connection unusable...
+        physical.state = State::Uncertain(Uncertainty::Verification);
+        match physical.connection.transaction_active().await {
+            Ok(true) => physical.state = State::Usable,
+            Ok(false) => {}
+            Err(error) if error.aborts_transaction_scope(driver) && !error.is_lost_connection() => {
+                physical.state = State::Aborted(error.into());
+            }
+            Err(error)
+                if matches!(driver, Driver::MySql | Driver::MariaDb)
+                    && error.as_server_error().is_some()
+                    && !error.is_lost_connection()
+                    && !error.invalidates_transaction(driver) =>
+            {
+                // MySQL can return a dropped cursor's error before sending the ping...
+                physical.state = State::NeedsVerification;
+                return Err(error.into());
+            }
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
+
     fn state(&mut self) -> &State {
         let physical = &mut *self.physical;
-        if physical.state.is_usable() && physical.abandoned.swap(false, Ordering::AcqRel) {
+        if physical.state.can_roll_back() && physical.abandoned.swap(false, Ordering::AcqRel) {
             physical.state = State::Uncertain(Uncertainty::Abandoned);
         }
         &physical.state
@@ -636,40 +759,47 @@ impl Locked {
     }
 
     pub(super) fn finish<T>(&mut self, result: std::result::Result<T, DatabaseError>, info: &QueryInfo) -> Result<T> {
-        let driver = info.driver;
         result.map_err(|error| {
-            let error = super::query::explain_busy(driver, info.error(error), super::query::Waiting::Transaction);
+            let error = super::query::explain_busy(info.driver, info.error(error), super::query::Waiting::Transaction);
             self.record(&error);
             error
         })
     }
 
     fn record(&mut self, error: &Error) {
-        let driver = self.pinned.shared.driver;
-        let invalidates = error
-            .downcast_ref::<DatabaseError>()
-            .is_some_and(|err| err.invalidates_transaction(driver));
-        if invalidates || super::is_lost_connection(error) {
-            self.physical.state = State::Uncertain(Uncertainty::Failed(error.clone()));
+        self.discard_if_invalid(error);
+        if !self.physical.state.is_usable() {
+            return;
         }
-        let aborts = error
-            .downcast_ref::<DatabaseError>()
-            .is_some_and(|err| err.aborts_transaction_scope(driver));
-        if aborts {
-            let _ = self.pinned.failed.set(error.clone());
+        let Some(cause) = error.downcast_ref::<DatabaseError>() else {
+            return;
+        };
+        self.physical.state = if cause.aborts_transaction_scope(self.pinned.shared.driver) {
+            State::Aborted(error.clone())
+        } else {
+            // A driver error can hide a later server error that rolled back the transaction...
+            State::NeedsVerification
+        };
+    }
+
+    fn discard_if_invalid(&mut self, error: &Error) {
+        let driver = self.pinned.shared.driver;
+        if let Some(cause) = error.downcast_ref::<DatabaseError>()
+            && (cause.is_lost_connection() || cause.invalidates_transaction(driver))
+        {
+            self.physical.state = State::Uncertain(Uncertainty::Failed(error.clone()));
         }
     }
 
     async fn lifecycle(&mut self, command: Lifecycle, entry: &Entry) -> Result<QueryInfo> {
-        // Flush any dropped inner savepoint before committing, rolling back, or beginning a new savepoint.
-        if command != Lifecycle::Rollback {
-            self.flush_pending_rollback().await?;
-        } else if let Some(pending) = self.physical.pending_rollback_to.take() {
+        self.physical.state = State::Uncertain(Uncertainty::Lifecycle);
+        if command == Lifecycle::Rollback
+            && let Some(pending) = self.physical.pending_rollback_to.take()
+        {
             let sql = rollback_savepoint_sql(pending);
             let _ = self.physical.connection.execute_simple(&sql).await;
         }
 
-        self.physical.state = State::Uncertain(Uncertainty::Lifecycle);
         let driver = entry.driver;
         let base = self.physical.connection.base_tx_depth();
         let depth = self.physical.depth;
@@ -678,7 +808,12 @@ impl Locked {
             Lifecycle::Begin => {
                 let total = base + depth;
                 if total == 0 {
-                    ("BEGIN".into(), "BEGIN".into())
+                    let sql = if driver == Driver::Sqlite && !self.physical.connection.is_read_only_sqlite() {
+                        "BEGIN IMMEDIATE"
+                    } else {
+                        "BEGIN"
+                    };
+                    (sql.into(), sql.into())
                 } else {
                     let s = format!("SAVEPOINT laravel_savepoint_{total}");
                     (s.clone(), s)
@@ -715,16 +850,16 @@ impl Locked {
 
         if let Err(error) = &result {
             crate::foundation::telemetry::fail(&span, error);
-        }
-
-        let answered = match &result {
-            Ok(()) => true,
-            Err(error) => command != Lifecycle::Rollback && rejected_by_database(error),
-        };
-        if answered {
+            let committing = command == Lifecycle::Commit && base + depth == 1;
+            if command != Lifecycle::Rollback && rejected_by_database(driver, error, committing) {
+                self.physical.state = State::Usable;
+                // The driver may report an earlier cursor's error before sending `SAVEPOINT`...
+                if command == Lifecycle::Begin && depth > 0 {
+                    self.record(error);
+                }
+            }
+        } else {
             self.physical.state = State::Usable;
-        }
-        if result.is_ok() {
             match command {
                 Lifecycle::Begin => self.physical.depth += 1,
                 Lifecycle::Commit | Lifecycle::Rollback => self.physical.depth -= 1,
@@ -769,7 +904,6 @@ impl Drop for Hold {
 
 struct Handle {
     shared: Weak<SharedState>,
-    failed: Arc<OnceLock<Error>>,
     depth: usize,
 }
 
@@ -784,7 +918,6 @@ impl Joined {
         let handle = frame.handle::<Handle>()?;
         let pinned = Pinned {
             shared: handle.shared.upgrade()?,
-            failed: Arc::clone(&handle.failed),
             depth: handle.depth,
         };
         Some(Self { pinned, frame })
@@ -792,46 +925,75 @@ impl Joined {
 }
 
 struct Level {
-    pinned: Pinned,
+    pinned: Option<Pinned>,
     frame: Arc<Frame>,
-    open: bool,
+    on_drop: Option<TransactionOutcome>,
+}
+
+impl Level {
+    fn pinned(&self) -> &Pinned {
+        self.pinned
+            .as_ref()
+            .expect("a live transaction level holds its pinned connection")
+    }
 }
 
 impl Drop for Level {
     fn drop(&mut self) {
-        if !self.open {
-            return;
+        let Some(outcome) = self.on_drop else { return };
+        let Some(pinned) = self.pinned.take() else { return };
+        let is_root = pinned.depth == 1;
+        let mut physical = pinned.shared.physical.try_lock();
+        if let Ok(physical) = &mut physical {
+            rollback_on_drop(&pinned, physical);
+        } else {
+            pinned.shared.abandoned.store(true, Ordering::Release);
         }
-        self.frame.abort();
-        let shared = &self.pinned.shared;
-        let Ok(mut physical) = shared.physical.try_lock() else {
-            shared.abandoned.store(true, Ordering::Release);
-            return;
+        let discarded = if is_root {
+            // Return or close the connection before waking observers, which may query right away...
+            drop(physical);
+            drop(pinned);
+            self.frame.finish(outcome)
+        } else {
+            // Mark the savepoint finished before releasing the lock so the parent can't commit it...
+            let discarded = self.frame.finish(outcome);
+            drop(physical);
+            drop(pinned);
+            discarded
         };
-        if !physical.state.is_usable() || shared.abandoned.load(Ordering::Acquire) {
-            return;
+        drop(discarded);
+    }
+}
+
+fn rollback_on_drop(pinned: &Pinned, physical: &mut Physical) {
+    if !matches!(
+        physical.state,
+        State::Usable | State::Aborted(_) | State::NeedsVerification
+    ) || pinned.shared.abandoned.load(Ordering::Acquire)
+    {
+        return;
+    }
+    if physical.depth == pinned.depth {
+        let target_total = physical.connection.base_tx_depth() + physical.depth - 1;
+        physical.depth -= 1;
+        if target_total == 0 {
+            // Dropping an uncommitted root transaction discards the connection (or queues a...
+            // `ROLLBACK` on private in-memory SQLite so the database survives)...
+            physical.connection.rollback_root_on_drop();
+        } else if physical.depth == 0 {
+            // The pool checks that the savepoint rollback succeeds before handing the pinned...
+            // connection back, and closing it here would also roll back the test's fixtures...
+            physical.connection.set_pending_rollback(target_total);
+            physical.state = State::Usable;
+        } else {
+            // Roll back the dropped savepoint before the parent's next statement...
+            physical.pending_rollback_to = Some(match physical.pending_rollback_to {
+                Some(existing) => existing.min(target_total),
+                None => target_total,
+            });
         }
-        if physical.depth == self.pinned.depth {
-            let target_total = physical.connection.base_tx_depth() + physical.depth - 1;
-            physical.depth -= 1;
-            if target_total == 0 {
-                // Dropping an uncommitted root transaction discards the connection (or queues a
-                // `ROLLBACK` on private in-memory SQLite so the database survives).
-                physical.connection.rollback_root_on_drop();
-            } else if physical.depth == 0 {
-                // Dropping a root transaction on a pinned test connection queues its savepoint rollback
-                // for the next checkout without closing the pinned connection.
-                physical.connection.set_pending_rollback(target_total);
-            } else {
-                // Dropping a nested savepoint queues a lazy rollback before the parent's next statement.
-                physical.pending_rollback_to = Some(match physical.pending_rollback_to {
-                    Some(existing) => existing.min(target_total),
-                    None => target_total,
-                });
-            }
-        } else if physical.depth > self.pinned.depth {
-            physical.state = State::Uncertain(Uncertainty::Abandoned);
-        }
+    } else if physical.depth > pinned.depth {
+        physical.state = State::Uncertain(Uncertainty::Abandoned);
     }
 }
 

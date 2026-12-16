@@ -12,7 +12,7 @@ use super::batch::{BatchId, BatchSpec};
 use super::callback::{ChainCatch, EncodedCallback, Point};
 use super::dispatch::{own_queue, send};
 use super::fake::Dispatched;
-use super::payload::Payload;
+use super::payload::{Payload, Unique};
 use super::queueable::ModelRows;
 use super::{Job, JobId, QueueManager};
 use crate::context::{Context, Internals, Values};
@@ -32,6 +32,8 @@ pub struct EncodedJob {
     pub(crate) data: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) debounce_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) unique: Option<Box<Unique>>,
     #[serde(skip)]
     pub(crate) dispatched: Dispatched,
 }
@@ -56,7 +58,15 @@ impl EncodedJob {
     ///
     /// Fails when encoding the job fails.
     pub fn from_ref<J: Job>(job: &J) -> Result<Self> {
-        let debounce_id = J::options().debounce_for.map(|_| job.debounce_id());
+        let options = J::options();
+        let debounce_id = options.debounce_for.map(|_| job.debounce_id());
+        let unique = options.unique_for.map(|ttl| {
+            Box::new(Unique {
+                id: job.unique_id(),
+                ttl: ttl.into(),
+                owner: None,
+            })
+        });
         let mut rows = ModelRows::new();
         let data = super::queueable::store("job", J::NAME, job, &mut rows)?;
 
@@ -65,6 +75,7 @@ impl EncodedJob {
             job: J::NAME.to_owned(),
             data,
             debounce_id,
+            unique,
             dispatched: Dispatched::new(rows),
         })
     }
@@ -224,6 +235,10 @@ impl Chain {
         let (connection, queue) = self.route(manager, &job.job)?;
         let mut payload = Payload::new(job, values);
         payload.batch = member_of;
+        // A batch counts every member, so dropping a duplicate would leave it waiting forever...
+        if member_of.is_some() {
+            payload.unique = None;
+        }
         payload.chain = self;
 
         Ok((payload, connection, queue))

@@ -157,18 +157,14 @@ pub(super) fn send(
         if manager.fakes.record(&payload, &connection, &queue, delay) {
             return Ok(());
         }
-        // The sync connection runs every dispatch, so a concurrent dispatch mustn't replace this one...
-        if manager.runs_inline(&connection)? {
-            payload.debounce_id = None;
-        }
 
-        let pushed = manager.push(&connection, &queue, &payload, delay).await;
+        let pushed = manager.push(&connection, &queue, &mut payload, delay).await;
         if pushed.is_err()
             && let Some(claim) = claim
         {
             claim.release().await;
         }
-        pushed
+        pushed.map(drop)
     };
 
     Box::pin(super::after_commit(push))
@@ -305,7 +301,7 @@ async fn send_bulk(manager: Inject<QueueManager>, payloads: Vec<(Payload, String
     let mut target: Option<(String, String)> = None;
     let mut group = Vec::new();
     for (payload, connection, queue) in payloads {
-        let alone = payload.debounce_id.is_some() || manager.runs_inline(&connection)?;
+        let alone = payload.unique.is_some() || payload.debounce_id.is_some() || manager.runs_inline(&connection)?;
         if alone {
             flush(&manager, target.take(), &mut group).await?;
             send(manager.clone(), payload, connection, queue, None).await?;
@@ -344,9 +340,10 @@ pub(super) async fn run_now<J: Job>(job: J, caller: &'static Location<'static>) 
     let queue = J::options().queue.unwrap_or("default");
     let mut payload = Payload::new(EncodedJob::new(job)?, &context.values());
     payload.debounce_id = None;
+    payload.unique = None;
     if manager.fakes.record(&payload, "sync", queue, Duration::ZERO) {
         return Ok(());
     }
 
-    payload.run_once("sync", queue).await
+    payload.run_once("sync", queue).await.map(drop)
 }

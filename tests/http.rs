@@ -942,6 +942,24 @@ async fn json_key_budget_scales_with_limit_body() {
         .json(under_a_long_key(16 * 1024, 30))
         .await
         .assert_ok();
+
+    // Payloads packed with tiny non-empty objects or arrays also count against the budget so they
+    // cannot explode into hundreds of megabytes of container allocations under `LimitBody`.
+    let tiny_objects = format!("{{\"d\":[{}]}}", vec![r#"{"":0}"#; 45_000].join(","));
+    app.post("/api/default")
+        .header("content-type", "application/json")
+        .body(tiny_objects)
+        .await
+        .assert_status(413)
+        .assert_json(json!({ "message": "The POST data is too large." }));
+
+    let tiny_arrays = format!("{{\"d\":[{}]}}", vec!["[0]"; 170_000].join(","));
+    app.post("/api/default")
+        .header("content-type", "application/json")
+        .body(tiny_arrays)
+        .await
+        .assert_status(413)
+        .assert_json(json!({ "message": "The POST data is too large." }));
 }
 
 #[tokio::test]
@@ -1006,6 +1024,91 @@ async fn lazy_json_input_validates_syntax_respects_object_transforms_and_tiny_li
         .await
         .assert_ok()
         .assert_see("injected");
+}
+
+#[tokio::test]
+async fn lazy_form_input_spoofs_by_the_last_method_field_and_respects_object_transforms() {
+    use laravel::http::{Middleware, Next, Request, Response};
+
+    #[derive(serde::Deserialize, laravel::validation::Validate)]
+    struct Payload {
+        title: String,
+        tags: Vec<String>,
+    }
+
+    struct InjectTitle;
+
+    impl Middleware for InjectTitle {
+        async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
+            request.transform_input(|map| {
+                map.insert("title".into(), json!("injected"));
+            });
+            Ok(next.run(request).await)
+        }
+    }
+
+    static BUILT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    struct CountBuilds;
+
+    impl Middleware for CountBuilds {
+        async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
+            request.transform_input(|_| {
+                BUILT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            });
+            Ok(next.run(request).await)
+        }
+    }
+
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_routing(|routing, _| {
+            routing.api(|route: &mut Router| {
+                route.post("/posts", || async { "posted" });
+                route.post("/unread", || async { "unread" }).middleware(CountBuilds);
+                route.put("/posts", || async { "put" });
+                route
+                    .post("/transformed", |request: Request| async move {
+                        let payload: Payload = request.parse()?;
+                        Ok::<_, laravel::Error>(format!("{} {}", payload.title, payload.tags.join(",")))
+                    })
+                    .middleware(InjectTitle);
+            });
+        })
+        .create();
+
+    // `_method` is read from the form's fields as the parsed input would hold it...
+    for (body, expected) in [
+        ("_method=PUT", "put"),
+        ("_method=PATCH&_method=PUT", "put"),
+        ("_method[x]=1&_method=PUT", "put"),
+        ("_method=PUT&_method[x]=1", "posted"),
+        ("_method=PUT&_method[]=1", "posted"),
+        ("_method[=PUT", "put"),
+        ("_methods=PUT", "posted"),
+    ] {
+        app.post("/api/posts")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body)
+            .await
+            .assert_ok()
+            .assert_see(expected);
+    }
+
+    // ...and the input is parsed when the route reads it, with every transform applied.
+    app.post("/api/transformed")
+        .form([("title", "sent"), ("tags[]", "a"), ("tags[]", "b")])
+        .await
+        .assert_ok()
+        .assert_see("injected a,b");
+
+    // A route that never reads the form never builds its input.
+    app.post("/api/unread")
+        .form([("title", "sent"), ("tags[]", "a")])
+        .await
+        .assert_ok()
+        .assert_see("unread");
+    assert_eq!(BUILT.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

@@ -64,6 +64,34 @@ fn files(root: &TempDir) -> Vec<String> {
 }
 
 #[test]
+fn sqlite_dropping_a_transaction_after_a_constraint_error_preserves_test_fixtures() -> laravel::Result<()> {
+    let root = TempDir::new("refresh-sqlite-dropped");
+    test(async || {
+        let app = application(&sqlite(&root), users());
+        let connection = database(&app).await?;
+        connection
+            .query("INSERT INTO users (id, email) VALUES (1, 'taylor@laravel.com')")
+            .insert()
+            .await?;
+        let mut tx = connection.begin().await?;
+        tx.query("INSERT INTO users (id, email) VALUES (2, 'jane@example.com')")
+            .insert()
+            .await?;
+        let error = tx
+            .query("INSERT INTO users (id, email) VALUES (1, 'duplicate@example.com')")
+            .insert()
+            .await
+            .unwrap_err();
+        assert!(laravel::db::is_unique_violation(&error));
+        drop(tx);
+
+        assert_eq!(count(&app, "SELECT COUNT(*) FROM users WHERE id = 1").await?, 1);
+        assert_eq!(count(&app, "SELECT COUNT(*) FROM users WHERE id = 2").await?, 0);
+        Ok(())
+    })
+}
+
+#[test]
 fn tests_that_run_one_after_another_reuse_one_migrated_database() -> laravel::Result<()> {
     let root = TempDir::new("refresh-sequential");
     let url = sqlite(&root);

@@ -330,9 +330,10 @@ impl Invocation {
             )
         };
 
-        self.context
-            .of_application()
-            .scope(async {
+        let attempt_context = self.context.of_application();
+        attempt_context
+            .clone()
+            .run_work(async {
                 let overlap = match panic::catch(self.admit(index)).await {
                     Ok(Admission::Admitted(overlap)) => overlap,
                     Ok(Admission::Skipped) => {
@@ -370,13 +371,20 @@ impl Invocation {
                         Ok((failed, task.execute(&self.invoke, self.captured).await))
                     })
                     .await;
+                    if let Some(finish) = attempt_context.finish() {
+                        finish.await;
+                    }
                     let released = release(overlap).instrument(untraced()).await;
                     let (mut failed, mut result) =
                         outcome.inspect_err(|error| crate::foundation::telemetry::fail(&span, error))?;
                     if let Err(error) = released {
                         result.error.get_or_insert(error);
                     }
-                    failed |= emit(ScheduledTaskFinished { result: result.clone() }).await;
+                    failed |= attempt_context
+                        .clone()
+                        .with_own_finish()
+                        .run_work(emit(ScheduledTaskFinished { result: result.clone() }))
+                        .await;
                     if let Some(error) = &result.error {
                         crate::foundation::telemetry::fail(&span, error);
                         return Ok(AttemptOutcome {

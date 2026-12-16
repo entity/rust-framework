@@ -247,3 +247,38 @@ async fn precognition_preserves_flash_and_skips_handlers_in_a_group() {
         .await
         .assert_json(json!("saved"));
 }
+
+#[tokio::test]
+async fn precognition_handles_large_wildcard_validate_only_headers() {
+    #[derive(serde::Deserialize, laravel::validation::Validate)]
+    #[validate(anyone)]
+    struct ItemForm {
+        #[validate(required, email)]
+        email: String,
+    }
+
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_routing(|routing, _| {
+            routing.api(|route| {
+                route
+                    .post("/items", |Valid(form): Valid<ItemForm>| async move { form.email })
+                    .precognitive();
+            });
+        })
+        .create();
+
+    let header = (0..2_000)
+        .map(|i| format!("items.*.field_{i}"))
+        .chain(std::iter::once("email".to_owned()))
+        .collect::<Vec<_>>()
+        .join(",");
+
+    app.post("/api/items")
+        .precognitive()
+        .header("precognition-validate-only", &header)
+        .json(json!({ "email": "not-an-email" }))
+        .await
+        .assert_status(422)
+        .assert_invalid(&["email"]);
+}

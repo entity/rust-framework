@@ -20,6 +20,23 @@ use crate::{Error, Result};
 const VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct Unique {
+    pub id: String,
+    pub ttl: Duration,
+    pub owner: Option<String>,
+}
+
+impl Unique {
+    pub(super) fn key(&self, job: &str) -> String {
+        format!("laravel:unique:{}:{job}:{}", job.len(), self.id)
+    }
+
+    pub(super) fn lock(&self, job: &str) -> Result<crate::cache::Lock> {
+        crate::cache::lock(&self.key(job), self.ttl)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Payload {
     pub(crate) version: u32,
     pub(crate) id: JobId,
@@ -40,6 +57,8 @@ pub struct Payload {
     pub(crate) deduplication_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub debounce_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) unique: Option<Box<Unique>>,
     #[serde(default, skip_serializing_if = "Chain::is_empty")]
     pub(crate) chain: Chain,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -99,12 +118,24 @@ impl Payload {
             group: None,
             deduplication_id: None,
             debounce_id: job.debounce_id,
+            unique: job.unique,
             chain: Chain::default(),
             batch: None,
             #[cfg(feature = "opentelemetry")]
             trace: crate::foundation::telemetry::job_trace(&tracing::Span::current()),
             dispatched: job.dispatched,
         }
+    }
+
+    pub(super) async fn release_unique(&self) -> Result<()> {
+        if let Some(unique) = &self.unique
+            && let Some(owner) = &unique.owner
+        {
+            crate::cache::restore_lock(&unique.key(&self.job), owner)?
+                .release()
+                .await?;
+        }
+        Ok(())
     }
 
     pub(crate) fn encode(&self) -> Result<String> {
@@ -183,7 +214,7 @@ impl Payload {
     }
 
     pub(crate) async fn finish(
-        &self,
+        &mut self,
         outcome: &Outcome,
         chain: Chain,
         mut changes: BatchChanges,
@@ -212,9 +243,13 @@ impl Payload {
             })
             .await?;
         }
-        if ended != Some(Ended::Succeeded) {
+        if ended != Some(Ended::Succeeded) || chain.jobs.is_empty() {
             return Ok(());
         }
+
+        // The next link may need the same lock. If the cache is down, retry rather than lose the chain...
+        self.release_unique().await?;
+        self.unique = None;
 
         self.in_context_with(context, async {
             let context = Context::expect("a chained job");
@@ -223,7 +258,7 @@ impl Payload {
         .await
     }
 
-    pub(crate) async fn run_once(&self, connection: &str, queue: &str) -> Result<()> {
+    pub(crate) async fn run_once(&mut self, connection: &str, queue: &str) -> Result<bool> {
         let place = Place {
             connection,
             queue,
@@ -232,21 +267,25 @@ impl Payload {
         let span = self.span(place);
 
         async {
-            let Ran {
-                outcome,
-                chain,
-                batch,
-                context,
-            } = self.attempt(place).await;
-            let finished = self.finish(&outcome, chain, batch, context.as_ref()).await;
+            let ran = if let Some(unique) = self.unique.take() {
+                let lock = unique.lock(&self.job)?;
+                let Some(ran) = lock.get(|| async { Ok(self.attempt(place).await) }).await? else {
+                    return Ok(false);
+                };
+                ran
+            } else {
+                self.attempt(place).await
+            };
+            let context = ran.context.as_ref();
+            let finished = self.finish(&ran.outcome, ran.chain, ran.batch, context).await;
 
-            match outcome {
+            match ran.outcome {
                 Outcome::Failed { error, .. } => {
                     crate::foundation::telemetry::fail(&tracing::Span::current(), &error);
                     if let Err(error) = finished {
-                        self.report(error, context.as_ref()).await;
+                        self.report(error, context).await;
                     }
-                    self.run_failed_hook(place, &error, context.as_ref()).await;
+                    self.run_failed_hook(place, &error, context).await;
                     Err(error)
                 }
                 Outcome::Settled(error) => {
@@ -255,6 +294,7 @@ impl Payload {
                 }
                 _ => finished,
             }
+            .map(|()| true)
         }
         .instrument(span)
         .await
@@ -346,7 +386,7 @@ impl Payload {
         );
         context.restore_values(logged, hidden);
 
-        context.scope(future).await
+        context.run_work(future).await
     }
 }
 

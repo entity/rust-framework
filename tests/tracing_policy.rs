@@ -517,7 +517,7 @@ async fn exported_spans_hold_no_planted_values_and_match_their_conventions() {
         Row::new("BEGIN", SpanKind::Client)
             .has("db.system.name", "sqlite")
             .has("db.operation.name", "BEGIN")
-            .has("db.query.text", "BEGIN"),
+            .has("db.query.text", "BEGIN IMMEDIATE"),
         Row::new("SAVEPOINT", SpanKind::Client)
             .with("db.query.text", "SAVEPOINT laravel_savepoint_1")
             .has("db.system.name", "sqlite")

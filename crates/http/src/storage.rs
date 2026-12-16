@@ -154,7 +154,7 @@ impl StorageManager {
                 require_http_urls("S3", [&config.endpoint, &config.public_url].into_iter().flatten())?;
                 #[cfg(feature = "s3")]
                 {
-                    Backend::Store(Store::S3(s3::S3::new(config.clone())))
+                    Backend::Store(Store::S3(s3::S3::new(config.clone())?))
                 }
                 #[cfg(not(feature = "s3"))]
                 {

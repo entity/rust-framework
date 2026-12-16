@@ -43,6 +43,13 @@ pub trait Job: Queueable {
         MiddlewareGroup::new()
     }
 
+    /// The ID that separates unique dispatches of this job. By default, all dispatches of the
+    /// same job share one lock. Set `unique` or `unique_for` to enable it.
+    #[must_use]
+    fn unique_id(&self) -> String {
+        String::new()
+    }
+
     /// The ID that tells this job's debounced dispatches apart.
     ///
     /// Of the dispatches with the same ID, only the latest runs. The queue uses the ID only when
@@ -108,6 +115,8 @@ pub struct JobOptions {
     pub timeout: Option<ExactDuration>,
     /// How long after dispatch the job may still be retried, or `None` for no limit.
     pub retry_for: Option<ExactDuration>,
+    /// How long duplicate dispatches are suppressed, or `None` for ordinary jobs.
+    pub unique_for: Option<ExactDuration>,
     /// How long each dispatch waits before it may run, or `None` to not debounce the job.
     ///
     /// Of the waiting dispatches with the same [debounce ID](Job::debounce_id), only the latest
@@ -171,6 +180,21 @@ impl JobOptions {
     #[must_use]
     pub fn retry_for(mut self, lifetime: impl Into<ZonedDateTimeArithmetic>) -> Self {
         self.retry_for = Some(crate::clock::exact_duration(lifetime).into());
+        self
+    }
+
+    /// Ignore duplicate dispatches until the job finishes or fails for good. A lost job can
+    /// leave the lock held, so prefer [`unique_for`](Self::unique_for) to bound the wait.
+    #[must_use]
+    pub fn unique(mut self) -> Self {
+        self.unique_for = Some(Duration::MAX.into());
+        self
+    }
+
+    /// Ignore duplicate dispatches until the job finishes, fails for good, or this time passes.
+    #[must_use]
+    pub fn unique_for(mut self, lifetime: impl Into<ZonedDateTimeArithmetic>) -> Self {
+        self.unique_for = Some(crate::clock::exact_duration(lifetime).into());
         self
     }
 

@@ -54,6 +54,11 @@ path = "tests/opentelemetry_exporter.rs"
 required-features = ["opentelemetry"]
 
 [[test]]
+name = "cloud_queue_credentials"
+path = "tests/cloud_queue_credentials.rs"
+required-features = ["sqs"]
+
+[[test]]
 name = "tracing_policy"
 path = "tests/tracing_policy.rs"
 required-features = ["opentelemetry", "database-sqlite"]
