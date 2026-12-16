@@ -40,8 +40,7 @@ use crate::config::reverb::Reverb;
 /// How long connections may take to close once the server stops.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The target of the server's log lines.
-const TARGET: &str = "laravel::reverb";
+const TARGET: &str = crate::foundation::telemetry::REVERB_TARGET;
 
 /// How many activity lines may wait to be printed before the server drops new ones.
 const LOG_CAPACITY: usize = 1024;
@@ -85,6 +84,7 @@ async fn serve(
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     let address = listener.local_addr()?;
+    let log = if metrics.is_some() { log.measured() } else { log };
     let shared = Arc::new(Shared {
         apps: settings
             .apps
@@ -102,17 +102,12 @@ async fn serve(
         closing.shutdown.send_replace(true);
     };
 
-    let mut shutdown = shared.shutdown.subscribe();
+    // The metrics are served for as long as the server takes to stop, and never stop it themselves...
     let metrics = async {
-        let Some(listener) = metrics else {
-            return Ok(());
-        };
-
-        axum::serve(listener, metrics::router(Arc::clone(&shared.log.metrics)))
-            .with_graceful_shutdown(async move {
-                let _ = shutdown.wait_for(|stopped| *stopped).await;
-            })
-            .await
+        if let (Some(listener), Some(metrics)) = (metrics, &shared.log.metrics) {
+            let _ = axum::serve(listener, metrics::router(Arc::clone(metrics))).await;
+        }
+        std::future::pending::<()>().await;
     };
     let server = async {
         match tls {
@@ -130,12 +125,15 @@ async fn serve(
         }
     };
 
-    tracing::info!(target: TARGET, %address, "Reverb server started");
-    tokio::try_join!(server, metrics)?;
+    tracing::debug!(target: TARGET, %address, "Reverb server started");
+    tokio::select! {
+        served = server => served?,
+        () = metrics => {}
+    }
 
     // Upgraded connections outlive the HTTP server, so wait for them to send their close frames...
     let _ = tokio::time::timeout(CLOSE_TIMEOUT, shared.shutdown.closed()).await;
-    tracing::info!(target: TARGET, "Reverb server stopped");
+    tracing::debug!(target: TARGET, "Reverb server stopped");
 
     Ok(())
 }
@@ -164,10 +162,10 @@ fn router(shared: Arc<Shared>, settings: &Reverb) -> Router {
 }
 
 /// Where the server reports what happens on its connections: to the application's log, to the
-/// server's metrics, and to the console when `--debug` asks for it.
+/// server's metrics when it serves them, and to the console when `--debug` asks for it.
 #[derive(Clone, Default)]
 struct Log {
-    metrics: Arc<Metrics>,
+    metrics: Option<Arc<Metrics>>,
     console: Option<mpsc::Sender<Line>>,
 }
 
@@ -181,15 +179,24 @@ impl Log {
     fn new() -> (Self, mpsc::Receiver<Line>) {
         let (sender, receiver) = mpsc::channel(LOG_CAPACITY);
         let log = Self {
-            metrics: Arc::default(),
+            metrics: None,
             console: Some(sender),
         };
 
         (log, receiver)
     }
 
+    /// A log that also counts what happens, for the server to report as metrics.
+    fn measured(mut self) -> Self {
+        self.metrics = Some(Arc::default());
+
+        self
+    }
+
     fn record(&self, activity: Activity<'_>) {
-        self.metrics.count(&activity);
+        if let Some(metrics) = &self.metrics {
+            metrics.count(&activity);
+        }
         activity.log();
         if let Some(console) = &self.console {
             let _ = console.try_send(Line {
@@ -201,13 +208,17 @@ impl Log {
 
     /// Records a message from the connection `socket`, without its contents.
     fn received(&self, socket: &SocketId) {
-        self.metrics.received();
+        if let Some(metrics) = &self.metrics {
+            metrics.received();
+        }
         tracing::trace!(target: TARGET, %socket, "Message received");
     }
 
     /// Records `messages` the server wrote to a connection.
     fn sent(&self, messages: u64) {
-        self.metrics.sent(messages);
+        if let Some(metrics) = &self.metrics {
+            metrics.sent(messages);
+        }
     }
 }
 
@@ -318,11 +329,6 @@ impl Activity<'_> {
     fn log(&self) {
         match *self {
             Self::Opened { socket } => tracing::debug!(target: TARGET, %socket, "Connection opened"),
-            // The server gave up on a connection it couldn't write to in time...
-            Self::Closed {
-                socket,
-                reason: reason @ (Reason::Slow | Reason::WriteTimeout),
-            } => tracing::warn!(target: TARGET, %socket, reason = reason.as_str(), "Connection closed"),
             Self::Closed { socket, reason } => {
                 tracing::debug!(target: TARGET, %socket, reason = reason.as_str(), "Connection closed");
             }

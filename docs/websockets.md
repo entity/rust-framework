@@ -269,7 +269,7 @@ With `--debug` enabled, Reverb prints connections opening and closing, channels 
 <a name="logs"></a>
 ### Logs
 
-Whether or not you pass `--debug`, Reverb writes what happens on the server to your application's [log](logging.md) under the `laravel::reverb` target. Most of these entries are emitted at the `debug` level, so they stay quiet under the default `info` level. To inspect them, raise the target's level in `LOG_LEVEL`:
+Whether or not you pass `--debug`, Reverb writes what happens on the server to your application's [log](logging.md) under the `laravel::reverb` target. These entries are emitted at the `debug` level, and each received message at `trace`, so they stay quiet under the default `info` level. To inspect them, raise the target's level in `LOG_LEVEL`:
 
 ```ini
 LOG_LEVEL=info,laravel::reverb=debug
@@ -279,10 +279,10 @@ Each entry names the connection by its socket ID in `socket`, and the `channel` 
 
 | Message | Level | Fields |
 | --- | --- | --- |
-| `Reverb server started` | `info` | `address` |
-| `Reverb server stopped` | `info` | |
+| `Reverb server started` | `debug` | `address` |
+| `Reverb server stopped` | `debug` | |
 | `Connection opened` | `debug` | `socket` |
-| `Connection closed` | `debug`, or `warn` when the `reason` is `slow` or `write_timeout` | `socket`, `reason` |
+| `Connection closed` | `debug` | `socket`, `reason` |
 | `Connection refused` | `debug` | `code`, `reason` |
 | `Connection received an error` | `debug` | `socket`, `code`, `reason` |
 | `Channel created` | `debug` | `channel` |
@@ -293,7 +293,9 @@ Each entry names the connection by its socket ID in `socket`, and the `channel` 
 | `Client event sent` | `debug` | `socket`, `event`, `channel`, `recipients` |
 | `Message received` | `trace` | `socket` |
 
-Reverb refuses a connection whose application key is unknown, whose origin isn't allowed, or whose application is over its connection limit. Each error Reverb reports to a browser, such as a failed channel authorization, is logged with its Pusher error `code` and the error's message as its `reason`.
+Reverb refuses a connection whose application key is unknown, whose origin isn't allowed, or whose application is over its connection limit. Each `pusher:error` message Reverb sends a connection, such as a failed channel authorization, is logged with its Pusher error `code` and the error's message as its `reason`. Reverb doesn't log the `pusher:subscription_error` message that answers a subscription to a channel whose name is too long or that would put the connection over `REVERB_APP_MAX_CHANNELS_PER_CONNECTION`.
+
+An event published to a channel that has no subscribers isn't logged. An event whose only subscriber is the connection that sent it is logged with `recipients` of `0`.
 
 A closed connection's `reason` is one of the following:
 
@@ -321,10 +323,10 @@ Once you [turn metrics on](#metrics-address), Reverb serves them in the Promethe
 | `reverb_connections_opened_total` | Counter | Connections opened. |
 | `reverb_connections_closed_total` | Counter | Connections closed, by [`reason`](#logs). |
 | `reverb_messages_received_total` | Counter | Messages browsers sent to Reverb. |
-| `reverb_messages_sent_total` | Counter | Messages Reverb wrote to connections. |
-| `reverb_events_published_total` | Counter | Events your application published, once for each channel with subscribers that received the event. |
+| `reverb_messages_sent_total` | Counter | Pusher messages Reverb wrote to open connections. WebSocket ping and close frames and the error sent to a refused connection aren't counted. |
+| `reverb_events_published_total` | Counter | Events your application published, once for each channel with subscribers the event was published to, even when it reached none of them. Events published to channels without subscribers aren't counted. |
 | `reverb_client_events_total` | Counter | Client events Reverb relayed. |
-| `reverb_errors_total` | Counter | Errors reported to browsers, by their Pusher error `code`. |
+| `reverb_errors_total` | Counter | `pusher:error` messages sent to browsers, by their Pusher error `code`. |
 | `reverb_rate_limited_total` | Counter | Messages refused because their connection was over its rate limit. |
 
 For example, `reverb_connections_closed_total{reason="slow"}` counts the connections Reverb closed because the browser stopped reading, and `reverb_errors_total{code="4004"}` counts the connections refused because an application was over `REVERB_APP_MAX_CONNECTIONS`.
@@ -332,6 +334,6 @@ For example, `reverb_connections_closed_total{reason="slow"}` counts the connect
 <a name="production"></a>
 ## Production
 
-The `reverb:start` server is for local development. It runs in a single process, keeps all connections and channel state in memory, and does not scale across multiple servers.
+The `reverb:start` server is for local development. It runs in a single process, keeps all connections and channel state in memory, and does not scale across multiple servers. Its [logs and metrics](#monitoring) show you what a server you run yourself is doing, but they don't change that.
 
 In production, use managed Reverb on [Laravel Cloud](https://laravel.com/cloud), which handles TLS and scaling for you. Point your production `REVERB_APP_ID`, `REVERB_APP_KEY`, `REVERB_APP_SECRET`, `REVERB_HOST`, `REVERB_PORT`, and `REVERB_SCHEME` variables at your Laravel Cloud Reverb cluster, and your application will publish to it without running `reverb:start`.

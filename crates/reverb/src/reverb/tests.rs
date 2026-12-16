@@ -67,7 +67,7 @@ impl Server {
             apps: vec![settings.clone()],
             ..Reverb::default()
         };
-        let log = Log::default();
+        let log = Log::default().measured();
         let shared = Arc::new(Shared {
             apps: vec![Arc::new(App::new(settings, log.clone()))],
             shutdown: tokio::sync::watch::Sender::new(false),
@@ -124,7 +124,7 @@ impl Server {
 
     /// The content type and body of `GET /metrics`.
     async fn metrics(&self) -> (String, String) {
-        let response = metrics::router(Arc::clone(&self.log.metrics))
+        let response = metrics::router(Arc::clone(self.log.metrics.as_ref().unwrap()))
             .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
             .await
             .unwrap();
@@ -849,27 +849,69 @@ async fn closes_a_connection_over_a_rate_limit_that_terminates() {
 async fn closes_a_connection_that_stops_reading_once_its_queue_fills() {
     let (lines, _guard) = Lines::capture();
     let server = Server::start(|_| {}).await;
-    let mut browser = server.browser().await;
-    browser.subscribe("orders", None).await;
+    let mut stalled = server.stalled_browser().await;
+    stalled.subscribe("orders", None).await;
 
-    // The connection's task doesn't run between these, so its queue only fills...
-    for _ in 0..=OUTBOX_CAPACITY {
+    // More than the stalled browser's socket and its queue take together...
+    let data = "x".repeat(9000);
+    for _ in 0..OUTBOX_CAPACITY * 3 {
         server
-            .publish(json!({ "name": "Tick", "channel": "orders", "data": "{}" }))
+            .publish(json!({ "name": "Tick", "channel": "orders", "data": data }))
             .await;
     }
-    browser.closed().await;
+    stalled.closed().await;
 
     let closed = &lines.logged("Connection closed")[0];
     assert_eq!(
         (&closed["level"], &closed["fields"]["reason"]),
-        (&json!("WARN"), &json!("slow"))
+        (&json!("DEBUG"), &json!("slow"))
     );
     let (_, metrics) = server.metrics().await;
     assert!(
         metrics.contains("reverb_connections_closed_total{reason=\"slow\"} 1\n"),
         "{metrics}"
     );
+}
+
+#[tokio::test]
+async fn closes_the_connections_of_a_user_the_application_terminates() {
+    let (lines, _guard) = Lines::capture();
+    let server = Server::start(|_| {}).await;
+    let mut taylor = server.browser().await;
+    let mut jess = server.browser().await;
+    taylor.subscribe("presence-chat", Some(json!({ "user_id": 7 }))).await;
+    jess.subscribe("presence-chat", Some(json!({ "user_id": 8 }))).await;
+    taylor.receive().await;
+
+    let (status, _) = server
+        .request("POST", "/apps/app/users/7/terminate_connections", None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    taylor.closed().await;
+
+    let closed = lines.logged("Connection closed");
+    assert_eq!(closed.len(), 1, "{closed:?}");
+    assert_eq!(
+        (&closed[0]["fields"]["socket"], &closed[0]["fields"]["reason"]),
+        (&json!(taylor.id), &json!("terminated"))
+    );
+    assert_eq!(jess.receive().await["event"], "pusher_internal:member_removed");
+    let (_, metrics) = server.metrics().await;
+    assert!(
+        metrics.contains("reverb_connections_closed_total{reason=\"terminated\"} 1\n"),
+        "{metrics}"
+    );
+}
+
+#[test]
+fn counts_nothing_unless_it_serves_metrics() {
+    let app = Arc::new(App::new(Settings::new("app", "key", SECRET), Log::default()));
+    let (outbox, _inbox) = super::connection::Outbox::new();
+
+    drop(app.open(outbox).unwrap());
+
+    assert!(app.log.metrics.is_none());
+    assert!(Log::default().measured().metrics.is_some());
 }
 
 #[tokio::test(start_paused = true)]
@@ -910,7 +952,7 @@ async fn closes_a_connection_whose_write_times_out() {
     let closed = &lines.logged("Connection closed")[0];
     assert_eq!(
         (&closed["level"], &closed["fields"]["reason"]),
-        (&json!("WARN"), &json!("write_timeout"))
+        (&json!("DEBUG"), &json!("write_timeout"))
     );
     let (_, metrics) = server.metrics().await;
     assert!(
@@ -973,7 +1015,7 @@ async fn serves_metrics_on_their_own_address_until_the_server_stops() {
     let started = &lines.logged("Reverb server started")[0];
     assert_eq!(
         (&started["level"], &started["fields"]["address"]),
-        (&json!("INFO"), &json!(address.to_string()))
+        (&json!("DEBUG"), &json!(address.to_string()))
     );
     assert_eq!(lines.logged("Connection closed")[0]["fields"]["reason"], "stopped");
     assert_eq!(lines.logged("Reverb server stopped").len(), 1);

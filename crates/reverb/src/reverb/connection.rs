@@ -169,6 +169,18 @@ struct Connection {
     session: Session,
     liveness: Liveness,
     rate: Option<Window>,
+    /// Becomes `true` when the server stops.
+    shutdown: watch::Receiver<bool>,
+}
+
+impl Drop for Connection {
+    /// A connection the server drops as it stops, before the connection got to close itself,
+    /// closed because the server stopped.
+    fn drop(&mut self) {
+        if *self.shutdown.borrow() {
+            self.session.close(Reason::Stopped);
+        }
+    }
 }
 
 impl Connection {
@@ -194,13 +206,15 @@ impl Connection {
             liveness: Liveness::new(*app.settings.ping_interval),
             rate: app.settings.rate_limit.clone().map(Window::new),
             session,
+            shutdown,
         };
 
-        connection.run(inbox, &closer, shutdown).await;
+        connection.run(inbox, &closer).await;
     }
 
-    async fn run(&mut self, mut inbox: mpsc::Receiver<Frame>, closer: &Closer, mut shutdown: watch::Receiver<bool>) {
+    async fn run(&mut self, mut inbox: mpsc::Receiver<Frame>, closer: &Closer) {
         // Each wait outlives the loop's iterations, so a message doesn't register new ones...
+        let mut shutdown = self.shutdown.clone();
         let stopped = async move {
             let _ = shutdown.wait_for(|stopped| *stopped).await;
         };

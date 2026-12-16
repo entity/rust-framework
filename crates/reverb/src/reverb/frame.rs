@@ -110,6 +110,18 @@ pub(crate) enum PusherError {
 }
 
 impl PusherError {
+    pub(super) const ALL: [Self; 9] = [
+        Self::UnknownApplication,
+        Self::OverConnectionQuota,
+        Self::Unauthorized,
+        Self::OriginNotAllowed,
+        Self::NotAMember,
+        Self::InvalidMessage,
+        Self::PongNotReceived,
+        Self::ClientEventsDisabled,
+        Self::RateLimited,
+    ];
+
     pub(crate) fn code(self) -> u16 {
         match self {
             Self::UnknownApplication => 4001,

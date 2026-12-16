@@ -267,6 +267,8 @@ pub const MAIL_TARGET: &str = "laravel::mail";
 
 pub const SMS_TARGET: &str = "laravel::sms";
 
+pub const REVERB_TARGET: &str = "laravel::reverb";
+
 pub const UNTRACED_TARGET: &str = "laravel::untraced";
 
 #[cfg(feature = "opentelemetry")]

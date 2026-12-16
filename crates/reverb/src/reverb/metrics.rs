@@ -1,6 +1,7 @@
 //! The server's counters, which `GET /metrics` reports in the Prometheus text format on the
 //! address the `metrics` configuration names.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,25 +16,27 @@ use super::channel::Kind;
 use super::frame::PusherError;
 use super::{Activity, Reason};
 
-/// The codes of the errors the server reports to connections, which the errors are counted by.
-const CODES: [u16; 6] = [4001, 4004, 4009, 4200, 4201, 4301];
-
 /// What has happened on the server since it started, across its applications.
 #[derive(Default)]
 pub(super) struct Metrics {
+    received: Busy,
+    sent: Busy,
     opened: AtomicU64,
     /// The connections closed for each [`Reason`].
     closed: [AtomicU64; Reason::ALL.len()],
     /// The channels with subscribers, of each [`Kind`].
     channels: [AtomicU64; Kind::ALL.len()],
-    received: AtomicU64,
-    sent: AtomicU64,
     published: AtomicU64,
     whispered: AtomicU64,
-    /// The errors reported to connections, by the code at the same place in [`CODES`].
-    errors: [AtomicU64; CODES.len()],
-    rate_limited: AtomicU64,
+    /// The errors reported to connections, for each [`PusherError`].
+    errors: [AtomicU64; PusherError::ALL.len()],
 }
+
+/// A counter that every connection's task adds to, on a cache line of its own so the CPUs adding
+/// to it don't slow those reading the counters beside it.
+#[derive(Default)]
+#[repr(align(128))]
+struct Busy(AtomicU64);
 
 impl Metrics {
     pub(super) fn count(&self, activity: &Activity<'_>) {
@@ -47,15 +50,7 @@ impl Metrics {
             }
             Activity::Published { .. } => &self.published,
             Activity::Whispered { .. } => &self.whispered,
-            Activity::Refused { error } | Activity::Failed { error, .. } => {
-                if error == PusherError::RateLimited {
-                    self.rate_limited.fetch_add(1, Ordering::Relaxed);
-                }
-                let Some(code) = CODES.iter().position(|code| *code == error.code()) else {
-                    return;
-                };
-                &self.errors[code]
-            }
+            Activity::Refused { error } | Activity::Failed { error, .. } => &self.errors[error as usize],
             Activity::Subscribed { .. } | Activity::Unsubscribed { .. } => return,
         };
         counter.fetch_add(1, Ordering::Relaxed);
@@ -63,18 +58,22 @@ impl Metrics {
 
     /// Counts a message a browser sent.
     pub(super) fn received(&self) {
-        self.received.fetch_add(1, Ordering::Relaxed);
+        self.received.0.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Counts `messages` the server wrote to a connection.
     pub(super) fn sent(&self, messages: u64) {
-        self.sent.fetch_add(messages, Ordering::Relaxed);
+        self.sent.0.fetch_add(messages, Ordering::Relaxed);
     }
 
     /// The metrics in the Prometheus text format.
     fn render(&self) -> String {
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         let closed = || Reason::ALL.iter().zip(&self.closed);
+        let mut errors = BTreeMap::<u16, u64>::new();
+        for (error, count) in PusherError::ALL.iter().zip(&self.errors) {
+            *errors.entry(error.code()).or_default() += load(count);
+        }
         let mut text = String::new();
 
         family(
@@ -116,14 +115,14 @@ impl Metrics {
             "reverb_messages_received_total",
             "counter",
             "The messages connections have sent the server.",
-            [(String::new(), load(&self.received))],
+            [(String::new(), load(&self.received.0))],
         );
         family(
             &mut text,
             "reverb_messages_sent_total",
             "counter",
             "The messages the server has written to connections.",
-            [(String::new(), load(&self.sent))],
+            [(String::new(), load(&self.sent.0))],
         );
         family(
             &mut text,
@@ -144,17 +143,16 @@ impl Metrics {
             "reverb_errors_total",
             "counter",
             "The errors the server has reported to connections, by their Pusher code.",
-            CODES
-                .iter()
-                .zip(&self.errors)
-                .map(|(code, errors)| (format!("{{code=\"{code}\"}}"), load(errors))),
+            errors
+                .into_iter()
+                .map(|(code, errors)| (format!("{{code=\"{code}\"}}"), errors)),
         );
         family(
             &mut text,
             "reverb_rate_limited_total",
             "counter",
             "The messages the server has refused from connections over their rate limit.",
-            [(String::new(), load(&self.rate_limited))],
+            [(String::new(), load(&self.errors[PusherError::RateLimited as usize]))],
         );
 
         text
@@ -179,4 +177,60 @@ async fn report(State(metrics): State<Arc<Metrics>>) -> impl IntoResponse {
         [(CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
         metrics.render(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reverb::channel::SocketId;
+
+    #[test]
+    fn each_counted_value_is_counted_at_its_own_place() {
+        for (place, reason) in Reason::ALL.into_iter().enumerate() {
+            assert_eq!(reason as usize, place, "{reason:?}");
+        }
+        for (place, kind) in Kind::ALL.into_iter().enumerate() {
+            assert_eq!(kind as usize, place, "{kind:?}");
+        }
+        for (place, error) in PusherError::ALL.into_iter().enumerate() {
+            assert_eq!(error as usize, place, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn counts_every_error_by_its_code() {
+        let metrics = Metrics::default();
+        let socket = SocketId::unique();
+        for error in PusherError::ALL {
+            metrics.count(&Activity::Failed { socket: &socket, error });
+            metrics.count(&Activity::Refused { error });
+        }
+
+        let rendered = metrics.render();
+        for (code, errors) in [(4001, 2), (4004, 2), (4009, 6), (4200, 2), (4201, 2), (4301, 4)] {
+            let line = format!("reverb_errors_total{{code=\"{code}\"}} {errors}\n");
+            assert!(rendered.contains(&line), "{rendered}");
+        }
+        assert!(rendered.contains("reverb_rate_limited_total 2\n"), "{rendered}");
+    }
+
+    #[test]
+    fn counts_every_close_by_its_reason() {
+        let metrics = Metrics::default();
+        let socket = SocketId::unique();
+        for reason in Reason::ALL {
+            metrics.count(&Activity::Opened { socket: &socket });
+            metrics.count(&Activity::Closed {
+                socket: &socket,
+                reason,
+            });
+        }
+
+        let rendered = metrics.render();
+        for reason in Reason::ALL {
+            let line = format!("reverb_connections_closed_total{{reason=\"{}\"}} 1\n", reason.as_str());
+            assert!(rendered.contains(&line), "{rendered}");
+        }
+        assert!(rendered.contains("reverb_connections 0\n"), "{rendered}");
+    }
 }

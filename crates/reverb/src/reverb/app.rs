@@ -86,7 +86,7 @@ impl App {
             id,
             outbox,
             channels: HashMap::new(),
-            closing: Reason::Client,
+            closing: None,
         })
     }
 
@@ -256,7 +256,7 @@ pub(super) struct Session {
     outbox: Outbox,
     channels: HashMap<String, Membership>,
     /// Why the connection closes, which is the browser's doing unless the server says otherwise.
-    closing: Reason,
+    closing: Option<Reason>,
 }
 
 /// A connection's subscription to a channel, which keeps the channel open.
@@ -275,9 +275,10 @@ impl Session {
         &self.app
     }
 
-    /// Sets why the connection closes, which the server reports once it has.
+    /// Sets why the connection closes, which the server reports once it has. The first reason
+    /// given is the one reported.
     pub(super) fn close(&mut self, reason: Reason) {
-        self.closing = reason;
+        self.closing.get_or_insert(reason);
     }
 
     /// Queues `frame` for this connection, behind the messages already waiting for it.
@@ -430,7 +431,7 @@ impl Drop for Session {
 
         self.app.log.record(Activity::Closed {
             socket: &self.id,
-            reason: self.closing,
+            reason: self.closing.unwrap_or(Reason::Client),
         });
     }
 }
