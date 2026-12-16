@@ -1,34 +1,54 @@
 //! A channel and its subscribers.
 
 use std::borrow::Borrow;
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use indexmap::IndexMap;
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use super::connection::Outbox;
 use super::frame::{self, Frame};
 
-/// The next socket ID's sequence number, which keeps every ID the process hands out unique.
-static SEQUENCE: AtomicU64 = AtomicU64::new(1);
+/// One server's socket IDs, which no other server of its cluster hands out.
+///
+/// Each server starts with a random 64-bit number of its own, and every ID it hands out begins
+/// with that number. A server that starts beside a thousand others picks one of their numbers
+/// with a probability of about `2^-54`, so the IDs stay unique across a cluster without the
+/// servers agreeing on them, which they couldn't while Redis is unavailable. A server that
+/// restarts takes a new number, so it doesn't repeat an ID it handed out before.
+#[derive(Debug)]
+pub(super) struct Node {
+    id: u64,
+    /// The next socket ID's sequence number, which keeps the server's own IDs unique.
+    sequence: AtomicU64,
+}
 
-/// A connection's socket ID, such as `123456.654321`.
+impl Node {
+    pub(super) fn new() -> Self {
+        Self {
+            id: getrandom::u64().expect("the operating system provides random numbers"),
+            sequence: AtomicU64::new(1),
+        }
+    }
+
+    /// A new ID, in the `digits.digits` form that Pusher clients send back in `X-Socket-ID`: the
+    /// server's number, then a sequence number no other connection of this server has.
+    pub(super) fn socket_id(&self) -> SocketId {
+        let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
+
+        SocketId(format!("{}.{sequence}", self.id).into())
+    }
+}
+
+/// A connection's socket ID, such as `11400714819323198485.42`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct SocketId(Arc<str>);
 
 impl SocketId {
-    /// A new ID, in the `digits.digits` form that Pusher clients send back in `X-Socket-ID`: a
-    /// random number, then a sequence number no other connection of this process has.
-    pub(super) fn unique() -> Self {
-        let random = getrandom::u64().expect("the operating system provides random numbers") % 1_000_000_000 + 1;
-        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-
-        Self(format!("{random}.{sequence}").into())
-    }
-
     pub(super) fn as_str(&self) -> &str {
         &self.0
     }
@@ -280,6 +300,24 @@ impl Channel {
         }
     }
 
+    /// What this server knows of the channel, for the cluster to [merge](Details::merge): its
+    /// subscribers, with its members' user IDs when `info` asks for `user_count`, and its latest
+    /// event when `info` asks for `cache`.
+    pub(super) fn details(&self, info: &Info) -> Details {
+        Details {
+            subscriptions: self.subscribers.len(),
+            users: if info.wants("user_count") {
+                self.user_ids()
+            } else {
+                Vec::new()
+            },
+            cache: match &self.cache {
+                Cache::Event(frame) if info.wants("cache") => serde_json::from_str(frame.as_str()).ok(),
+                _ => None,
+            },
+        }
+    }
+
     /// The channel's details that `info` asks for, from `occupied`, `user_count`,
     /// `subscription_count`, and `cache`.
     pub(super) fn info(&self, info: &Info) -> Map<String, Value> {
@@ -358,9 +396,73 @@ impl<'a> Roster<'a> {
     }
 }
 
+/// What one server of a cluster knows of a channel. The servers' details [merge](Self::merge)
+/// into the channel's details across the cluster.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct Details {
+    /// How many connections are subscribed.
+    #[serde(default)]
+    subscriptions: usize,
+    /// The user IDs of a presence channel's members.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    users: Vec<Value>,
+    /// A cache channel's latest event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cache: Option<Value>,
+}
+
+impl Details {
+    /// Adds what another server knows of the channel. A user who is a member on both servers is
+    /// one member, and the cached event is the first server's that has one, since the servers
+    /// with subscribers remember the same events.
+    #[cfg_attr(
+        not(any(feature = "redis", test)),
+        expect(dead_code, reason = "only a server with a Redis connection hears the others")
+    )]
+    pub(super) fn merge(&mut self, other: Self) {
+        self.subscriptions = self.subscriptions.saturating_add(other.subscriptions);
+        if !other.users.is_empty() {
+            let mut known: HashSet<String> = self.users.iter().map(user_key).collect();
+            self.users
+                .extend(other.users.into_iter().filter(|user| known.insert(user_key(user))));
+        }
+        if self.cache.is_none() {
+            self.cache = other.cache;
+        }
+    }
+
+    pub(super) fn user_ids(&self) -> &[Value] {
+        &self.users
+    }
+
+    /// The details of the channel `name` that `info` asks for, as [`Channel::info`] reports them
+    /// for one server.
+    pub(super) fn info(&self, name: &str, info: &Info) -> Map<String, Value> {
+        let presence = Channel::kind_of(name) == Kind::Presence;
+        let mut details = Map::new();
+        if info.wants("occupied") {
+            details.insert("occupied".into(), (self.subscriptions > 0).into());
+        }
+        if info.wants("user_count") && presence {
+            details.insert("user_count".into(), self.users.len().into());
+        }
+        if info.wants("subscription_count") && !presence {
+            details.insert("subscription_count".into(), self.subscriptions.into());
+        }
+        if info.wants("cache")
+            && let Some(event) = &self.cache
+        {
+            details.insert("cache".into(), event.clone());
+        }
+
+        details
+    }
+}
+
 /// The comma-separated attributes an HTTP API request asks about channels, such as
 /// `user_count,subscription_count`.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
 pub(super) struct Info(Vec<String>);
 
 impl Info {
@@ -372,6 +474,11 @@ impl Info {
         self.0.push(attribute.to_owned());
 
         self
+    }
+
+    /// Every attribute that any of `asked` asks for.
+    pub(super) fn all(asked: &[Self]) -> Self {
+        Self(asked.iter().flat_map(|info| info.0.iter().cloned()).collect())
     }
 
     fn wants(&self, attribute: &str) -> bool {

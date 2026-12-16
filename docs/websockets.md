@@ -213,6 +213,7 @@ Reverb publishes and subscribes on one Redis channel, using one of your applicat
 | `REVERB_SCALING_ENABLED` | `false` | Shares the server's events with the other servers on the scaling channel. |
 | `REVERB_SCALING_CONNECTION` | `default` | The name of the Redis connection Reverb publishes and subscribes on. |
 | `REVERB_SCALING_CHANNEL` | `reverb` | The Redis channel the servers share. |
+| `REVERB_SCALING_TIMEOUT` | `2` | How many seconds a server waits for the others to answer what the [HTTP API](#cluster-wide-http-api) asks about the cluster. |
 
 Every server of a cluster needs the same Redis server, the same scaling channel, and the same applications, since a server ignores the events of an application it doesn't serve. Give each cluster that shares a Redis server its own `REVERB_SCALING_CHANNEL`. The connection must reach a single Redis or Valkey server, because a Redis Cluster connection can't subscribe. Reverb stores nothing in Redis, so it works with any database and any eviction policy.
 
@@ -222,29 +223,53 @@ With scaling on, the servers share:
 - [Client events](#client-events), such as whispers.
 - The `member_added` and `member_removed` messages of presence channels.
 - Requests to terminate a user's connections, which close that user's connections on every server.
+- What the [HTTP API](#cluster-wide-http-api) reports about channels and connections, which any server answers for the whole cluster.
 
 Each server still keeps the following to itself, so these describe one server rather than the cluster:
 
 - The member list a presence channel sends a new subscriber, which lists only the members connected to the same server. A user who is connected to two servers joins and leaves once for each of them.
 - The latest event of a cache channel, which a server remembers only while it has subscribers on that channel.
-- The channel and connection counts the HTTP API reports, and the `REVERB_APP_MAX_CONNECTIONS` limit, which each server applies to its own connections.
+- The `REVERB_APP_MAX_CONNECTIONS` limit, which each server applies to its own connections.
 
 The events that one server publishes on a channel arrive in the order it published them, on every server. That includes a presence channel's `member_added` and `member_removed` messages, so a user who closes one tab while opening another on the same server is never reported gone. Events on different channels, and events published through different servers, arrive in no particular order.
 
 A server queues what it publishes, and publishes the queue in the background. When the queue is full, or a publish fails, the events concerned go straight to that server's own connections, where they can arrive ahead of events that are still waiting in the queue. A server that stops doesn't publish what's still in its queue, so the other servers miss those events and the `member_removed` messages of the connections it closes.
+
+Every server gives its connections socket IDs that start with a random 64-bit number the server picks when it starts, such as `11400714819323198485.42`. Two servers of a cluster therefore don't hand out the same socket ID, and the `socket_id` that keeps an event from its sender skips that one connection whichever server it's on. The servers don't need Redis to agree on these numbers.
 
 <a name="when-a-server-falls-behind"></a>
 #### When a server falls behind
 
 Each server delivers what it receives from Redis on a few background tasks, one per channel at a time, and keeps a bounded backlog for them. A server that receives events faster than it can deliver them drops the events it has no room for, as it would during a Redis outage, rather than using more and more memory. It logs a warning when it starts dropping and a message when it has caught up, counts the dropped events under `reverb_scaling_dropped_total{reason="overloaded"}`, and reports its backlog in `reverb_scaling_backlog`.
 
+<a name="cluster-wide-http-api"></a>
+#### Cluster-wide HTTP API
+
+With scaling on, the HTTP API's read endpoints describe the whole cluster, whichever server receives the request:
+
+| Request | What it reports for the cluster |
+| --- | --- |
+| `GET /apps/{id}/connections` | The connections subscribed to at least one channel, on all servers. |
+| `GET /apps/{id}/channels` | Every channel with a subscriber on any server, filtered by `filter_by_prefix`, with the `info` attributes merged as below. |
+| `GET /apps/{id}/channels/{channel}` | `occupied` when any server has a subscriber, `subscription_count` added up across servers, `user_count` as the number of distinct users, and `cache` from a server that remembers the channel's latest event. |
+| `GET /apps/{id}/channels/{channel}/users` | Each presence member once, even when they're connected to several servers. |
+| `POST /apps/{id}/events` and `batch_events` | The same merged attributes for the channels an event's `info` asks about. |
+
+The server that receives the request publishes a question on the scaling channel, and every server publishes its answer there. Redis tells the asking server how many subscribers received the question, and the request is answered as soon as that many answers have arrived, which normally takes a few milliseconds.
+
+If a subscriber doesn't answer within `REVERB_SCALING_TIMEOUT`, the request is answered with what the other servers reported instead of failing. That happens when a server is stopping or overloaded, when something other than a Reverb server subscribes to the scaling channel, or during a rolling deploy from a release that doesn't know the question. Reverb counts these in `reverb_scaling_partial_answers_total` and logs `Scaling question answered in part` at the `debug` level. While a server isn't subscribed to the scaling channel it can't hear the others, so it answers at once with its own channels and connections, and counts that as a partial answer too.
+
+#### Rolling deploys
+
+A server ignores a message on the scaling channel whose `type` it doesn't know. It counts the message under `reverb_scaling_dropped_total{reason="unsupported"}`, separately from the `invalid` messages it can't read, and carries on. A later release can therefore add messages of its own while servers of this release are still running, so you may deploy the servers of a cluster one at a time.
+
 #### When Redis is unavailable
 
-Reverb keeps serving its connections when it can't reach Redis. `reverb:start` starts without Redis and keeps trying to subscribe, waiting up to five seconds between attempts. Each outage logs once why Reverb couldn't subscribe, so a rejected password, for example, shows up in your log. While a server isn't subscribed, or a publish fails, it delivers its events to its own connections only, and it misses the events the other servers publish, since Redis doesn't keep them. When a publish fails after Redis received it, the publishing server's own connections may receive those events twice. The server logs a warning when its subscription is lost and when it starts delivering only to its own connections, and counts both in its [metrics](#metrics).
+Reverb keeps serving its connections when it can't reach Redis. `reverb:start` starts without Redis and keeps trying to subscribe, waiting up to five seconds between attempts. Each outage logs once why Reverb couldn't subscribe, so a rejected password, for example, shows up in your log. A network can also drop a connection without closing it, which would leave a server waiting on a subscription that never delivers anything. So every five seconds each server pings Redis on its subscription's connection, and when Redis takes more than five seconds to answer, the server logs a warning, counts it in `reverb_scaling_subscription_timeouts_total`, and subscribes again on a new connection. While a server isn't subscribed, or a publish fails, it delivers its events to its own connections only, and it misses the events the other servers publish, since Redis doesn't keep them. When a publish fails after Redis received it, the publishing server's own connections may receive those events twice. The server logs a warning when its subscription is lost and when it starts delivering only to its own connections, and counts both in its [metrics](#metrics).
 
 #### Securing the scaling channel
 
-Reverb verifies your application's signature before it publishes an event, and the other servers trust what they receive on the scaling channel. Anyone who can publish to that channel on your Redis server can therefore send events to your users and close their connections. Restrict access to your Redis server as you would to `REVERB_APP_SECRET`, with a password or ACL and a private network. The messages Reverb publishes carry the application's ID and each event's data, and never the application's secret.
+Reverb verifies your application's signature before it publishes an event, and the other servers trust what they receive on the scaling channel. Anyone who can publish to that channel on your Redis server can therefore send events to your users and close their connections. Restrict access to your Redis server as you would to `REVERB_APP_SECRET`, with a password or ACL and a private network. The messages Reverb publishes carry the application's ID, each event's data, and the channel names and presence user IDs that answer the HTTP API, and never the application's secret.
 
 <a name="serving-multiple-applications"></a>
 ### Serving multiple applications
@@ -352,13 +377,15 @@ With [scaling](#scaling) on, Reverb also logs the state of its Redis subscriptio
 | `Reverb subscribed to the scaling channel` | `info` | `channel` |
 | `Reverb couldn't subscribe to the scaling channel, so it keeps trying` | `warn` | `error` |
 | `Reverb lost its subscription to the scaling channel, so it's subscribing again` | `warn` | |
+| `Reverb's subscription to the scaling channel stopped answering, so it's subscribing again` | `warn` | |
 | `Reverb can't publish to the other servers, so events reach this server's connections only` | `warn` | |
 | `Reverb is publishing to the other servers again` | `info` | |
 | `Reverb receives events faster than it delivers them, so it's dropping some` | `warn` | |
 | `Reverb is keeping up with the scaling channel again` | `info` | |
 | `Scaling message dropped` | `debug` | `reason` |
+| `Scaling question answered in part` | `debug` | `answered`, `expected` |
 
-A dropped message's `reason` is `invalid` when Reverb can't read the message, or `unknown_app` when the message names an application the server doesn't serve. Messages dropped because the server [fell behind](#when-a-server-falls-behind) are counted in the metrics, and aren't logged one by one.
+A dropped message's `reason` is `invalid` when Reverb can't read the message, `unknown_app` when the message names an application the server doesn't serve, or `unsupported` when the message has a `type` the server doesn't know, as a later release's may. A question answered in part reports how many subscribers `answered` out of the `expected` ones that received it. `expected` is missing when the question couldn't be published. Messages dropped because the server [fell behind](#when-a-server-falls-behind) are counted in the metrics, and aren't logged one by one.
 
 Reverb refuses a connection whose application key is unknown, whose origin isn't allowed, or whose application is over its connection limit. Each `pusher:error` message Reverb sends a connection, such as a failed channel authorization, is logged with its Pusher error `code` and the error's message as its `reason`. Reverb doesn't log the `pusher:subscription_error` message that answers a subscription to a channel whose name is too long or that would put the connection over `REVERB_APP_MAX_CHANNELS_PER_CONNECTION`.
 
@@ -405,14 +432,17 @@ With [scaling](#scaling) on, each server also reports how it shares events with 
 | `reverb_scaling_publish_failures_total` | Counter | Messages the server couldn't publish, which reached its own connections only. |
 | `reverb_scaling_received_total` | Counter | Messages the server received on the scaling channel, its own included. |
 | `reverb_scaling_backlog` | Gauge | Received messages waiting to be delivered to the server's connections. |
-| `reverb_scaling_dropped_total` | Counter | Received messages the server ignored, by `reason`: `invalid`, `unknown_app`, or `overloaded` when the server had no room for them. |
+| `reverb_scaling_dropped_total` | Counter | Received messages the server ignored, by `reason`: `invalid`, `unknown_app`, `unsupported`, or `overloaded` when the server had no room for them. |
 | `reverb_scaling_reconnects_total` | Counter | Times the server subscribed again after losing its subscription. |
+| `reverb_scaling_subscription_timeouts_total` | Counter | Times Redis stopped answering on the subscription's connection, so the server replaced it. |
+| `reverb_scaling_questions_total` | Counter | Questions the [HTTP API](#cluster-wide-http-api) asked the cluster about its channels and connections. |
+| `reverb_scaling_partial_answers_total` | Counter | Questions answered without every server of the cluster. |
 
 For example, `reverb_connections_closed_total{reason="slow"}` counts the connections Reverb closed because the browser stopped reading, and `reverb_errors_total{code="4004"}` counts the connections refused because an application was over `REVERB_APP_MAX_CONNECTIONS`.
 
 <a name="production"></a>
 ## Production
 
-The `reverb:start` server is for local development. It keeps all connections and channel state in memory. With [scaling](#scaling) on, several servers share their events over Redis, but each one still keeps its own presence member lists, cache channels, and connection limits. Its [logs and metrics](#monitoring) show you what the servers you run yourself are doing, but they don't change that.
+The `reverb:start` server is for local development. It keeps all connections and channel state in memory. With [scaling](#scaling) on, several servers share their events over Redis and answer the HTTP API for the whole cluster, but each one still keeps its own presence member lists, cache channels, and connection limits. Its [logs and metrics](#monitoring) show you what the servers you run yourself are doing, but they don't change that.
 
 In production, use managed Reverb on [Laravel Cloud](https://laravel.com/cloud), which handles TLS and scaling for you. Point your production `REVERB_APP_ID`, `REVERB_APP_KEY`, `REVERB_APP_SECRET`, `REVERB_HOST`, `REVERB_PORT`, and `REVERB_SCHEME` variables at your Laravel Cloud Reverb cluster, and your application will publish to it without running `reverb:start`.

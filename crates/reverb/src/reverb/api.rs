@@ -16,6 +16,7 @@ use serde_json::{Map, Value, json};
 use super::Shared;
 use super::app::{App, UsersError};
 use super::channel::Info;
+use super::cluster::Question;
 use crate::crypt::hmac;
 
 /// How far a request's `auth_timestamp` may be from the server's clock, in seconds.
@@ -134,10 +135,22 @@ pub(super) async fn events(signed: Signed) -> Result<Response, Refusal> {
         body.get("socket_id").and_then(Value::as_str),
     );
 
-    Ok(match body.get("info").and_then(Value::as_str) {
-        Some(info) => Json(json!({ "channels": signed.app.info(&channels, &Info::parse(info)) })).into_response(),
-        None => Json(json!({})).into_response(),
-    })
+    let Some(info) = body.get("info").and_then(Value::as_str).map(Info::parse) else {
+        return Ok(Json(json!({})).into_response());
+    };
+    let question = Question::Channel {
+        names: channels.clone(),
+        info: info.clone(),
+    };
+    let details: Map<String, Value> = match signed.app.ask(question).await {
+        Some(cluster) => channels
+            .iter()
+            .map(|name| (name.clone(), cluster.channel(name, &info)))
+            .collect(),
+        None => signed.app.info(&channels, &info),
+    };
+
+    Ok(Json(json!({ "channels": details })).into_response())
 }
 
 /// `POST /apps/{app}/batch_events`: publishes several events, each to one channel.
@@ -177,7 +190,7 @@ pub(super) async fn batch_events(signed: Signed) -> Result<Response, Refusal> {
     }
     errors.respond()?;
 
-    let mut results = Vec::new();
+    let mut published = Vec::new();
     for item in batch {
         let channel = item["channel"].as_str().unwrap_or_default().to_owned();
         signed.app.publish(
@@ -186,9 +199,31 @@ pub(super) async fn batch_events(signed: Signed) -> Result<Response, Refusal> {
             std::slice::from_ref(&channel),
             item.get("socket_id").and_then(Value::as_str),
         );
-        let info = item.get("info").and_then(Value::as_str);
-        results.push(info.map(|info| signed.app.channel_info(&channel, &Info::parse(info))));
+        let info = item.get("info").and_then(Value::as_str).map(Info::parse);
+        published.push((channel, info));
     }
+    // One question covers every event that asks about its channel...
+    let (names, wanted): (Vec<String>, Vec<Info>) = published
+        .iter()
+        .filter_map(|(channel, info)| Some((channel.clone(), info.clone()?)))
+        .unzip();
+    let cluster = match names.is_empty() {
+        true => None,
+        false => {
+            let info = Info::all(&wanted);
+            signed.app.ask(Question::Channel { names, info }).await
+        }
+    };
+    let results: Vec<Option<Value>> = published
+        .into_iter()
+        .map(|(channel, info)| {
+            let info = info?;
+            Some(match &cluster {
+                Some(cluster) => cluster.channel(&channel, &info),
+                None => signed.app.channel_info(&channel, &info),
+            })
+        })
+        .collect();
 
     if results.iter().all(Option::is_none) {
         return Ok(Json(json!({ "batch": {} })).into_response());
@@ -211,18 +246,45 @@ pub(super) async fn channels(signed: Signed) -> Response {
         .unwrap_or_default();
     let info = Info::parse(signed.query.get("info").map(String::as_str).unwrap_or_default());
 
-    Json(json!({ "channels": signed.app.channels(prefix, &info) })).into_response()
+    let question = Question::Channels {
+        filter: prefix.to_owned(),
+        info: info.clone(),
+    };
+    let channels = match signed.app.ask(question).await {
+        Some(cluster) => cluster.channels(&info),
+        None => signed.app.channels(prefix, &info),
+    };
+
+    Json(json!({ "channels": channels })).into_response()
 }
 
 /// `GET /apps/{app}/channels/{channel}`: one channel's details.
 pub(super) async fn channel(Path((_, channel)): Path<(String, String)>, signed: Signed) -> Response {
     let info = Info::parse(signed.query.get("info").map(String::as_str).unwrap_or_default()).with("occupied");
-    Json(signed.app.channel_info(&channel, &info)).into_response()
+    let question = Question::Channel {
+        names: vec![channel.clone()],
+        info: info.clone(),
+    };
+    let details = match signed.app.ask(question).await {
+        Some(cluster) => cluster.channel(&channel, &info),
+        None => signed.app.channel_info(&channel, &info),
+    };
+
+    Json(details).into_response()
 }
 
 /// `GET /apps/{app}/channels/{channel}/users`: the user IDs subscribed to a presence channel.
 pub(super) async fn channel_users(Path((_, channel)): Path<(String, String)>, signed: Signed) -> Response {
-    match signed.app.users(&channel) {
+    let question = Question::Channel {
+        names: vec![channel.clone()],
+        info: Info::parse("user_count"),
+    };
+    let users = match signed.app.ask(question).await {
+        Some(cluster) => cluster.users(&channel).map(<[Value]>::to_vec),
+        None => signed.app.users(&channel),
+    };
+
+    match users {
         Ok(ids) => {
             let users: Vec<Value> = ids.into_iter().map(|id| json!({ "id": id })).collect();
 
@@ -235,7 +297,12 @@ pub(super) async fn channel_users(Path((_, channel)): Path<(String, String)>, si
 
 /// `GET /apps/{app}/connections`: how many connections are subscribed to a channel.
 pub(super) async fn connections(signed: Signed) -> Response {
-    Json(json!({ "connections": signed.app.subscribed_connections() })).into_response()
+    let connections = match signed.app.ask(Question::Connections).await {
+        Some(cluster) => cluster.connections,
+        None => signed.app.subscribed_connections(),
+    };
+
+    Json(json!({ "connections": connections })).into_response()
 }
 
 /// `POST /apps/{app}/users/{user}/terminate_connections`: closes every connection of a presence

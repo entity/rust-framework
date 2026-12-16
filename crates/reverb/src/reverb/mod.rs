@@ -4,11 +4,13 @@
 //! The server keeps its connections and channels in memory, in one process. Browsers connect to
 //! `/app/{key}`, and applications publish events through the signed HTTP API under
 //! `/apps/{id}`, as they do with any Reverb server. Several servers may share their events
-//! over Redis, so an event reaches the connections of each of them.
+//! over Redis, so an event reaches the connections of each of them, and the HTTP API describes
+//! the channels and connections of all of them.
 
 mod api;
 mod app;
 mod channel;
+mod cluster;
 mod commands;
 mod connection;
 mod frame;
@@ -32,7 +34,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
 use self::app::App;
-use self::channel::{Kind, SocketId};
+use self::channel::{Kind, Node, SocketId};
 pub use self::commands::register;
 use self::connection::Writers;
 use self::frame::PusherError;
@@ -92,13 +94,17 @@ async fn serve(
 ) -> std::io::Result<()> {
     let address = listener.local_addr()?;
     let log = if metrics.is_some() { log.measured() } else { log };
-    let scaling = scaling.map(|redis| (redis, scaling::Relay::new()));
+    let scaling = scaling.map(|redis| {
+        let relay = scaling::Relay::new(redis.timeout());
+        (redis, relay)
+    });
     let relay = scaling.as_ref().map(|(_, (relay, _))| relay.clone());
+    let node = Arc::new(Node::new());
     let shared = Arc::new(Shared {
         apps: settings
             .apps
             .iter()
-            .map(|app| Arc::new(App::new(app.clone(), log.clone()).relayed(relay.clone())))
+            .map(|app| Arc::new(App::new(app.clone(), Arc::clone(&node), log.clone()).relayed(relay.clone())))
             .collect(),
         shutdown: watch::Sender::new(false),
         writers: Arc::new(writers()),

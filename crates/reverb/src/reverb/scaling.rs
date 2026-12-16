@@ -15,17 +15,31 @@
 //! A server that receives messages faster than it delivers them drops the ones it has no room
 //! for, as it would during an outage, instead of keeping them all in memory.
 //!
-//! A message names its application by ID, and never carries the application's secret.
+//! The servers also ask each other what the HTTP API reports about the [cluster](super::cluster):
+//! a server publishes a question, and every server publishes its answer.
+//!
+//! A message names its application by ID, and never carries the application's secret. A server
+//! ignores a message whose `type` it doesn't know, so a later release may add its own while
+//! servers of this one are still running.
+
+use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 
 use super::app::App;
+use super::cluster::{Answer, Inquiries, Question, Resolved};
+use super::{TARGET, frame};
 
 /// How many messages may wait to be published. A server that can't publish for a while delivers
 /// further messages to its own connections only.
 const QUEUE_CAPACITY: usize = 8192;
+
+/// How many questions may wait to be published. Past that, the HTTP API reports what the server
+/// itself knows.
+const QUESTION_CAPACITY: usize = 256;
 
 /// A message the servers of a cluster send each other, as JSON such as
 /// `{"type":"message","app_id":"my-app","channels":["orders"],"payload":{"event":"OrderShipped","data":"{}"}}`.
@@ -51,6 +65,22 @@ pub(super) enum Envelope {
     },
     /// A request to close a user's connections.
     Terminate { app_id: String, payload: Terminate },
+    /// A question about the application, which every server answers with a `metrics_retrieved`
+    /// message that carries the same `key`.
+    Metrics {
+        app_id: String,
+        key: String,
+        payload: Question,
+    },
+    /// One server's answer to the question `key`.
+    MetricsRetrieved {
+        app_id: String,
+        key: String,
+        payload: Answer,
+    },
+    /// A message from a later release, which this server ignores.
+    #[serde(other)]
+    Unsupported,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -97,14 +127,57 @@ impl Envelope {
         }
     }
 
+    /// The application the message names. `None` for a message this server doesn't know.
     #[cfg(feature = "redis")]
-    fn app_id(&self) -> &str {
+    fn app_id(&self) -> Option<&str> {
         match self {
-            Self::Message { app_id, .. } | Self::Whisper { app_id, .. } | Self::Terminate { app_id, .. } => app_id,
+            Self::Message { app_id, .. }
+            | Self::Whisper { app_id, .. }
+            | Self::Terminate { app_id, .. }
+            | Self::Metrics { app_id, .. }
+            | Self::MetricsRetrieved { app_id, .. } => Some(app_id),
+            Self::Unsupported => None,
         }
     }
 
-    /// Does what the message asks on this server's connections to `app`.
+    /// Handles a message from the scaling channel: delivers it to this server's connections to
+    /// `app`, answers its question, or counts its answer to a question this server asked.
+    #[cfg(feature = "redis")]
+    fn receive(self, app: &App) -> Result<(), Dropped> {
+        match self {
+            Self::Metrics {
+                payload: Question::Unsupported,
+                ..
+            }
+            | Self::Unsupported => Err(Dropped::Unsupported),
+            Self::Metrics { key, payload, .. } => {
+                // This server's own question comes back as every other message does, and its answer is already counted...
+                if let Some(relay) = app.relay()
+                    && !relay.inquiries.answered(&key, None)
+                {
+                    let answer = Self::MetricsRetrieved {
+                        app_id: app.settings.id.clone(),
+                        key,
+                        payload: app.answer(&payload),
+                    };
+                    relay.send(app, answer);
+                }
+                Ok(())
+            }
+            Self::MetricsRetrieved { key, payload, .. } => {
+                if let Some(relay) = app.relay() {
+                    relay.inquiries.answered(&key, Some(payload));
+                }
+                Ok(())
+            }
+            message @ (Self::Message { .. } | Self::Whisper { .. } | Self::Terminate { .. }) => {
+                message.deliver(app).map_err(|Malformed| Dropped::Invalid)
+            }
+        }
+    }
+
+    /// Does what the message asks on this server's connections to `app`. Questions and answers
+    /// concern the other servers only.
     fn deliver(self, app: &App) -> Result<(), Malformed> {
         match self {
             Self::Message {
@@ -123,6 +196,7 @@ impl Envelope {
                 app.close_user(&payload.user_id);
                 Ok(())
             }
+            Self::Metrics { .. } | Self::MetricsRetrieved { .. } | Self::Unsupported => Ok(()),
         }
     }
 }
@@ -130,35 +204,129 @@ impl Envelope {
 /// Why a server ignores a message it received on the scaling channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Dropped {
-    /// The message isn't one this server understands.
+    /// The message isn't JSON, or lacks what its `type` needs.
     Invalid,
     /// The message names an application this server doesn't serve.
     UnknownApp,
+    /// The message has a `type` this server doesn't know, as a later release's may.
+    Unsupported,
     /// The server had no room for the message, since it receives them faster than it delivers.
     Overloaded,
 }
 
 impl Dropped {
-    pub(super) const ALL: [Self; 3] = [Self::Invalid, Self::UnknownApp, Self::Overloaded];
+    pub(super) const ALL: [Self; 4] = [Self::Invalid, Self::UnknownApp, Self::Unsupported, Self::Overloaded];
 
     pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::Invalid => "invalid",
             Self::UnknownApp => "unknown_app",
+            Self::Unsupported => "unsupported",
             Self::Overloaded => "overloaded",
         }
     }
 }
 
-/// The queue of messages a server publishes for the cluster, in the order it queued them.
-#[derive(Clone)]
-pub(super) struct Relay(mpsc::Sender<Envelope>);
+/// A question that waits to be published, as the JSON of its message.
+#[derive(Debug)]
+#[cfg_attr(
+    not(feature = "redis"),
+    expect(dead_code, reason = "only a Redis connection publishes")
+)]
+pub(super) struct Asked {
+    key: String,
+    message: String,
+}
+
+/// What a server publishes for the cluster: its messages, in the order it queued them, and the
+/// questions it asks.
+#[derive(Clone, Debug)]
+pub(super) struct Relay {
+    messages: mpsc::Sender<Envelope>,
+    questions: mpsc::Sender<Asked>,
+    inquiries: Arc<Inquiries>,
+    /// How long the server waits for the cluster's answers to a question.
+    timeout: Duration,
+}
+
+/// What waits to be published, for the server's Redis connection to publish.
+#[derive(Debug)]
+#[cfg_attr(
+    not(feature = "redis"),
+    expect(dead_code, reason = "only a Redis connection publishes")
+)]
+pub(super) struct Queued {
+    messages: mpsc::Receiver<Envelope>,
+    questions: mpsc::Receiver<Asked>,
+    inquiries: Arc<Inquiries>,
+}
+
+#[cfg(test)]
+impl Queued {
+    pub(super) fn into_messages(self) -> mpsc::Receiver<Envelope> {
+        self.messages
+    }
+}
 
 impl Relay {
-    pub(super) fn new() -> (Self, mpsc::Receiver<Envelope>) {
-        let (queue, queued) = mpsc::channel(QUEUE_CAPACITY);
+    /// A relay whose questions wait for their answers for at most `timeout`.
+    pub(super) fn new(timeout: Duration) -> (Self, Queued) {
+        let (messages, queued) = mpsc::channel(QUEUE_CAPACITY);
+        let (questions, asked) = mpsc::channel(QUESTION_CAPACITY);
+        let inquiries = Arc::new(Inquiries::new());
+        let relay = Self {
+            messages,
+            questions,
+            inquiries: Arc::clone(&inquiries),
+            timeout,
+        };
 
-        (Self(queue), queued)
+        (
+            relay,
+            Queued {
+                messages: queued,
+                questions: asked,
+                inquiries,
+            },
+        )
+    }
+
+    /// Asks every server of the cluster `question` about `app`, and merges their answers with
+    /// this server's own. The answer holds what arrived in time, which is this server's own alone
+    /// while it can't reach the others.
+    pub(super) async fn ask(&self, app: &App, question: Question) -> Answer {
+        let resolved = match self.inquiries.open(app.answer(&question)) {
+            Ok(inquiry) => {
+                let message = Envelope::Metrics {
+                    app_id: app.settings.id.clone(),
+                    key: inquiry.key().to_owned(),
+                    payload: question,
+                };
+                let asked = Asked {
+                    key: inquiry.key().to_owned(),
+                    message: frame::json(&message),
+                };
+                if self.questions.try_send(asked).is_err() {
+                    self.inquiries.published(inquiry.key(), None);
+                }
+
+                inquiry.resolve(self.timeout).await
+            }
+            Err(own) => Resolved::unasked(own),
+        };
+
+        let complete = resolved.is_complete();
+        app.log.scaling(|scaling| scaling.asked(complete));
+        if !complete {
+            tracing::debug!(
+                target: TARGET,
+                answered = resolved.answered,
+                expected = resolved.expected,
+                "Scaling question answered in part"
+            );
+        }
+
+        resolved.answer
     }
 
     /// Queues `envelope` for every server, without waiting, so a caller may hold a channel's lock
@@ -166,7 +334,7 @@ impl Relay {
     /// back when the queue is full, for the caller to [deliver](Refused::deliver) once it holds
     /// no lock.
     pub(super) fn queue(&self, app: &App, envelope: Envelope) -> Option<Refused> {
-        let refused = self.0.try_send(envelope).err()?;
+        let refused = self.messages.try_send(envelope).err()?;
         app.log.scaling(|scaling| scaling.failed(1));
 
         Some(Refused(refused.into_inner()))
@@ -201,11 +369,17 @@ pub(super) enum Redis {}
 
 #[cfg(not(feature = "redis"))]
 impl Redis {
-    pub(super) fn start(self, _: &std::sync::Arc<super::Shared>, _: mpsc::Receiver<Envelope>) {
+    pub(super) fn timeout(&self) -> Duration {
+        match *self {}
+    }
+
+    pub(super) fn start(self, _: &Arc<super::Shared>, _: Queued) {
         match self {}
     }
 }
 
+#[cfg(all(test, feature = "redis"))]
+pub(super) use self::redis::Heartbeat;
 #[cfg(feature = "redis")]
 pub(super) use self::redis::Redis;
 
@@ -215,16 +389,17 @@ mod redis {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use ::redis::aio::PubSubStream;
+    use ::redis::aio::{PubSubSink, PubSubStream};
     use ::redis::{Client, RedisResult};
     use futures_util::StreamExt as _;
     use tokio::sync::mpsc;
 
-    use super::{Dropped, Envelope};
+    use super::{Asked, Dropped, Envelope, Queued};
     use crate::config::redis::{Redis as Connections, Source};
     use crate::config::reverb::Scaling;
     use crate::redis::{Connection, RedisManager};
     use crate::reverb::app::App;
+    use crate::reverb::cluster::Inquiries;
     use crate::reverb::{Shared, TARGET, frame, metrics};
 
     /// How many messages the server publishes in one round trip.
@@ -245,6 +420,32 @@ mod redis {
     /// At most how many tasks deliver the messages the server receives.
     const MAX_WORKERS: usize = 8;
 
+    /// How often the server pings Redis on its subscription's connection, and how long Redis may
+    /// take to answer before the server subscribes again. A connection that a network has
+    /// silently dropped never closes, and without the ping would look like a quiet channel.
+    #[derive(Clone, Copy, Debug)]
+    pub(in crate::reverb) struct Heartbeat {
+        pub(in crate::reverb) interval: Duration,
+        pub(in crate::reverb) timeout: Duration,
+    }
+
+    impl Default for Heartbeat {
+        fn default() -> Self {
+            Self {
+                interval: Duration::from_secs(5),
+                timeout: Duration::from_secs(5),
+            }
+        }
+    }
+
+    /// Why a subscription ended.
+    enum Lost {
+        /// Its connection closed.
+        Closed,
+        /// Its connection stopped answering.
+        Silent,
+    }
+
     /// The Redis connection that scaling publishes and subscribes on.
     pub(in crate::reverb) struct Redis {
         /// The application's connection, which publishes.
@@ -253,6 +454,8 @@ mod redis {
         client: Client,
         connect_timeout: Duration,
         channel: String,
+        timeout: Duration,
+        pub(in crate::reverb) heartbeat: Heartbeat,
     }
 
     impl Redis {
@@ -285,18 +488,32 @@ mod redis {
                 client,
                 connect_timeout: *config.connect_timeout,
                 channel: scaling.channel.clone(),
+                timeout: *scaling.timeout,
+                heartbeat: Heartbeat::default(),
             })
+        }
+
+        /// How long the server waits for the cluster's answers to a question.
+        pub(in crate::reverb) fn timeout(&self) -> Duration {
+            self.timeout
         }
 
         /// Publishes the messages `queued` for the cluster, and delivers the cluster's messages to
         /// `shared`'s connections, until the server stops.
-        pub(in crate::reverb) fn start(self, shared: &Arc<Shared>, queued: mpsc::Receiver<Envelope>) {
+        pub(in crate::reverb) fn start(self, shared: &Arc<Shared>, queued: Queued) {
             connected(shared, false);
             tokio::spawn(publish(
                 Arc::clone(shared),
+                self.connection.clone(),
+                self.channel.clone(),
+                queued.messages,
+            ));
+            tokio::spawn(ask(
+                Arc::clone(shared),
                 self.connection,
                 self.channel.clone(),
-                queued,
+                queued.questions,
+                queued.inquiries,
             ));
             let workers = Workers::start(shared, BACKLOG);
             tokio::spawn(subscribe(
@@ -304,6 +521,7 @@ mod redis {
                 self.client,
                 self.connect_timeout,
                 self.channel,
+                self.heartbeat,
                 workers,
             ));
         }
@@ -371,10 +589,49 @@ mod redis {
                 );
             }
             for envelope in batch.drain(..) {
-                if let Some(app) = shared.app_by_id(envelope.app_id()) {
+                if let Some(app) = envelope.app_id().and_then(|id| shared.app_by_id(id)) {
                     let _ = envelope.deliver(&app);
                 }
             }
+        }
+    }
+
+    /// Publishes each question on `channel`, apart from the cluster's messages so a question
+    /// never waits behind them, and records how many subscribers Redis says received it. While
+    /// the server isn't subscribed it couldn't receive the answers, so it doesn't ask.
+    async fn ask(
+        shared: Arc<Shared>,
+        connection: Connection,
+        channel: String,
+        mut questions: mpsc::Receiver<Asked>,
+        inquiries: Arc<Inquiries>,
+    ) {
+        let mut shutdown = shared.shutdown.subscribe();
+
+        loop {
+            let asked = tokio::select! {
+                _ = shutdown.wait_for(|stopped| *stopped) => return,
+                asked = questions.recv() => match asked {
+                    Some(asked) => asked,
+                    None => return,
+                },
+            };
+
+            let subscribed = *shared.subscribed.borrow() == Some(true);
+            let receivers = if subscribed {
+                connection
+                    .command::<usize>("PUBLISH")
+                    .arg(&channel)
+                    .arg(asked.message)
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            if receivers.is_some() {
+                shared.log.scaling(|scaling| scaling.published(1));
+            }
+            inquiries.published(&asked.key, receivers);
         }
     }
 
@@ -437,7 +694,8 @@ mod redis {
             let channel = match &envelope {
                 Envelope::Message { channels, .. } => channels.first().map(String::as_str),
                 Envelope::Whisper { channel, .. } => Some(channel.as_str()),
-                Envelope::Terminate { .. } => None,
+                Envelope::Metrics { key, .. } | Envelope::MetricsRetrieved { key, .. } => Some(key.as_str()),
+                Envelope::Terminate { .. } | Envelope::Unsupported => None,
             };
             let mut hasher = std::hash::DefaultHasher::new();
             (envelope.app_id(), channel).hash(&mut hasher);
@@ -480,20 +738,21 @@ mod redis {
                 },
             };
             shared.log.scaling(metrics::Scaling::delivered);
-            if envelope.deliver(&app).is_err() {
-                dropped(&shared, Dropped::Invalid);
+            if let Err(reason) = envelope.receive(&app) {
+                dropped(&shared, reason);
             }
         }
     }
 
     /// Receives the messages published on `channel` for `workers` to deliver, and subscribes
-    /// again whenever the subscription's connection is lost, waiting longer between attempts up to
-    /// five seconds. The messages published in the meantime are lost.
+    /// again whenever the subscription's connection is lost or stops answering, waiting longer
+    /// between attempts up to five seconds. The messages published in the meantime are lost.
     async fn subscribe(
         shared: Arc<Shared>,
         client: Client,
         connect_timeout: Duration,
         channel: String,
+        heartbeat: Heartbeat,
         mut workers: Workers,
     ) {
         let mut shutdown = shared.shutdown.subscribe();
@@ -505,7 +764,7 @@ mod redis {
 
             loop {
                 match open(&client, connect_timeout, &channel).await {
-                    Ok(mut messages) => {
+                    Ok((mut pings, mut messages)) => {
                         let subscribed = tokio::time::Instant::now();
                         connected(&shared, true);
                         if std::mem::replace(&mut subscribed_before, true) {
@@ -513,15 +772,31 @@ mod redis {
                         }
                         tracing::info!(target: TARGET, channel, "Reverb subscribed to the scaling channel");
 
-                        while let Some(message) = messages.next().await {
-                            receive(&shared, &mut workers, message.get_payload_bytes());
-                        }
+                        let mut silent = std::pin::pin!(silent(&mut pings, heartbeat));
+                        let lost = loop {
+                            tokio::select! {
+                                message = messages.next() => match message {
+                                    Some(message) => receive(&shared, &mut workers, message.get_payload_bytes()),
+                                    None => break Lost::Closed,
+                                },
+                                lost = &mut silent => break lost,
+                            }
+                        };
 
                         connected(&shared, false);
-                        tracing::warn!(
-                            target: TARGET,
-                            "Reverb lost its subscription to the scaling channel, so it's subscribing again"
-                        );
+                        match lost {
+                            Lost::Closed => tracing::warn!(
+                                target: TARGET,
+                                "Reverb lost its subscription to the scaling channel, so it's subscribing again"
+                            ),
+                            Lost::Silent => {
+                                shared.log.scaling(metrics::Scaling::timed_out);
+                                tracing::warn!(
+                                    target: TARGET,
+                                    "Reverb's subscription to the scaling channel stopped answering, so it's subscribing again"
+                                );
+                            }
+                        }
                         explained = false;
                         if subscribed.elapsed() >= STABLE {
                             delay = FIRST_DELAY;
@@ -551,12 +826,25 @@ mod redis {
         }
     }
 
-    async fn open(client: &Client, timeout: Duration, channel: &str) -> RedisResult<PubSubStream> {
+    /// Pings Redis on the subscription's connection every `heartbeat.interval`, until the
+    /// connection fails or Redis takes longer than `heartbeat.timeout` to answer.
+    async fn silent(pings: &mut PubSubSink, heartbeat: Heartbeat) -> Lost {
+        loop {
+            tokio::time::sleep(heartbeat.interval).await;
+            match tokio::time::timeout(heartbeat.timeout, pings.ping::<::redis::Value>()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(_)) => return Lost::Closed,
+                Err(_) => return Lost::Silent,
+            }
+        }
+    }
+
+    async fn open(client: &Client, timeout: Duration, channel: &str) -> RedisResult<(PubSubSink, PubSubStream)> {
         let opening = async {
             let mut pubsub = client.get_async_pubsub().await?;
             pubsub.subscribe(channel).await?;
 
-            Ok(pubsub.into_on_message())
+            Ok(pubsub.split())
         };
 
         tokio::time::timeout(timeout, opening)
@@ -573,9 +861,12 @@ mod redis {
         shared.log.scaling(metrics::Scaling::received);
         match serde_json::from_slice::<Envelope>(message) {
             Err(_) => dropped(shared, Dropped::Invalid),
-            Ok(envelope) => match shared.app_by_id(envelope.app_id()) {
-                None => dropped(shared, Dropped::UnknownApp),
-                Some(app) => workers.route(shared, &app, envelope),
+            Ok(envelope) => match envelope.app_id() {
+                None => dropped(shared, Dropped::Unsupported),
+                Some(id) => match shared.app_by_id(id) {
+                    None => dropped(shared, Dropped::UnknownApp),
+                    Some(app) => workers.route(shared, &app, envelope),
+                },
             },
         }
     }
@@ -592,6 +883,7 @@ mod redis {
         use super::*;
         use crate::config::reverb::App as Settings;
         use crate::reverb::Log;
+        use crate::reverb::channel::Node;
         use crate::reverb::connection::Writers;
 
         fn message(channel: &str) -> Vec<u8> {
@@ -604,7 +896,11 @@ mod redis {
             let log = Log::default().measured();
             log.scaling(|scaling| scaling.connected(true));
             let shared = Shared {
-                apps: vec![Arc::new(App::new(Settings::new("app", "key", "secret"), log.clone()))],
+                apps: vec![Arc::new(App::new(
+                    Settings::new("app", "key", "secret"),
+                    Arc::new(Node::new()),
+                    log.clone(),
+                ))],
                 shutdown: watch::Sender::new(false),
                 writers: Arc::new(Writers::new(1, 0)),
                 log,
@@ -649,7 +945,11 @@ mod redis {
         async fn an_event_for_several_channels_goes_to_each_channels_task_on_its_own() {
             let log = Log::default();
             let shared = Shared {
-                apps: vec![Arc::new(App::new(Settings::new("app", "key", "secret"), log.clone()))],
+                apps: vec![Arc::new(App::new(
+                    Settings::new("app", "key", "secret"),
+                    Arc::new(Node::new()),
+                    log.clone(),
+                ))],
                 shutdown: watch::Sender::new(false),
                 writers: Arc::new(Writers::new(1, 0)),
                 log,

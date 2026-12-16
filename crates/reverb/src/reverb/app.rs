@@ -17,7 +17,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::{Map, Value, json};
 
-use super::channel::{Channel, Info, Kind, SocketId, Subscriber, vacant_info};
+use super::channel::{Channel, Info, Kind, Node, SocketId, Subscriber, vacant_info};
+use super::cluster::{Answer, Question};
 use super::connection::Outbox;
 use super::frame::{self, Frame, PusherError};
 use super::message::{ClientEvent, Subscription};
@@ -50,13 +51,16 @@ pub(super) struct App {
     /// Where the application's messages go for every server of a cluster to deliver, rather than
     /// straight to this server's connections. `None` unless the server scales.
     relay: Option<Relay>,
+    /// The server's socket IDs, which its applications share.
+    node: Arc<Node>,
     pub(super) log: Log,
 }
 
 impl App {
-    pub(super) fn new(settings: Settings, log: Log) -> Self {
+    pub(super) fn new(settings: Settings, node: Arc<Node>, log: Log) -> Self {
         Self {
             settings,
+            node,
             channels: Shards::new(),
             connections: AtomicUsize::new(0),
             subscribed: AtomicUsize::new(0),
@@ -91,7 +95,7 @@ impl App {
             return Err(PusherError::OverConnectionQuota);
         }
 
-        let id = SocketId::unique();
+        let id = self.node.socket_id();
         outbox.send(frame::connection_established(
             id.as_str(),
             self.settings.activity_timeout.as_secs(),
@@ -335,6 +339,41 @@ impl App {
     /// How many connections are subscribed to at least one channel.
     pub(super) fn subscribed_connections(&self) -> usize {
         self.subscribed.load(Ordering::Relaxed)
+    }
+
+    #[cfg(feature = "redis")]
+    pub(super) fn relay(&self) -> Option<&Relay> {
+        self.relay.as_ref()
+    }
+
+    /// What this server knows of what `question` asks, for the cluster to merge.
+    pub(super) fn answer(&self, question: &Question) -> Answer {
+        let mut answer = Answer::default();
+        match question {
+            Question::Connections => answer.connections = self.subscribed_connections(),
+            Question::Channels { filter, info } => self.channels.for_each(|name, channel| {
+                let channel = lock(channel);
+                if name.starts_with(filter.as_str()) && !channel.is_empty() {
+                    answer.channels.insert(name.clone(), channel.details(info));
+                }
+            }),
+            Question::Channel { names, info } => {
+                for name in names {
+                    if let Some(details) = self.with(name, |channel| channel.details(info)) {
+                        answer.channels.insert(name.clone(), details);
+                    }
+                }
+            }
+            Question::Unsupported => {}
+        }
+
+        answer
+    }
+
+    /// What the servers of the cluster know together of what `question` asks. `None` unless the
+    /// server scales, since it then knows everything itself.
+    pub(super) async fn ask(&self, question: Question) -> Option<Answer> {
+        Some(self.relay.as_ref()?.ask(self, question).await)
     }
 
     /// Closes every connection subscribed as the user `user_id`, on every server of a cluster.
@@ -596,7 +635,11 @@ mod tests {
 
     #[test]
     fn public_subscriptions_discard_untrusted_channel_data() {
-        let app = Arc::new(App::new(Settings::new("app", "key", "secret"), Log::default()));
+        let app = Arc::new(App::new(
+            Settings::new("app", "key", "secret"),
+            Arc::new(Node::new()),
+            Log::default(),
+        ));
         let (outbox, _inbox) = Outbox::new();
         let mut session = app.open(outbox).unwrap();
 
@@ -617,7 +660,11 @@ mod tests {
 
     #[test]
     fn unauthorized_presence_subscription_rejects_before_parsing_channel_data() {
-        let app = Arc::new(App::new(Settings::new("app", "key", "secret"), Log::default()));
+        let app = Arc::new(App::new(
+            Settings::new("app", "key", "secret"),
+            Arc::new(Node::new()),
+            Log::default(),
+        ));
         let (outbox, _inbox) = Outbox::new();
         let mut session = app.open(outbox).unwrap();
 
@@ -646,8 +693,16 @@ mod tests {
 
     #[test]
     fn a_member_who_rejoins_while_leaving_is_added_after_they_are_removed() {
-        let (relay, mut queued) = Relay::new();
-        let app = Arc::new(App::new(Settings::new("app", "key", "secret"), Log::default()).relayed(Some(relay)));
+        let (relay, queued) = Relay::new(std::time::Duration::ZERO);
+        let mut queued = queued.into_messages();
+        let app = Arc::new(
+            App::new(
+                Settings::new("app", "key", "secret"),
+                Arc::new(Node::new()),
+                Log::default(),
+            )
+            .relayed(Some(relay)),
+        );
         let member = r#"{"user_id":1}"#;
         let tab = || {
             let session = app.open(Outbox::new().0).unwrap();
@@ -701,7 +756,11 @@ mod tests {
 
     #[test]
     fn a_late_leave_from_an_emptied_channel_keeps_its_replacement() {
-        let app = Arc::new(App::new(Settings::new("app", "key", "secret"), Log::default()));
+        let app = Arc::new(App::new(
+            Settings::new("app", "key", "secret"),
+            Arc::new(Node::new()),
+            Log::default(),
+        ));
         let (outbox, _first_inbox) = Outbox::new();
         let mut first = app.open(outbox).unwrap();
         first.subscribe(subscription("orders")).unwrap();

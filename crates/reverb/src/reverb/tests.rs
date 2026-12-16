@@ -20,6 +20,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tower::ServiceExt;
 
 use super::app::App;
+use super::channel::Node;
 use super::connection::{OUTBOX_CAPACITY, WRITE_TIMEOUT, Writers};
 use super::scaling::{Redis, Relay};
 use super::{Log, Shared, TARGET, metrics, router};
@@ -77,10 +78,15 @@ impl Server {
             ..Reverb::default()
         };
         let log = Log::default().measured();
-        let scaling = scaling.map(|redis| (redis, Relay::new()));
+        let scaling = scaling.map(|redis| {
+            let relay = Relay::new(redis.timeout());
+            (redis, relay)
+        });
         let relay = scaling.as_ref().map(|(_, (relay, _))| relay.clone());
         let shared = Arc::new(Shared {
-            apps: vec![Arc::new(App::new(settings, log.clone()).relayed(relay))],
+            apps: vec![Arc::new(
+                App::new(settings, Arc::new(Node::new()), log.clone()).relayed(relay),
+            )],
             shutdown: tokio::sync::watch::Sender::new(false),
             writers: Arc::new(Writers::new(1, 0)),
             log: log.clone(),
@@ -335,6 +341,32 @@ async fn publishes_events_to_subscribers_except_the_sender() {
 
     let (status, body) = server.request("GET", "/apps/app/connections", None).await;
     assert_eq!((status, body), (StatusCode::OK, json!({ "connections": 2 })));
+}
+
+#[tokio::test]
+async fn each_server_hands_out_socket_ids_no_other_server_does() {
+    let (first, second) = (Server::start(|_| {}).await, Server::start(|_| {}).await);
+    let near = [first.browser().await, first.browser().await];
+    let far = [second.browser().await, second.browser().await];
+
+    let parts = |browser: &Browser| {
+        let (server, sequence) = browser.id.split_once('.').unwrap();
+        for digits in [server, sequence] {
+            assert!(
+                !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()),
+                "{}",
+                browser.id
+            );
+        }
+
+        (server.to_owned(), sequence.to_owned())
+    };
+    let ([near_first, near_second], [far_first, far_second]) = (near.each_ref().map(parts), far.each_ref().map(parts));
+    assert_eq!(near_first.0, near_second.0);
+    assert_eq!(far_first.0, far_second.0);
+    assert_ne!(near_first.0, far_first.0);
+    assert_ne!(near_first.1, near_second.1);
+    assert_ne!(far_first.1, far_second.1);
 }
 
 #[tokio::test]
@@ -922,7 +954,11 @@ async fn closes_the_connections_of_a_user_the_application_terminates() {
 
 #[test]
 fn counts_nothing_unless_it_serves_metrics() {
-    let app = Arc::new(App::new(Settings::new("app", "key", SECRET), Log::default()));
+    let app = Arc::new(App::new(
+        Settings::new("app", "key", SECRET),
+        Arc::new(Node::new()),
+        Log::default(),
+    ));
     let (outbox, _inbox) = super::connection::Outbox::new();
 
     drop(app.open(outbox).unwrap());

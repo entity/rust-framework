@@ -95,6 +95,9 @@ fn scaling_from_env(env: &Env) -> Option<Scaling> {
         .then(|| Scaling {
             connection: env.get("REVERB_SCALING_CONNECTION").unwrap_or_else(|| "default".into()),
             channel: env.get("REVERB_SCALING_CHANNEL").unwrap_or_else(|| "reverb".into()),
+            timeout: env
+                .get::<super::__Seconds>("REVERB_SCALING_TIMEOUT")
+                .map_or_else(|| Duration::from_secs(2).into(), |seconds| seconds.0.into()),
         })
 }
 
@@ -110,6 +113,10 @@ pub struct Scaling {
     /// The Redis channel the servers share, read from `REVERB_SCALING_CHANNEL`. The default is
     /// `reverb`. Servers that share a channel must serve the same applications.
     pub channel: String,
+    /// How long a server waits for the others to answer what the HTTP API asks about the cluster's
+    /// channels and connections, read from `REVERB_SCALING_TIMEOUT` in seconds. The default is 2
+    /// seconds. The API then reports what the servers that answered know.
+    pub timeout: ExactDuration,
 }
 
 fn apps_from_env(env: &Env) -> Option<Vec<App>> {
@@ -401,6 +408,7 @@ mod tests {
             Some(Scaling {
                 connection: "default".into(),
                 channel: "reverb".into(),
+                timeout: Duration::from_secs(2).into(),
             })
         );
         assert_eq!(
@@ -408,11 +416,13 @@ mod tests {
                 ("REVERB_SCALING_ENABLED", "true"),
                 ("REVERB_SCALING_CONNECTION", "realtime"),
                 ("REVERB_SCALING_CHANNEL", "reverb:production"),
+                ("REVERB_SCALING_TIMEOUT", "5"),
             ]))
             .scaling,
             Some(Scaling {
                 connection: "realtime".into(),
                 channel: "reverb:production".into(),
+                timeout: Duration::from_secs(5).into(),
             })
         );
     }

@@ -46,6 +46,11 @@ pub(super) struct Scaling {
     reconnects: AtomicU64,
     /// The received messages that wait to be delivered.
     backlog: AtomicU64,
+    /// The times the subscription's connection stopped answering.
+    timeouts: AtomicU64,
+    /// The questions the HTTP API asked the cluster, and those answered without every server.
+    questions: AtomicU64,
+    partial: AtomicU64,
     /// Whether the server is subscribed to the scaling channel. `None` when scaling is off.
     pub(super) connected: watch::Sender<Option<bool>>,
 }
@@ -55,6 +60,14 @@ impl Scaling {
     /// published.
     pub(super) fn failed(&self, messages: usize) {
         self.failed.fetch_add(messages as u64, Ordering::Relaxed);
+    }
+
+    /// Counts a question the HTTP API asked the cluster, and whether every server answered it.
+    pub(super) fn asked(&self, complete: bool) {
+        self.questions.fetch_add(1, Ordering::Relaxed);
+        if !complete {
+            self.partial.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -86,6 +99,11 @@ impl Scaling {
     /// Counts a subscription that replaces one the server lost.
     pub(super) fn reconnected(&self) {
         self.reconnects.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts a subscription whose connection stopped answering.
+    pub(super) fn timed_out(&self) {
+        self.timeouts.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(super) fn connected(&self, connected: bool) {
@@ -279,6 +297,27 @@ impl Scaling {
             "The times the server has subscribed to the scaling channel again after losing its subscription.",
             [(String::new(), load(&self.reconnects))],
         );
+        family(
+            text,
+            "reverb_scaling_subscription_timeouts_total",
+            "counter",
+            "The times the server's subscription to the scaling channel stopped answering.",
+            [(String::new(), load(&self.timeouts))],
+        );
+        family(
+            text,
+            "reverb_scaling_questions_total",
+            "counter",
+            "The questions the HTTP API has asked the cluster about its connections and channels.",
+            [(String::new(), load(&self.questions))],
+        );
+        family(
+            text,
+            "reverb_scaling_partial_answers_total",
+            "counter",
+            "The questions answered without every server of the cluster.",
+            [(String::new(), load(&self.partial))],
+        );
     }
 }
 
@@ -305,7 +344,7 @@ async fn report(State(metrics): State<Arc<Metrics>>) -> impl IntoResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reverb::channel::SocketId;
+    use crate::reverb::channel::Node;
 
     #[test]
     fn each_counted_value_is_counted_at_its_own_place() {
@@ -323,7 +362,7 @@ mod tests {
     #[test]
     fn counts_every_error_by_its_code() {
         let metrics = Metrics::default();
-        let socket = SocketId::unique();
+        let socket = Node::new().socket_id();
         for error in PusherError::ALL {
             metrics.count(&Activity::Failed { socket: &socket, error });
             metrics.count(&Activity::Refused { error });
@@ -340,7 +379,7 @@ mod tests {
     #[test]
     fn counts_every_close_by_its_reason() {
         let metrics = Metrics::default();
-        let socket = SocketId::unique();
+        let socket = Node::new().socket_id();
         for reason in Reason::ALL {
             metrics.count(&Activity::Opened { socket: &socket });
             metrics.count(&Activity::Closed {

@@ -1,18 +1,25 @@
 //! Servers that share their events over Redis, each with its own connections.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ::redis::aio::PubSubStream;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
 use futures_util::StreamExt as _;
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::sync::watch;
+use tower::ServiceExt as _;
 
 use super::{Browser, Log, SECRET, Server};
 use crate::config::redis::{ConnectionConfig, Redis as Connections};
 use crate::config::reverb::{App as Settings, ClientEvents, Reverb, Scaling};
+use crate::crypt::hmac;
 use crate::redis::RedisManager;
-use crate::reverb::scaling::Redis;
+use crate::reverb::scaling::{Heartbeat, Redis};
 
 /// The server for tests marked `#[ignore]`, such as `redis://127.0.0.1:6379`. They only publish on channels of
 /// their own.
@@ -29,11 +36,17 @@ fn channel() -> String {
 }
 
 fn scaling(url: &str, channel: &str) -> Redis {
+    waiting(url, channel, Duration::from_secs(2))
+}
+
+/// A connection whose server waits for the cluster's answers for at most `timeout`.
+fn waiting(url: &str, channel: &str, timeout: Duration) -> Redis {
     let mut connections = Connections::default();
     connections.add_connection("default", ConnectionConfig::new(url));
     let scaling = Scaling {
         connection: "default".into(),
         channel: channel.into(),
+        timeout: timeout.into(),
     };
 
     Redis::new(&RedisManager::new(&connections), &connections, &scaling).unwrap()
@@ -58,6 +71,39 @@ impl Server {
         .await
         .expect("the subscription changes within five seconds")
         .unwrap();
+    }
+
+    /// The response to a signed `GET` request with the query `params`.
+    async fn get(&self, path: &str, params: &[(&str, &str)]) -> (StatusCode, Value) {
+        let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        let mut query = BTreeMap::from([
+            ("auth_key".to_owned(), "key".to_owned()),
+            ("auth_timestamp".to_owned(), now.to_string()),
+            ("auth_version".to_owned(), "1.0".to_owned()),
+        ]);
+        query.extend(
+            params
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned())),
+        );
+        let canonical = query
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join("&");
+        query.insert(
+            "auth_signature".into(),
+            hmac::sign(SECRET.as_bytes(), [format!("GET\n{path}\n{canonical}")]),
+        );
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(&query)
+            .finish();
+        let request = Request::get(format!("{path}?{query}")).body(Body::empty()).unwrap();
+        let response = self.router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+
+        (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
     }
 
     /// The value of the server's metric `name`.
@@ -132,12 +178,21 @@ impl Wire {
     }
 }
 
-/// Forwards connections to the Redis server until it drops them, as a Redis outage does.
+/// Forwards connections to the Redis server until it drops them, as a Redis outage does, or
+/// stops forwarding them without closing them, as a network that silently drops packets does.
 struct Proxy {
     url: String,
-    connections: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
+    connections: Arc<Mutex<Vec<Forwarded>>>,
     refusing: Arc<AtomicBool>,
+    /// How many times a connection has sent Redis a `PING`.
+    pings: watch::Sender<usize>,
     accepting: tokio::task::JoinHandle<()>,
+}
+
+struct Forwarded {
+    forwarding: tokio::task::AbortHandle,
+    /// Becomes `true` once the connection forwards nothing more, and stays open.
+    silenced: watch::Sender<bool>,
 }
 
 impl Proxy {
@@ -145,20 +200,21 @@ impl Proxy {
         let upstream = redis().trim_start_matches("redis://").trim_end_matches('/').to_owned();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("redis://{}", listener.local_addr().unwrap());
-        let connections = Arc::<Mutex<Vec<tokio::task::AbortHandle>>>::default();
+        let connections = Arc::<Mutex<Vec<Forwarded>>>::default();
         let refusing = Arc::new(AtomicBool::new(false));
-        let (open, refused) = (Arc::clone(&connections), Arc::clone(&refusing));
+        let pings = watch::Sender::new(0);
+        let (open, refused, pinged) = (Arc::clone(&connections), Arc::clone(&refusing), pings.clone());
         let accepting = tokio::spawn(async move {
-            while let Ok((mut client, _)) = listener.accept().await {
+            while let Ok((client, _)) = listener.accept().await {
                 if refused.load(Ordering::SeqCst) {
                     continue;
                 }
-                let upstream = upstream.clone();
-                let forwarding = tokio::spawn(async move {
-                    let mut redis = tokio::net::TcpStream::connect(upstream).await.unwrap();
-                    let _ = tokio::io::copy_bidirectional(&mut client, &mut redis).await;
+                let silenced = watch::Sender::new(false);
+                let forwarding = tokio::spawn(forward(client, upstream.clone(), pinged.clone(), silenced.subscribe()));
+                open.lock().unwrap().push(Forwarded {
+                    forwarding: forwarding.abort_handle(),
+                    silenced,
                 });
-                open.lock().unwrap().push(forwarding.abort_handle());
             }
         });
 
@@ -166,6 +222,7 @@ impl Proxy {
             url,
             connections,
             refusing,
+            pings,
             accepting,
         }
     }
@@ -173,8 +230,60 @@ impl Proxy {
     fn drop_connections(&self, refuse: bool) {
         self.refusing.store(refuse, Ordering::SeqCst);
         for connection in self.connections.lock().unwrap().drain(..) {
-            connection.abort();
+            connection.forwarding.abort();
         }
+    }
+
+    /// Stops forwarding on the open connections, which stay open, and refuses new ones.
+    fn silence_connections(&self) {
+        self.refusing.store(true, Ordering::SeqCst);
+        for connection in self.connections.lock().unwrap().iter() {
+            connection.silenced.send_replace(true);
+        }
+    }
+
+    /// Waits until the connections have sent Redis `pings` more pings.
+    async fn pinged(&self, pings: usize) {
+        let mut sent = self.pings.subscribe();
+        let wanted = *sent.borrow() + pings;
+        tokio::time::timeout(Duration::from_secs(5), sent.wait_for(|sent| *sent >= wanted))
+            .await
+            .expect("the pings within five seconds")
+            .unwrap();
+    }
+}
+
+async fn forward(
+    client: tokio::net::TcpStream,
+    upstream: String,
+    pings: watch::Sender<usize>,
+    mut silenced: watch::Receiver<bool>,
+) {
+    let redis = tokio::net::TcpStream::connect(upstream).await.unwrap();
+    let ((mut from_client, mut to_client), (mut from_redis, mut to_redis)) = (client.into_split(), redis.into_split());
+    let commands = async {
+        let mut buffer = [0; 4096];
+        while let Ok(read @ 1..) = from_client.read(&mut buffer).await {
+            if buffer[..read]
+                .windows(4)
+                .any(|bytes| bytes.eq_ignore_ascii_case(b"PING"))
+            {
+                pings.send_modify(|pings| *pings += 1);
+            }
+            if to_redis.write_all(&buffer[..read]).await.is_err() {
+                break;
+            }
+        }
+    };
+
+    let silence = async {
+        let _ = silenced.wait_for(|silenced| *silenced).await;
+    };
+
+    tokio::select! {
+        () = commands => {}
+        _ = tokio::io::copy(&mut from_redis, &mut to_client) => {}
+        () = silence => std::future::pending::<()>().await,
     }
 }
 
@@ -442,7 +551,12 @@ async fn drops_messages_it_cant_use_and_counts_them() {
 
     let payload = r#"{"event":"OrderShipped","data":"{\"planted\":1}"}"#;
     wire.publish("not json").await;
+    // A later release's messages and questions are ignored, and counted apart from the messages that are wrong...
     wire.publish(r#"{"type":"resize","app_id":"app","payload":{}}"#).await;
+    wire.publish(r#"{"type":"metrics","app_id":"app","key":"1.1","payload":{"type":"servers","region":"eu"}}"#)
+        .await;
+    wire.publish(r#"{"type":"metrics_retrieved","app_id":"app","key":"nobody-asked","payload":{"connections":9}}"#)
+        .await;
     // An event without a name is found out by the task that delivers its channel's events...
     wire.publish(r#"{"type":"message","app_id":"app","channels":["orders"],"payload":{"data":"{}"}}"#)
         .await;
@@ -475,18 +589,28 @@ reverb_scaling_published_total 0
 reverb_scaling_publish_failures_total 0
 # HELP reverb_scaling_received_total The messages the server has received on the scaling channel.
 # TYPE reverb_scaling_received_total counter
-reverb_scaling_received_total 5
+reverb_scaling_received_total 7
 # HELP reverb_scaling_backlog The received messages that wait to be delivered to the server's connections.
 # TYPE reverb_scaling_backlog gauge
 reverb_scaling_backlog 0
 # HELP reverb_scaling_dropped_total The received messages the server ignored, by the reason it ignored them.
 # TYPE reverb_scaling_dropped_total counter
-reverb_scaling_dropped_total{reason=\"invalid\"} 3
+reverb_scaling_dropped_total{reason=\"invalid\"} 2
 reverb_scaling_dropped_total{reason=\"unknown_app\"} 1
+reverb_scaling_dropped_total{reason=\"unsupported\"} 2
 reverb_scaling_dropped_total{reason=\"overloaded\"} 0
 # HELP reverb_scaling_reconnects_total The times the server has subscribed to the scaling channel again after losing its subscription.
 # TYPE reverb_scaling_reconnects_total counter
 reverb_scaling_reconnects_total 0
+# HELP reverb_scaling_subscription_timeouts_total The times the server's subscription to the scaling channel stopped answering.
+# TYPE reverb_scaling_subscription_timeouts_total counter
+reverb_scaling_subscription_timeouts_total 0
+# HELP reverb_scaling_questions_total The questions the HTTP API has asked the cluster about its connections and channels.
+# TYPE reverb_scaling_questions_total counter
+reverb_scaling_questions_total 0
+# HELP reverb_scaling_partial_answers_total The questions answered without every server of the cluster.
+# TYPE reverb_scaling_partial_answers_total counter
+reverb_scaling_partial_answers_total 0
 "
         ),
         "{metrics}"
@@ -497,8 +621,11 @@ reverb_scaling_reconnects_total 0
         .map(|line| line["fields"]["reason"].clone())
         .collect();
     dropped.sort_by_key(Value::to_string);
-    assert_eq!(dropped, ["invalid", "invalid", "invalid", "unknown_app"]);
-    for planted in ["planted", "other-app", "not json"] {
+    assert_eq!(
+        dropped,
+        ["invalid", "invalid", "unknown_app", "unsupported", "unsupported"]
+    );
+    for planted in ["planted", "other-app", "not json", "nobody-asked"] {
         assert!(!lines.text().contains(planted), "`{planted}` is logged");
     }
 }
@@ -649,4 +776,339 @@ async fn an_application_event_named_as_a_client_event_is_a_published_event() {
     assert_eq!(sender.receive().await["event"], "Last");
     assert_eq!(second.metric("reverb_events_published_total").await, 2);
     assert_eq!(second.metric("reverb_client_events_total").await, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_REDIS_URL pointing to a disposable Redis server"]
+async fn the_http_api_reports_the_connections_and_channels_of_every_server() {
+    let channel = channel();
+    let (first, second) = (
+        Server::node(&redis(), &channel).await,
+        Server::node(&redis(), &channel).await,
+    );
+    let member = |id: u64| Some(json!({ "user_id": id }));
+    let _near = [
+        first.subscriber("orders", None).await,
+        first.subscriber("presence-room", member(1)).await,
+        first.subscriber("presence-room", member(2)).await,
+    ];
+    let mut far = second.subscriber("cache-prices", None).await;
+    assert_eq!(far.receive().await["event"], "pusher:cache_miss");
+    let _far = [
+        second.subscriber("orders", None).await,
+        second.subscriber("orders", None).await,
+        // A user who is connected to both servers is one user...
+        second.subscriber("presence-room", member(2)).await,
+        second
+            .subscriber("presence-room", Some(json!({ "user_id": "3" })))
+            .await,
+        second.subscriber("private-far", None).await,
+    ];
+    let _idle = first.browser().await;
+
+    for server in [&first, &second] {
+        assert_eq!(
+            server.get("/apps/app/connections", &[]).await,
+            (StatusCode::OK, json!({ "connections": 9 }))
+        );
+        assert_eq!(
+            server
+                .get("/apps/app/channels", &[("info", "user_count,subscription_count")])
+                .await,
+            (
+                StatusCode::OK,
+                json!({ "channels": {
+                    "cache-prices": { "subscription_count": 1 },
+                    "orders": { "subscription_count": 3 },
+                    "presence-room": { "user_count": 3 },
+                    "private-far": { "subscription_count": 1 },
+                } })
+            )
+        );
+        assert_eq!(
+            server
+                .get(
+                    "/apps/app/channels",
+                    &[("filter_by_prefix", "pr"), ("info", "user_count")]
+                )
+                .await
+                .1,
+            json!({ "channels": { "presence-room": { "user_count": 3 }, "private-far": {} } })
+        );
+        assert_eq!(
+            server
+                .get(
+                    "/apps/app/channels/orders",
+                    &[("info", "subscription_count,user_count")]
+                )
+                .await
+                .1,
+            json!({ "occupied": true, "subscription_count": 3 })
+        );
+        assert_eq!(
+            server
+                .get(
+                    "/apps/app/channels/presence-room",
+                    &[("info", "subscription_count,user_count")]
+                )
+                .await
+                .1,
+            json!({ "occupied": true, "user_count": 3 })
+        );
+        assert_eq!(
+            server.get("/apps/app/channels/private-far", &[]).await.1,
+            json!({ "occupied": true })
+        );
+        assert_eq!(
+            server.get("/apps/app/channels/nobody-listens", &[]).await.1,
+            json!({ "occupied": false })
+        );
+
+        let (status, mut users) = server.get("/apps/app/channels/presence-room/users", &[]).await;
+        users["users"]
+            .as_array_mut()
+            .unwrap()
+            .sort_by_key(|user| user["id"].to_string());
+        assert_eq!(
+            (status, users),
+            (
+                StatusCode::OK,
+                json!({ "users": [{ "id": "3" }, { "id": 1 }, { "id": 2 }] })
+            )
+        );
+        assert_eq!(
+            server.get("/apps/app/channels/private-far/users", &[]).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            server.get("/apps/app/channels/presence-nobody/users", &[]).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    // Publishing reports the channels of every server too, and a cache channel's event from the server that has it...
+    let mut priced = event("Priced", "cache-prices");
+    priced["info"] = json!("subscription_count");
+    assert_eq!(
+        first.publish(priced).await,
+        (
+            StatusCode::OK,
+            json!({ "channels": { "cache-prices": { "subscription_count": 1 } } })
+        )
+    );
+    assert_eq!(far.receive().await["event"], "Priced");
+    let mut shipped = event("OrderShipped", "orders");
+    shipped["info"] = json!("subscription_count,user_count");
+    let mut joined = event("Joined", "presence-room");
+    joined["info"] = json!("user_count");
+    let batch = json!({ "batch": [shipped, event("OrderPaid", "nobody-listens"), joined] });
+    assert_eq!(
+        first.request("POST", "/apps/app/batch_events", Some(batch)).await,
+        (
+            StatusCode::OK,
+            json!({ "batch": [{ "subscription_count": 3 }, {}, { "user_count": 3 }] })
+        )
+    );
+    assert_eq!(
+        first
+            .get("/apps/app/channels/cache-prices", &[("info", "cache")])
+            .await
+            .1,
+        json!({ "occupied": true, "cache": { "event": "Priced", "data": "{}", "channel": "cache-prices" } })
+    );
+
+    assert_eq!(first.metric("reverb_scaling_questions_total").await, 13);
+    assert_eq!(second.metric("reverb_scaling_questions_total").await, 10);
+    for server in [&first, &second] {
+        assert_eq!(server.metric("reverb_scaling_partial_answers_total").await, 0);
+        assert_eq!(
+            server.metric("reverb_scaling_dropped_total{reason=\"invalid\"}").await,
+            0
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_REDIS_URL pointing to a disposable Redis server"]
+async fn asks_in_plain_json_and_reports_what_arrived_when_a_subscriber_never_answers() {
+    let (lines, _guard) = super::Lines::capture();
+    let channel = channel();
+    // The wire subscribes to the channel as a server does, and never answers...
+    let mut wire = Wire::open(&channel).await;
+    let asking = Server::scaled(|_| {}, Some(waiting(&redis(), &channel, Duration::from_millis(300)))).await;
+    asking.subscribed(true).await;
+    let other = Server::node(&redis(), &channel).await;
+    let _near = asking.subscriber("orders", None).await;
+    let _far = [
+        other.subscriber("orders", None).await,
+        other.subscriber("presence-room", Some(json!({ "user_id": 1 }))).await,
+    ];
+
+    assert_eq!(
+        asking
+            .get("/apps/app/channels", &[("info", "user_count,subscription_count")])
+            .await,
+        (
+            StatusCode::OK,
+            json!({ "channels": {
+                "orders": { "subscription_count": 2 },
+                "presence-room": { "user_count": 1 },
+            } })
+        )
+    );
+
+    // The other server's member also joins on the wire, before or after the question...
+    let mut exchanged = Vec::new();
+    while exchanged.len() < 2 {
+        let message = wire.next().await;
+        assert!(!message.contains(SECRET), "{message}");
+        let message: Value = serde_json::from_str(&message).unwrap();
+        if message["type"] != "message" {
+            exchanged.push(message);
+        }
+    }
+    let key = exchanged[0]["key"].as_str().unwrap().to_owned();
+    assert_eq!(
+        exchanged[0],
+        json!({
+            "type": "metrics",
+            "app_id": "app",
+            "key": key,
+            "payload": { "type": "channels", "filter": "", "info": ["user_count", "subscription_count"] },
+        })
+    );
+    // The server that asked starts from its own answer, so only the other server publishes one...
+    assert_eq!(
+        exchanged[1],
+        json!({
+            "type": "metrics_retrieved",
+            "app_id": "app",
+            "key": key,
+            "payload": { "channels": {
+                "orders": { "subscriptions": 1 },
+                "presence-room": { "subscriptions": 1, "users": [1] },
+            } },
+        })
+    );
+
+    assert_eq!(asking.metric("reverb_scaling_questions_total").await, 1);
+    assert_eq!(asking.metric("reverb_scaling_partial_answers_total").await, 1);
+    let partial = lines.logged("Scaling question answered in part");
+    assert_eq!(partial.len(), 1, "{partial:?}");
+    assert_eq!(
+        (&partial[0]["fields"]["answered"], &partial[0]["fields"]["expected"]),
+        (&json!(2), &json!(3))
+    );
+    // The server that answers every subscriber's question isn't waiting on anyone...
+    drop(wire);
+    assert_eq!(other.metric("reverb_scaling_partial_answers_total").await, 0);
+}
+
+#[tokio::test]
+async fn a_server_that_cant_reach_redis_reports_its_own_channels_as_a_server_that_doesnt_scale() {
+    let scaled = Server::scaled(|_| {}, Some(scaling("redis://127.0.0.1:1", "reverb"))).await;
+    let alone = Server::start(|_| {}).await;
+    let mut browsers = Vec::new();
+    for server in [&scaled, &alone] {
+        browsers.push(server.subscriber("orders", None).await);
+        browsers.push(server.subscriber("cache-prices", None).await);
+        browsers.push(server.subscriber("presence-room", Some(json!({ "user_id": 1 }))).await);
+        browsers.push(server.subscriber("presence-room", Some(json!({ "user_id": 1 }))).await);
+        browsers.push(
+            server
+                .subscriber("presence-room", Some(json!({ "user_id": "2" })))
+                .await,
+        );
+        browsers.push(server.subscriber("presence-room", None).await);
+        let mut priced = event("Priced", "cache-prices");
+        priced["info"] = json!("subscription_count,cache");
+        server.publish(priced).await;
+    }
+
+    let info = ("info", "occupied,user_count,subscription_count,cache");
+    let requests: [(&str, &[(&str, &str)]); 9] = [
+        ("/apps/app/connections", &[]),
+        ("/apps/app/channels", &[]),
+        ("/apps/app/channels", &[info]),
+        ("/apps/app/channels", &[info, ("filter_by_prefix", "presence-")]),
+        ("/apps/app/channels/orders", &[info]),
+        ("/apps/app/channels/presence-room", &[info]),
+        ("/apps/app/channels/cache-prices", &[info]),
+        ("/apps/app/channels/nobody-listens", &[info]),
+        ("/apps/app/channels/presence-room/users", &[]),
+    ];
+    for (path, params) in requests {
+        let answered = scaled.get(path, params).await;
+        assert_eq!(answered.0, StatusCode::OK, "{path}");
+        assert_eq!(answered, alone.get(path, params).await, "{path}");
+    }
+    for path in [
+        "/apps/app/channels/orders/users",
+        "/apps/app/channels/presence-nobody/users",
+    ] {
+        assert_eq!(scaled.get(path, &[]).await, alone.get(path, &[]).await, "{path}");
+    }
+    let mut shipped = event("OrderShipped", "orders");
+    shipped["info"] = json!("subscription_count,user_count");
+    let batch = json!({ "batch": [shipped, event("OrderPaid", "orders")] });
+    assert_eq!(
+        scaled.publish(shipped.clone()).await,
+        alone.publish(shipped.clone()).await
+    );
+    assert_eq!(
+        scaled
+            .request("POST", "/apps/app/batch_events", Some(batch.clone()))
+            .await,
+        alone.request("POST", "/apps/app/batch_events", Some(batch)).await
+    );
+
+    // The server answers without waiting for servers it can't ask, and counts each answer as partial...
+    assert_eq!(scaled.metric("reverb_scaling_questions_total").await, 14);
+    assert_eq!(scaled.metric("reverb_scaling_partial_answers_total").await, 14);
+}
+
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_REDIS_URL pointing to a disposable Redis server"]
+async fn a_subscription_that_stops_answering_is_replaced() {
+    let (lines, _guard) = super::Lines::capture();
+    let channel = channel();
+    let proxy = Proxy::start().await;
+    let mut redis = scaling(&proxy.url, &channel);
+    redis.heartbeat = Heartbeat {
+        interval: Duration::from_millis(20),
+        timeout: Duration::from_millis(500),
+    };
+    let cut_off = Server::scaled(|_| {}, Some(redis)).await;
+    cut_off.subscribed(true).await;
+    let other = Server::node(&self::redis(), &channel).await;
+    let mut near = cut_off.subscriber("orders", None).await;
+
+    // While Redis answers the server's pings, the subscription stays...
+    proxy.pinged(3).await;
+    assert_eq!(cut_off.metric("reverb_scaling_subscription_timeouts_total").await, 0);
+    assert_eq!(cut_off.metric("reverb_scaling_connected").await, 1);
+
+    proxy.silence_connections();
+    cut_off.subscribed(false).await;
+    cut_off.publish(event("DuringTheOutage", "orders")).await;
+    assert_eq!(near.receive().await["event"], "DuringTheOutage");
+
+    proxy.drop_connections(false);
+    cut_off.subscribed(true).await;
+    other.publish(event("FromTheOther", "orders")).await;
+    assert_eq!(near.receive().await["event"], "FromTheOther");
+
+    assert_eq!(cut_off.metric("reverb_scaling_subscription_timeouts_total").await, 1);
+    assert_eq!(cut_off.metric("reverb_scaling_reconnects_total").await, 1);
+    assert_eq!(
+        lines
+            .logged("Reverb's subscription to the scaling channel stopped answering, so it's subscribing again")
+            .len(),
+        1
+    );
+    assert!(
+        lines
+            .logged("Reverb lost its subscription to the scaling channel, so it's subscribing again")
+            .is_empty()
+    );
 }
