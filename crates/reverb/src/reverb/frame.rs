@@ -103,10 +103,12 @@ pub(crate) enum PusherError {
     ClientEventsDisabled,
     /// The connection sent more messages than its rate limit allows.
     RateLimited,
+    /// The connection missed a presence member who joined or left, so it has to connect again.
+    OutOfSync,
 }
 
 impl PusherError {
-    pub(super) const ALL: [Self; 9] = [
+    pub(super) const ALL: [Self; 10] = [
         Self::UnknownApplication,
         Self::OverConnectionQuota,
         Self::Unauthorized,
@@ -116,6 +118,7 @@ impl PusherError {
         Self::PongNotReceived,
         Self::ClientEventsDisabled,
         Self::RateLimited,
+        Self::OutOfSync,
     ];
 
     pub(crate) fn code(self) -> u16 {
@@ -123,7 +126,7 @@ impl PusherError {
             Self::UnknownApplication => 4001,
             Self::OverConnectionQuota => 4004,
             Self::Unauthorized | Self::OriginNotAllowed | Self::NotAMember => 4009,
-            Self::InvalidMessage => 4200,
+            Self::InvalidMessage | Self::OutOfSync => 4200,
             Self::PongNotReceived => 4201,
             Self::ClientEventsDisabled | Self::RateLimited => 4301,
         }
@@ -140,6 +143,7 @@ impl PusherError {
             Self::PongNotReceived => "Pong reply not received in time",
             Self::ClientEventsDisabled => "The app does not have client messaging enabled.",
             Self::RateLimited => "Rate limit exceeded",
+            Self::OutOfSync => "Channel members out of sync",
         }
     }
 

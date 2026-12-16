@@ -888,6 +888,7 @@ reverb_connections_closed_total{reason=\"slow\"} 0
 reverb_connections_closed_total{reason=\"rate_limited\"} 0
 reverb_connections_closed_total{reason=\"pruned\"} 0
 reverb_connections_closed_total{reason=\"write_timeout\"} 0
+reverb_connections_closed_total{reason=\"out_of_sync\"} 0
 # HELP reverb_messages_received_total The messages connections have sent the server.
 # TYPE reverb_messages_received_total counter
 reverb_messages_received_total 4

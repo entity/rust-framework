@@ -336,6 +336,20 @@ impl Channel {
         }
     }
 
+    /// Tells each subscriber to connect again, and asks its connection to close. Returns the
+    /// connections it asked.
+    #[cfg(feature = "redis")]
+    pub(super) fn desync(&mut self) -> Vec<SocketId> {
+        let error = frame::PusherError::OutOfSync.frame();
+        for subscriber in self.subscribers.values_mut() {
+            // The error goes straight to the connection, ahead of what a waiting subscriber holds back...
+            subscriber.outbox.send(error.clone());
+            subscriber.outbox.desync();
+        }
+
+        self.subscribers.keys().cloned().collect()
+    }
+
     /// Each member, by their first connection's subscription.
     fn members(&self) -> impl Iterator<Item = (&str, &Subscriber)> {
         self.members

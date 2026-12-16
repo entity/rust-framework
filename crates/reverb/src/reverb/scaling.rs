@@ -13,7 +13,10 @@
 //! it goes straight to the server's own connections.
 //!
 //! A server that receives messages faster than it delivers them drops the ones it has no room
-//! for, as it would during an outage, instead of keeping them all in memory.
+//! for, as it would during an outage, instead of keeping them all in memory. It never drops a
+//! request to close a user's connections, which it handles as it receives it. When it has to drop
+//! a presence channel's `member_added` or `member_removed`, it closes the channel's connections
+//! for them to connect again, rather than leave them with a member list that's wrong.
 //!
 //! The servers also ask each other what the HTTP API reports about the [cluster](super::cluster):
 //! a server publishes a question, and every server publishes its answer.
@@ -379,6 +382,33 @@ impl Relay {
         resolved.answer
     }
 
+    /// Asks every server of the cluster to close the connections of the user `user_id`, and waits
+    /// until Redis has the request, rather than queue it behind the server's events. Returns
+    /// whether Redis took it. The request may be repeated, since it closes what's open.
+    pub(super) async fn terminate(&self, app: &App, user_id: &str) -> bool {
+        let message = frame::json(&Stamped {
+            envelope: &Envelope::terminate(app, user_id),
+            node: app.node(),
+            sequence: None,
+        });
+        #[cfg(feature = "redis")]
+        let published = self.state.publish(&message).await;
+        #[cfg(not(feature = "redis"))]
+        let published = {
+            let _ = message;
+            false
+        };
+        #[cfg(feature = "redis")]
+        if published {
+            app.log.scaling(|scaling| scaling.published(1));
+        }
+        if !published {
+            app.log.scaling(|scaling| scaling.failed(1));
+        }
+
+        published
+    }
+
     /// Queues `envelope` for every server, without waiting, so a caller may hold a channel's lock
     /// to queue the channel's messages in the order it changed the channel. Gives the message
     /// back when the queue is full, for the caller to [deliver](Refused::deliver) once it holds
@@ -446,13 +476,13 @@ mod redis {
     use futures_util::StreamExt as _;
     use tokio::sync::mpsc;
 
-    use super::{Asked, Dropped, Envelope, Queued, Stamped};
+    use super::{Asked, Dropped, Envelope, Malformed, Queued, Stamped};
     use crate::config::redis::{Redis as Connections, Source};
     use crate::config::reverb::Scaling;
     use crate::redis::{Connection, RedisManager};
     use crate::reverb::app::App;
     use crate::reverb::cluster::Inquiries;
-    use crate::reverb::state::{Store, Timing};
+    use crate::reverb::state::{State, Store, Timing};
     use crate::reverb::{Shared, TARGET, frame, metrics};
 
     /// How many messages the server publishes in one round trip.
@@ -641,12 +671,12 @@ mod redis {
                 self.channel.clone(),
                 queued.messages,
                 Arc::clone(&echoes),
-                store,
+                Arc::clone(&store),
             ));
             tokio::spawn(ask(
                 Arc::clone(shared),
-                self.connection,
-                self.channel.clone(),
+                Arc::clone(&queued.state),
+                Arc::clone(&store),
                 queued.questions,
                 queued.inquiries,
             ));
@@ -761,13 +791,18 @@ mod redis {
         }
     }
 
-    /// Publishes each question on `channel`, apart from the cluster's messages so a question
-    /// never waits behind them, and records how many subscribers Redis says received it. While
-    /// the server isn't subscribed it couldn't receive the answers, so it doesn't ask.
+    /// Publishes each question, apart from the cluster's messages so a question never waits
+    /// behind them, and records how many answers to wait for. While the server isn't subscribed
+    /// it couldn't receive the answers, so it doesn't ask.
+    ///
+    /// Redis says how many subscribers received the question, but some of them never answer: a
+    /// server that crashed without closing its connection, a subscription the server itself
+    /// replaced, or a tool that listens in. So a server that shares the cluster's state waits for
+    /// no more answers than the cluster has servers whose deadline hasn't passed.
     async fn ask(
         shared: Arc<Shared>,
-        connection: Connection,
-        channel: String,
+        state: Arc<State>,
+        store: Arc<Store>,
         mut questions: mpsc::Receiver<Asked>,
         inquiries: Arc<Inquiries>,
     ) {
@@ -784,12 +819,7 @@ mod redis {
 
             let subscribed = *shared.subscribed.borrow() == Some(true);
             let receivers = if subscribed {
-                connection
-                    .command::<usize>("PUBLISH")
-                    .arg(&channel)
-                    .arg(asked.message)
-                    .await
-                    .ok()
+                store.ask(&asked.message, state.is_sharing()).await
             } else {
                 None
             };
@@ -800,15 +830,67 @@ mod redis {
         }
     }
 
-    /// A received message, for the application it names.
-    type Received = (Arc<App>, Envelope);
+    /// A received message for a task to deliver.
+    enum Received {
+        Whole(Envelope),
+        /// An event for several channels, for one of them. The tasks of its channels share the
+        /// event, and each copies what it delivers.
+        Part {
+            event: Arc<Envelope>,
+            channel: usize,
+        },
+    }
+
+    impl Received {
+        /// The message, and what its task is chosen by: its channel, or its question's key.
+        fn place(&self) -> (&Envelope, Option<&str>) {
+            match self {
+                Self::Part { event, channel } => match &**event {
+                    Envelope::Message { channels, .. } => (event, channels.get(*channel).map(String::as_str)),
+                    _ => (event, None),
+                },
+                Self::Whole(envelope) => {
+                    let place = match envelope {
+                        Envelope::Message { channels, .. } => channels.first().map(String::as_str),
+                        Envelope::Whisper { channel, .. } => Some(channel.as_str()),
+                        Envelope::Metrics { key, .. } | Envelope::MetricsRetrieved { key, .. } => Some(key.as_str()),
+                        Envelope::Terminate { .. } | Envelope::Unsupported => None,
+                    };
+
+                    (envelope, place)
+                }
+            }
+        }
+
+        /// Delivers the message to this server's connections to `app`.
+        fn deliver(self, app: &App) -> Result<(), Dropped> {
+            match self {
+                Self::Whole(envelope) => envelope.receive(app),
+                Self::Part { event, channel } => match &*event {
+                    Envelope::Message {
+                        channels,
+                        payload,
+                        socket_id,
+                        ..
+                    } => app
+                        .deliver(
+                            channels.get(channel..=channel).unwrap_or_default(),
+                            payload.clone(),
+                            socket_id.as_deref(),
+                        )
+                        .map_err(|Malformed| Dropped::Invalid),
+                    _ => Ok(()),
+                },
+            }
+        }
+    }
 
     /// The tasks that deliver the messages the server receives. Each channel's messages go to one
     /// task, which keeps their order, and each task has room for a bounded number of them.
     struct Workers {
-        queues: Vec<mpsc::Sender<Received>>,
-        /// Whether the server is dropping messages, since a task had no room for one.
-        overloaded: bool,
+        queues: Vec<mpsc::Sender<(Arc<App>, Received)>>,
+        /// Whether each task had no room for a message, and hasn't caught up since.
+        overloaded: Vec<bool>,
     }
 
     impl Workers {
@@ -816,7 +898,7 @@ mod redis {
         /// messages.
         fn start(shared: &Arc<Shared>, backlog: usize) -> Self {
             let cpus = std::thread::available_parallelism().map_or(4, usize::from);
-            let queues = (0..(cpus / 2).clamp(1, MAX_WORKERS))
+            let queues: Vec<_> = (0..(cpus / 2).clamp(1, MAX_WORKERS))
                 .map(|_| {
                     let (queue, received) = mpsc::channel(backlog);
                     tokio::spawn(deliver(Arc::clone(shared), received));
@@ -826,59 +908,77 @@ mod redis {
                 .collect();
 
             Self {
+                overloaded: vec![false; queues.len()],
                 queues,
-                overloaded: false,
             }
+        }
+
+        /// Whether the server is dropping messages, since a task has no room for them.
+        fn is_overloaded(&self) -> bool {
+            self.overloaded.contains(&true)
         }
 
         /// Hands a message to the task of its channel, or drops it when that task has no room. An
-        /// event for several channels goes to the task of each.
+        /// event for several channels goes to the task of each, and is read once for all of them.
         fn route(&mut self, shared: &Shared, app: &Arc<App>, envelope: Envelope) {
             match envelope {
                 Envelope::Message {
-                    app_id,
-                    channels,
-                    payload,
-                    socket_id,
+                    ref channels,
+                    ref payload,
+                    ..
                 } if channels.len() > 1 => {
-                    for channel in channels {
-                        let message = Envelope::Message {
-                            app_id: app_id.clone(),
-                            channels: vec![channel],
-                            payload: payload.clone(),
-                            socket_id: socket_id.clone(),
+                    if !matches!(payload.get("event"), Some(serde_json::Value::String(_))) {
+                        return dropped(shared, Dropped::Invalid);
+                    }
+                    let parts = channels.len();
+                    let event = Arc::new(envelope);
+                    for channel in 0..parts {
+                        let part = Received::Part {
+                            event: Arc::clone(&event),
+                            channel,
                         };
-                        self.hand(shared, app, message);
+                        self.hand(shared, app, part);
                     }
                 }
-                envelope => self.hand(shared, app, envelope),
+                envelope => self.hand(shared, app, Received::Whole(envelope)),
             }
         }
 
-        fn hand(&mut self, shared: &Shared, app: &Arc<App>, envelope: Envelope) {
-            let channel = match &envelope {
-                Envelope::Message { channels, .. } => channels.first().map(String::as_str),
-                Envelope::Whisper { channel, .. } => Some(channel.as_str()),
-                Envelope::Metrics { key, .. } | Envelope::MetricsRetrieved { key, .. } => Some(key.as_str()),
-                Envelope::Terminate { .. } | Envelope::Unsupported => None,
-            };
+        fn hand(&mut self, shared: &Shared, app: &Arc<App>, received: Received) {
+            let (envelope, place) = received.place();
             let mut hasher = std::hash::DefaultHasher::new();
-            (envelope.app_id(), channel).hash(&mut hasher);
-            let queue = &self.queues[(hasher.finish() % self.queues.len() as u64) as usize];
+            (envelope.app_id(), place).hash(&mut hasher);
+            let task = (hasher.finish() % self.queues.len() as u64) as usize;
+            let queue = &self.queues[task];
 
             shared.log.scaling(metrics::Scaling::waiting);
-            match queue.try_send((Arc::clone(app), envelope)) {
+            match queue.try_send((Arc::clone(app), received)) {
                 Ok(()) => {
-                    // The server has caught up once a task that had no room is half empty again...
-                    if self.overloaded && queue.capacity() >= queue.max_capacity() / 2 {
-                        self.overloaded = false;
-                        tracing::info!(target: TARGET, "Reverb is keeping up with the scaling channel again");
+                    // A task that had no room has caught up once it's half empty again, and the server once...
+                    // every task has...
+                    if self.overloaded[task] && queue.capacity() >= queue.max_capacity() / 2 {
+                        self.overloaded[task] = false;
+                        if !self.is_overloaded() {
+                            tracing::info!(target: TARGET, "Reverb is keeping up with the scaling channel again");
+                        }
                     }
                 }
-                Err(_) => {
+                Err(refused) => {
                     shared.log.scaling(metrics::Scaling::delivered);
                     shared.log.scaling(|scaling| scaling.dropped(Dropped::Overloaded));
-                    if !std::mem::replace(&mut self.overloaded, true) {
+                    let (_, received) = refused.into_inner();
+                    // Without the member who joined or left, the channel's subscribers would keep a wrong list...
+                    if let (Envelope::Message { payload, .. }, Some(channel)) = received.place()
+                        && payload
+                            .get("event")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|event| event.starts_with("pusher_internal:member_"))
+                    {
+                        app.desync(channel);
+                    }
+                    let overloaded = self.is_overloaded();
+                    self.overloaded[task] = true;
+                    if !overloaded {
                         tracing::warn!(
                             target: TARGET,
                             "Reverb receives events faster than it delivers them, so it's dropping some"
@@ -891,11 +991,11 @@ mod redis {
 
     /// Delivers the messages `received` to this server's connections, in order, until the server
     /// stops.
-    async fn deliver(shared: Arc<Shared>, mut received: mpsc::Receiver<Received>) {
+    async fn deliver(shared: Arc<Shared>, mut received: mpsc::Receiver<(Arc<App>, Received)>) {
         let mut shutdown = shared.shutdown.subscribe();
 
         loop {
-            let (app, envelope) = tokio::select! {
+            let (app, message) = tokio::select! {
                 _ = shutdown.wait_for(|stopped| *stopped) => return,
                 received = received.recv() => match received {
                     Some(received) => received,
@@ -903,7 +1003,7 @@ mod redis {
                 },
             };
             shared.log.scaling(metrics::Scaling::delivered);
-            if let Err(reason) = envelope.receive(&app) {
+            if let Err(reason) = message.deliver(&app) {
                 dropped(&shared, reason);
             }
         }
@@ -1025,12 +1125,33 @@ mod redis {
     /// takes each one at once and does no more with it here than read it. Anyone who can publish
     /// on the channel can send one, so a message the server can't use is counted and logged
     /// without its contents, and otherwise ignored.
+    ///
+    /// Every server receives every answer to every question. An answer may list a channel's
+    /// users, so the server reads no more of one than its key, unless it's waiting for it.
+    ///
+    /// A request to close a user's connections is carried out here, where no full queue can drop
+    /// it.
     fn receive(shared: &Shared, workers: &mut Workers, echoes: &Echoes, message: &[u8]) {
+        /// How every answer the servers publish starts.
+        const ANSWER: &[u8] = br#"{"type":"metrics_retrieved","#;
+        #[derive(serde::Deserialize)]
+        struct Keyed<'a> {
+            #[serde(borrow)]
+            key: std::borrow::Cow<'a, str>,
+        }
+
         shared.log.scaling(metrics::Scaling::received);
         if let Some(sequence) = echoes.sequence_of(message)
             && !echoes.returned(sequence)
         {
             return dropped(shared, Dropped::Duplicate);
+        }
+        // The applications of a server ask through one relay...
+        if message.starts_with(ANSWER)
+            && let Some(relay) = shared.apps.first().and_then(|app| app.relay())
+            && serde_json::from_slice::<Keyed<'_>>(message).is_ok_and(|answer| !relay.inquiries.is_open(&answer.key))
+        {
+            return;
         }
         match serde_json::from_slice::<Envelope>(message) {
             Err(_) => dropped(shared, Dropped::Invalid),
@@ -1038,6 +1159,9 @@ mod redis {
                 None => dropped(shared, Dropped::Unsupported),
                 Some(id) => match shared.app_by_id(id) {
                     None => dropped(shared, Dropped::UnknownApp),
+                    Some(app) if matches!(envelope, Envelope::Terminate { .. }) => {
+                        let _ = envelope.receive(&app);
+                    }
                     Some(app) => workers.route(shared, &app, envelope),
                 },
             },
@@ -1086,13 +1210,16 @@ mod redis {
             let (queue, mut waiting) = mpsc::channel(4);
             let mut workers = Workers {
                 queues: vec![queue],
-                overloaded: false,
+                overloaded: vec![false],
+            };
+            let receive = |workers: &mut Workers, message: &[u8]| {
+                super::receive(&shared, workers, &echoes, message);
             };
 
             for _ in 0..6 {
-                receive(&shared, &mut workers, &echoes, &message("orders"));
+                receive(&mut workers, &message("orders"));
             }
-            assert!(workers.overloaded);
+            assert!(workers.is_overloaded());
             assert!(metrics().contains("\nreverb_scaling_backlog 4\n"), "{}", metrics());
             assert!(
                 metrics().contains("\nreverb_scaling_dropped_total{reason=\"overloaded\"} 2\n"),
@@ -1102,13 +1229,13 @@ mod redis {
 
             // The server stays overloaded until half of its room is free again...
             waiting.recv().await.unwrap();
-            receive(&shared, &mut workers, &echoes, &message("orders"));
-            assert!(workers.overloaded);
+            receive(&mut workers, &message("orders"));
+            assert!(workers.is_overloaded());
             for _ in 0..3 {
                 waiting.recv().await.unwrap();
             }
-            receive(&shared, &mut workers, &echoes, &message("orders"));
-            assert!(!workers.overloaded);
+            receive(&mut workers, &message("orders"));
+            assert!(!workers.is_overloaded());
             assert!(
                 metrics().contains("\nreverb_scaling_dropped_total{reason=\"overloaded\"} 2\n"),
                 "{}",
@@ -1179,22 +1306,121 @@ mod redis {
             let (queue, mut waiting) = mpsc::channel(4);
             let mut workers = Workers {
                 queues: vec![queue],
-                overloaded: false,
+                overloaded: vec![false],
             };
 
             let event = br#"{"type":"message","app_id":"app","channels":["orders","news"],"payload":{"event":"Sent","data":"{}"},"socket_id":"1.2"}"#;
             receive(&shared, &mut workers, &echoes, event);
 
-            for channel in ["orders", "news"] {
-                let (_, envelope) = waiting.try_recv().unwrap();
-                assert_eq!(
-                    frame::json(&envelope),
-                    format!(
-                        r#"{{"type":"message","app_id":"app","channels":["{channel}"],"payload":{{"event":"Sent","data":"{{}}"}},"socket_id":"1.2"}}"#
-                    )
+            // The tasks share the event as it was read...
+            let mut shared_event = None;
+            for name in ["orders", "news"] {
+                let (_, Received::Part { event, channel }) = waiting.try_recv().unwrap() else {
+                    panic!("expected a part of the event");
+                };
+                let Envelope::Message { channels, .. } = &*event else {
+                    panic!("expected an event");
+                };
+                assert_eq!(channels[channel], name);
+                assert!(
+                    shared_event
+                        .replace(Arc::clone(&event))
+                        .is_none_or(|other| Arc::ptr_eq(&other, &event))
                 );
             }
             assert!(waiting.try_recv().is_err());
+
+            // An event without a name is no event for any of its channels, and is counted once...
+            let log = Log::default().measured();
+            log.scaling(|scaling| scaling.connected(true));
+            let shared = Shared { log, ..shared };
+            let nameless = br#"{"type":"message","app_id":"app","channels":["orders","news"],"payload":{"data":"{}"}}"#;
+            receive(&shared, &mut workers, &echoes, nameless);
+            assert!(waiting.try_recv().is_err());
+            let metrics = shared.log.metrics.as_ref().unwrap().render();
+            assert!(
+                metrics.contains("\nreverb_scaling_dropped_total{reason=\"invalid\"} 1\n"),
+                "{metrics}"
+            );
+        }
+
+        #[tokio::test]
+        async fn closes_a_users_connections_and_skips_other_servers_answers_without_a_task() {
+            let (relay, _queued) = crate::reverb::scaling::Relay::new(Duration::ZERO);
+            let app = Arc::new(
+                App::new(
+                    Settings::new("app", "key", "secret"),
+                    Arc::new(Node::new()),
+                    Log::default(),
+                )
+                .relayed(Some(relay)),
+            );
+            let shared = Shared {
+                apps: vec![Arc::clone(&app)],
+                shutdown: watch::Sender::new(false),
+                writers: Arc::new(Writers::new(1, 0)),
+                log: Log::default(),
+                subscribed: watch::Sender::new(None),
+                node: Arc::new(Node::new()),
+            };
+            let echoes = Echoes::new(shared.node.id());
+            // The one task has no room, as when the server has fallen behind...
+            let (queue, mut waiting) = mpsc::channel(1);
+            queue
+                .try_send((Arc::clone(&app), Received::Whole(Envelope::Unsupported)))
+                .unwrap();
+            waiting.try_recv().unwrap();
+            let mut workers = Workers {
+                queues: vec![queue],
+                overloaded: vec![false],
+            };
+
+            let (outbox, _inbox) = crate::reverb::connection::Outbox::new();
+            let mut session = app.open(outbox.clone()).unwrap();
+            let member = r#"{"user_id":7}"#;
+            let signature = crate::crypt::hmac::sign(b"secret", [session.id().as_str(), ":presence-room:", member]);
+            session
+                .subscribe(crate::reverb::message::Subscription {
+                    channel: "presence-room".to_owned(),
+                    auth: Some(format!("key:{signature}")),
+                    channel_data: Some(member.to_owned()),
+                })
+                .unwrap();
+            let closing = outbox.closing();
+            let mut closing = std::pin::pin!(closing);
+            assert!(futures_util::FutureExt::now_or_never(closing.as_mut()).is_none());
+
+            // Another server's answer is neither read past its key nor handed to a task...
+            let answer = br#"{"type":"metrics_retrieved","app_id":"app","key":"nobody-here","payload":{"channels":7},"node":1,"sequence":1}"#;
+            receive(&shared, &mut workers, &echoes, answer);
+            assert!(waiting.try_recv().is_err());
+
+            let terminate = br#"{"type":"terminate","app_id":"app","payload":{"user_id":"7"},"node":1}"#;
+            receive(&shared, &mut workers, &echoes, terminate);
+            assert!(waiting.try_recv().is_err());
+            closing.await;
+
+            // A member the server has no room to announce leaves the channel's connections to connect again...
+            let (outbox, mut inbox) = crate::reverb::connection::Outbox::new();
+            let mut session = app.open(outbox.clone()).unwrap();
+            session
+                .subscribe(crate::reverb::message::Subscription {
+                    channel: "orders".to_owned(),
+                    auth: None,
+                    channel_data: None,
+                })
+                .unwrap();
+            while inbox.try_recv().is_ok() {}
+            workers.queues[0]
+                .try_send((Arc::clone(&app), Received::Whole(Envelope::Unsupported)))
+                .unwrap();
+            let joined = br#"{"type":"message","app_id":"app","channels":["orders"],"payload":{"event":"pusher_internal:member_added","data":"{}"}}"#;
+            receive(&shared, &mut workers, &echoes, joined);
+            assert_eq!(
+                inbox.try_recv().unwrap().as_str(),
+                crate::reverb::frame::PusherError::OutOfSync.frame().as_str()
+            );
+            outbox.closing().await;
         }
     }
 }

@@ -443,6 +443,19 @@ if redis.call('ZREM', KEYS[1], ARGV[1]) == 0 then return -1 end
 return 0
 ";
 
+    /// Publishes a question, and returns how many answers to wait for: as many as the subscribers
+    /// that received it, but no more than the servers whose deadline hasn't passed.
+    ///
+    /// `KEYS`: the servers' deadlines. `ARGV`: the scaling channel, the question.
+    const ASK: &str = r"
+local receivers = redis.call('PUBLISH', ARGV[1], ARGV[2])
+local time = redis.call('TIME')
+local now = time[1] * 1000 + math.floor(time[2] / 1000)
+local servers = redis.call('ZCOUNT', KEYS[1], '(' .. now, '+inf')
+if servers < receivers then return servers end
+return receivers
+";
+
     fn script(body: &str) -> String {
         format!("{MEMBERS}{body}")
     }
@@ -523,6 +536,42 @@ return 0
 
         fn nodes(&self) -> String {
             format!("{}nodes", self.prefix)
+        }
+
+        /// Publishes the question `message`, and returns how many answers to wait for: the
+        /// subscribers that received it, or the servers that are alive when there are fewer of
+        /// them and this server is `sharing`, so it's one of them. `None` when the publish fails.
+        pub(in crate::reverb) async fn ask(&self, message: &str, sharing: bool) -> Option<usize> {
+            let asking = async {
+                if sharing {
+                    self.connection
+                        .eval::<usize>(ASK)
+                        .key(self.nodes())
+                        .arg(&self.channel)
+                        .arg(message)
+                        .await
+                } else {
+                    self.connection
+                        .command::<usize>("PUBLISH")
+                        .arg(&self.channel)
+                        .arg(message)
+                        .await
+                }
+            };
+
+            tokio::time::timeout(PATIENCE, asking).await.ok()?.ok()
+        }
+
+        /// Publishes `message` on the scaling channel now, ahead of the messages that wait to be
+        /// published. Returns whether Redis took it.
+        async fn publish(&self, message: &str) -> bool {
+            let publishing = self
+                .connection
+                .command::<usize>("PUBLISH")
+                .arg(&self.channel)
+                .arg(message);
+
+            matches!(tokio::time::timeout(PATIENCE, publishing).await, Ok(Ok(_)))
         }
 
         /// Adds to `pipeline` the commands that remember `envelope`'s event as the latest of each
@@ -820,6 +869,14 @@ return 0
                     target: TARGET,
                     "Reverb can't share its presence members, cache channels, and connection count, so it keeps its own"
                 );
+            }
+        }
+
+        /// Publishes `message` for every server now. Returns whether Redis took it.
+        pub(in crate::reverb) async fn publish(&self, message: &str) -> bool {
+            match self.store.get() {
+                Some(store) => store.publish(message).await,
+                None => false,
             }
         }
 

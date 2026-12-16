@@ -422,7 +422,7 @@ mod tests {
         }
 
         let rendered = metrics.render();
-        for (code, errors) in [(4001, 2), (4004, 2), (4009, 6), (4200, 2), (4201, 2), (4301, 4)] {
+        for (code, errors) in [(4001, 2), (4004, 2), (4009, 6), (4200, 4), (4201, 2), (4301, 4)] {
             let line = format!("reverb_errors_total{{code=\"{code}\"}} {errors}\n");
             assert!(rendered.contains(&line), "{rendered}");
         }

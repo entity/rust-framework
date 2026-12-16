@@ -603,9 +603,10 @@ async fn publishes_plain_json_that_names_the_application_without_its_secret() {
             3
         )
     );
+    // A request to close a user's connections doesn't wait its turn among the server's messages, so it has no place...
     assert_eq!(
         terminated,
-        stamped(r#"{"type":"terminate","app_id":"app","payload":{"user_id":"7"}}"#, 4)
+        format!(r#"{{"type":"terminate","app_id":"app","payload":{{"user_id":"7"}},"node":{node}}}"#)
     );
     for message in published.iter().chain([&terminated]) {
         assert!(!message.contains(SECRET), "{message}");
@@ -737,9 +738,11 @@ async fn a_server_that_cant_reach_redis_delivers_to_its_own_connections() {
         "{metrics}"
     );
 
-    server
+    // The user's connections close on this server, and the application hears that the others couldn't be asked...
+    let (status, _) = server
         .request("POST", "/apps/app/users/2/terminate_connections", None)
         .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     second.closed().await;
 }
 
@@ -1015,13 +1018,28 @@ async fn the_http_api_reports_the_connections_and_channels_of_every_server() {
 
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_REDIS_URL pointing to a disposable Redis server"]
-async fn asks_in_plain_json_and_reports_what_arrived_when_a_subscriber_never_answers() {
+async fn asks_in_plain_json_and_reports_what_arrived_when_a_server_never_answers() {
     let (lines, _guard) = super::Lines::capture();
     let channel = channel();
-    // The wire subscribes to the channel as a server does, and never answers...
+    // The wire subscribes to the channel as a server does, keeps a deadline as a server does, and never answers...
     let mut wire = Wire::open(&channel).await;
+    let silent = |command: &str| {
+        let mut command = ::redis::cmd(command);
+        command.arg(format!("{channel}:nodes"));
+        if command
+            .args_iter()
+            .next()
+            .is_some_and(|name| matches!(name, ::redis::Arg::Simple(b"ZADD")))
+        {
+            command.arg(u64::MAX / 2);
+        }
+        command.arg("1");
+
+        command
+    };
+    let _: i64 = silent("ZADD").query_async(&mut wire.publisher).await.unwrap();
     let asking = Server::scaled(|_| {}, Some(waiting(&redis(), &channel, Duration::from_secs(2)))).await;
-    asking.subscribed(true).await;
+    asking.sharing(true).await;
     let other = Server::node(&redis(), &channel).await;
     let _near = asking.subscriber("orders", None).await;
     let _far = [
@@ -1089,9 +1107,19 @@ async fn asks_in_plain_json_and_reports_what_arrived_when_a_subscriber_never_ans
         (&partial[0]["fields"]["answered"], &partial[0]["fields"]["expected"]),
         (&json!(2), &json!(3))
     );
-    // The server that answers every subscriber's question isn't waiting on anyone...
-    drop(wire);
     assert_eq!(other.metric("reverb_scaling_partial_answers_total").await, 0);
+
+    // Once its deadline is gone, the server that never answers is no server anyone waits for, though it still
+    // listens...
+    let _: i64 = silent("ZREM").query_async(&mut wire.publisher).await.unwrap();
+    let answered = asking.get("/apps/app/connections", &[]);
+    let answered = tokio::time::timeout(Duration::from_secs(1), answered).await;
+    assert_eq!(
+        answered.expect("an answer without waiting for the listener"),
+        (StatusCode::OK, json!({ "connections": 3 }))
+    );
+    assert_eq!(asking.metric("reverb_scaling_questions_total").await, 2);
+    assert_eq!(asking.metric("reverb_scaling_partial_answers_total").await, 1);
 }
 
 #[tokio::test]

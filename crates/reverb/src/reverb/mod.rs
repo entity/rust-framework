@@ -273,10 +273,12 @@ enum Reason {
     Pruned,
     /// A write to the connection took too long.
     WriteTimeout,
+    /// The connection missed a presence member who joined or left, so it has to connect again.
+    OutOfSync,
 }
 
 impl Reason {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Client,
         Self::Stopped,
         Self::Terminated,
@@ -284,6 +286,7 @@ impl Reason {
         Self::RateLimited,
         Self::Pruned,
         Self::WriteTimeout,
+        Self::OutOfSync,
     ];
 
     fn as_str(self) -> &'static str {
@@ -295,6 +298,7 @@ impl Reason {
             Self::RateLimited => "rate_limited",
             Self::Pruned => "pruned",
             Self::WriteTimeout => "write_timeout",
+            Self::OutOfSync => "out_of_sync",
         }
     }
 

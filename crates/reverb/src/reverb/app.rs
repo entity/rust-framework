@@ -218,44 +218,44 @@ impl App {
     }
 
     /// Answers the subscription of `socket`, which just joined `channel`, with what this server
-    /// knows of the channel, and tells the other members when it `joins` as a new one. Returns the
-    /// message that tells them, when the cluster's queue had no room for it.
+    /// knows of the channel, and tells the other members when it joins as a new one, with the
+    /// `member` message. Returns that message when the cluster's queue had no room for it.
     fn welcome(
         &self,
         channel: &mut Channel,
         name: &str,
         socket: &SocketId,
         outbox: &Outbox,
-        joins: bool,
+        member: Option<Joining>,
     ) -> Option<Refused> {
         outbox.send(frame::subscription_succeeded(name, &channel.subscription_data()));
         if let Some(replay) = channel.replay(name) {
             outbox.send(replay);
         }
-        if !joins {
-            return None;
-        }
 
-        let data = channel.data_of(socket)?;
-        match &self.relay {
+        match member? {
             // Queued before the lock lets the member leave again, so the two stay in order...
-            Some(relay) => {
-                let member = Envelope::event(
-                    self,
-                    "pusher_internal:member_added",
-                    &data,
-                    &[name.to_owned()],
-                    Some(socket.as_str()),
-                );
-
-                relay.queue(self, member)
-            }
-            None => {
-                let member = frame::event("pusher_internal:member_added", &data, name);
+            Joining::Relayed(member) => self.relay.as_ref()?.queue(self, member),
+            Joining::Local(member) => {
                 channel.broadcast(&member, Some(socket.as_str()));
 
                 None
             }
+        }
+    }
+
+    /// What tells a presence channel's other members that the member with the `channel_data`
+    /// `data` joined through `socket`.
+    fn joining(&self, name: &str, socket: &SocketId, data: &str) -> Joining {
+        match &self.relay {
+            Some(_) => Joining::Relayed(Envelope::event(
+                self,
+                "pusher_internal:member_added",
+                data,
+                &[name.to_owned()],
+                Some(socket.as_str()),
+            )),
+            None => Joining::Local(frame::event("pusher_internal:member_added", data, name)),
         }
     }
 
@@ -286,7 +286,14 @@ impl App {
                     outbox.send(replay);
                 }
             }
-            None => refused = self.welcome(&mut locked, name, socket, &outbox, waiting.joins),
+            None => {
+                let member = waiting
+                    .joins
+                    .then(|| locked.data_of(socket))
+                    .flatten()
+                    .map(|data| self.joining(name, socket, &data));
+                refused = self.welcome(&mut locked, name, socket, &outbox, member);
+            }
         }
         for frame in waiting.frames {
             outbox.send(frame);
@@ -536,10 +543,25 @@ impl App {
     }
 
     /// Closes every connection subscribed as the user `user_id`, on every server of a cluster.
-    pub(super) fn terminate_user(&self, user_id: &str) {
+    /// Returns whether every server was asked to. This server's connections close either way,
+    /// and once more when the request comes back from the cluster, which finds none left.
+    pub(super) async fn terminate_user(&self, user_id: &str) -> bool {
+        self.close_user(user_id);
         match &self.relay {
-            Some(relay) => relay.send(self, Envelope::terminate(self, user_id)),
-            None => self.close_user(user_id),
+            Some(relay) => relay.terminate(self, user_id).await,
+            None => true,
+        }
+    }
+
+    /// Closes the connections subscribed to `channel` for them to connect again, since they
+    /// missed a member who joined or left.
+    #[cfg(feature = "redis")]
+    pub(super) fn desync(&self, channel: &str) {
+        for socket in self.with(channel, |channel| channel.desync()).unwrap_or_default() {
+            self.log.record(Activity::Failed {
+                socket: &socket,
+                error: PusherError::OutOfSync,
+            });
         }
     }
 
@@ -565,6 +587,14 @@ pub(super) struct Session {
     channels: HashMap<String, Membership>,
     /// Why the connection closes, which is the browser's doing unless the server says otherwise.
     closing: Option<Reason>,
+}
+
+/// What tells a presence channel's other members that a member joined.
+enum Joining {
+    /// A message for this server's connections.
+    Local(Frame),
+    /// A message for every server of a cluster to deliver.
+    Relayed(Envelope),
 }
 
 /// A connection's subscription to a channel, which keeps the channel open.
@@ -660,10 +690,15 @@ impl Session {
                 channel
             }
             None => {
+                // Encode what the other members receive before taking the channel's lock...
+                let member =
+                    (kind == Kind::Presence).then(|| self.app.joining(&name, &self.id, &frame::json(&subscriber.data)));
                 let mut refused = None;
                 let channel = self.app.enter(&name, |channel| {
                     let joins = channel.subscribe(self.id.clone(), subscriber);
-                    refused = self.app.welcome(channel, &name, &self.id, &self.outbox, joins);
+                    refused = self
+                        .app
+                        .welcome(channel, &name, &self.id, &self.outbox, member.filter(|_| joins));
                 });
                 if let Some(refused) = refused {
                     refused.deliver(&self.app);

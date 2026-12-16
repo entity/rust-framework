@@ -307,10 +307,18 @@ pub(super) async fn connections(signed: Signed) -> Response {
 
 /// `POST /apps/{app}/users/{user}/terminate_connections`: closes every connection of a presence
 /// member.
+///
+/// A server that scales answers `503` when it couldn't ask the other servers, after closing its
+/// own connections, so the application may ask again.
 pub(super) async fn terminate_user(Path((_, user)): Path<(String, String)>, signed: Signed) -> Response {
-    signed.app.terminate_user(&user);
-
-    Json(json!({})).into_response()
+    if signed.app.terminate_user(&user).await {
+        Json(json!({})).into_response()
+    } else {
+        failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The user's connections on the other servers couldn't be closed.",
+        )
+    }
 }
 
 /// `GET /up`: answers as long as the server runs.

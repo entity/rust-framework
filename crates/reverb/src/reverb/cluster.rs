@@ -223,7 +223,16 @@ impl Inquiries {
         true
     }
 
-    /// Records how many subscribers received the question `key`, or `None` when it couldn't be
+    /// Whether this server is waiting on the question `key`.
+    #[cfg_attr(
+        not(any(feature = "redis", test)),
+        expect(dead_code, reason = "only a server with a Redis connection hears the others")
+    )]
+    pub(super) fn is_open(&self, key: &str) -> bool {
+        self.lock().contains_key(key)
+    }
+
+    /// Records how many answers the question `key` waits for, or `None` when it couldn't be
     /// published.
     pub(super) fn published(&self, key: &str, receivers: Option<usize>) {
         if let Some(open) = self.lock().get_mut(key) {

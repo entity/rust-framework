@@ -221,13 +221,13 @@ With scaling on, the servers share:
 
 - Events your application publishes, through any server's HTTP API, including the `socket_id` that keeps an event from its sender.
 - [Client events](#client-events), such as whispers.
-- Requests to terminate a user's connections, which close that user's connections on every server.
+- Requests to terminate a user's connections, which close that user's connections on every server. The server that receives the request closes its own connections first and publishes the request to the others straight away, ahead of its queued events. If it can't publish it, it answers `503` instead of `200`, so your application knows the user may still be connected to another server and can send the request again.
 - What the [HTTP API](#cluster-wide-http-api) reports about channels and connections, which any server answers for the whole cluster.
 - The [members of presence channels](#shared-state), so a new subscriber receives the members on every server, and a user who is connected to several servers joins and leaves once.
 - The [latest event of each cache channel](#cache-channels-across-servers), which a new subscriber receives whichever server it connects to.
 - The `REVERB_APP_MAX_CONNECTIONS` [limit](#the-connection-limit-across-servers), which counts the application's connections on all servers.
 
-The events that one server publishes on a channel arrive in the order it published them, on every server. Events on different channels, and events published through different servers, arrive in no particular order. A presence channel's `member_added` and `member_removed` messages arrive on every server in the order the members joined and left, whichever servers they're connected to.
+The events that one server publishes on a channel arrive in the order it published them, on every server. Events on different channels, and events published through different servers, arrive in no particular order. A presence channel's `member_added` and `member_removed` messages arrive on every server in the order the members joined and left, whichever servers they're connected to. When a user's only connection closes while another one opens, subscribers may receive `member_removed` followed by `member_added` for that user. They aren't left without the user, since the two messages arrive in that order.
 
 A server queues what it publishes, and publishes the queue in the background. When the queue is full, or a publish fails, the events concerned go straight to that server's own connections, where they can arrive ahead of events that are still waiting in the queue. A server that stops doesn't publish what's still in its queue, so the other servers miss those events.
 
@@ -285,7 +285,14 @@ The limit is approximate. A server works with a total that's up to five seconds 
 <a name="when-a-server-falls-behind"></a>
 #### When a server falls behind
 
-Each server delivers what it receives from Redis on a few background tasks, one per channel at a time, and keeps a bounded backlog for them. A server that receives events faster than it can deliver them drops the events it has no room for, as it would during a Redis outage, rather than using more and more memory. It logs a warning when it starts dropping and a message when it has caught up, counts the dropped events under `reverb_scaling_dropped_total{reason="overloaded"}`, and reports its backlog in `reverb_scaling_backlog`.
+Each server delivers what it receives from Redis on a few background tasks, one per channel at a time, and keeps a bounded backlog for them. A server that receives events faster than it can deliver them drops the events it has no room for, as it would during a Redis outage, rather than using more and more memory. It logs a warning when it starts dropping and a message once every task has caught up, counts the dropped events under `reverb_scaling_dropped_total{reason="overloaded"}`, and reports its backlog in `reverb_scaling_backlog`.
+
+Two kinds of message are treated differently, because losing them would leave something wrong rather than something missing:
+
+- A request to terminate a user's connections is never dropped. The server carries it out as it reads it from Redis, without queueing it.
+- When the server has to drop a presence channel's `member_added` or `member_removed`, its subscribers to that channel would keep a member list that's wrong. The server sends each of them a `pusher:error` with code `4200` and closes their connections with the reason `out_of_sync`. Pusher clients reconnect at once on that code and subscribe again, which gives them the current list.
+
+The backlog that's bounded is Reverb's own. Before it, the Redis client library keeps every message it has read from the socket until Reverb takes it, and that buffer has no limit. Reverb takes each message immediately and does almost nothing with it at that point, so the buffer only grows if a server is starved of CPU altogether. Watch `reverb_scaling_received_total` against `reverb_scaling_published_total` on the other servers if you suspect that.
 
 <a name="cluster-wide-http-api"></a>
 #### Cluster-wide HTTP API
@@ -300,11 +307,11 @@ With scaling on, the HTTP API's read endpoints describe the whole cluster, which
 | `GET /apps/{id}/channels/{channel}/users` | Each presence member once, even when they're connected to several servers. |
 | `POST /apps/{id}/events` and `batch_events` | The same merged attributes for the channels an event's `info` asks about. |
 
-The server that receives the request publishes a question on the scaling channel, and every server publishes its answer there. Redis tells the asking server how many subscribers received the question, and the request is answered as soon as that many answers have arrived, which normally takes a few milliseconds.
+The server that receives the request publishes a question on the scaling channel, and every server publishes its answer there. Redis tells the asking server how many subscribers received the question. Not all of them are servers that will answer: a server that crashed can stay subscribed until Redis notices its connection is dead, which takes minutes, and a tool such as `redis-cli` may be listening. So the asking server waits for as many answers as there are subscribers, but for no more than the number of servers whose [deadline](#shared-state) hasn't passed. The request is answered as soon as that many answers have arrived, which normally takes a few milliseconds.
 
 A cache channel's `cache` is the event Redis holds for it, so every server reports the same one. As on a single server, the API reports `cache` only for a channel that has a subscriber. While the server that receives the request [can't read the shared state](#when-redis-is-unavailable), it reports the event of whichever server answers first with one.
 
-If a subscriber doesn't answer within `REVERB_SCALING_TIMEOUT`, the request is answered with what the other servers reported instead of failing. That happens when a server is stopping or overloaded, when something other than a Reverb server subscribes to the scaling channel, or during a rolling deploy from a release that doesn't know the question. Reverb counts these in `reverb_scaling_partial_answers_total` and logs `Scaling question answered in part` at the `debug` level. While a server isn't subscribed to the scaling channel it can't hear the others, so it answers at once with its own channels and connections, and counts that as a partial answer too.
+If a subscriber doesn't answer within `REVERB_SCALING_TIMEOUT`, the request is answered with what the other servers reported instead of failing. That happens when a server is stopping or overloaded, in the seconds after a server crashes and before its deadline passes, or during a rolling deploy from a release that doesn't know the question. A server from a release that keeps no deadline isn't waited for, so while such servers are still running, an answer can leave them out without being counted as partial. A server that isn't [sharing state](#when-redis-is-unavailable) itself waits for every subscriber, as it can't tell which are alive. Reverb counts these in `reverb_scaling_partial_answers_total` and logs `Scaling question answered in part` at the `debug` level. While a server isn't subscribed to the scaling channel it can't hear the others, so it answers at once with its own channels and connections, and counts that as a partial answer too.
 
 #### Rolling deploys
 
@@ -466,6 +473,7 @@ A closed connection's `reason` is one of the following:
 | `rate_limited` | The connection went over a [rate limit](#rate-limiting) that closes connections. |
 | `pruned` | The connection didn't answer Reverb's ping. |
 | `write_timeout` | A write to the connection took longer than ten seconds. |
+| `out_of_sync` | A [scaling](#when-a-server-falls-behind) server had to drop a presence member's join or leave, so it closed the channel's connections for them to connect again. |
 
 Log entries never include an event's data, a presence member's details, a channel authorization signature, or your application's secret.
 
