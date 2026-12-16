@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{FromRequest, FromRequestParts, Path, Request};
+use axum::extract::{FromRequest, FromRequestParts, Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use indexmap::IndexMap;
@@ -324,8 +324,13 @@ pub(super) async fn terminate_user(Path((_, user)): Path<(String, String)>, sign
     }
 }
 
-/// `GET /up`: answers as long as the server runs.
-pub(super) async fn health() -> Response {
+/// `GET /up`: answers `200` until the server is told to stop, and `503` from then on, so a load
+/// balancer stops sending it connections and requests before the server refuses them.
+pub(super) async fn health(State(shared): State<Arc<Shared>>) -> Response {
+    if shared.stopping.load(std::sync::atomic::Ordering::Relaxed) {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "health": "STOPPING" }))).into_response();
+    }
+
     Json(json!({ "health": "OK" })).into_response()
 }
 

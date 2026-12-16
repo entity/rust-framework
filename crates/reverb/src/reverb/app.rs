@@ -199,12 +199,16 @@ impl App {
                     user: user_key(user),
                     id: frame::json(user),
                 });
-                if !state.is_leaving() || departed.is_some() {
+                // A server that's stopping keeps the connections the cluster knows where they are until it...
+                // leaves, so only the cluster can say whether this one has to be announced now...
+                let held = state.is_leaving();
+                if !held || departed.is_some() {
                     let _ = state.queue(Op::Leave {
                         app: self.settings.id.clone(),
                         channel: name.to_owned(),
                         socket: socket.clone(),
                         departed,
+                        held,
                     });
                 }
 
@@ -586,22 +590,39 @@ impl App {
     /// from the cluster, once the channel's task gets to it.
     #[cfg(feature = "redis")]
     pub(super) fn members_missed(&self, channel: &str) {
+        // Every server hears of every channel's members, and most have no subscriber on most channels...
+        if !self.holds_presence(channel) {
+            return;
+        }
         match self.sharing() {
             Some(state) => state.repair(&self.settings.id, channel, super::state::Repair::REFRESH),
-            None => {
-                self.refresh(channel, None);
-            }
+            None => self.resend(channel, None),
         }
     }
 
-    /// Sends the subscribers of the presence channel `channel` the member list `roster` again,
-    /// or the one this server keeps without one. Returns how many subscribers it sent the list.
+    /// Whether `channel` is a presence channel with a subscriber on this server.
     #[cfg(feature = "redis")]
-    pub(super) fn refresh(&self, channel: &str, roster: Option<&str>) -> usize {
-        let listed = self.settings.max_listed_members;
+    pub(super) fn holds_presence(&self, channel: &str) -> bool {
+        self.with(channel, |subscribed| subscribed.kind == Kind::Presence)
+            .unwrap_or(false)
+    }
 
-        self.with(channel, |subscribed| subscribed.refresh(channel, roster, listed))
-            .unwrap_or(0)
+    /// Sends the subscribers of the presence channel `channel` the member list `roster` again,
+    /// or the one this server keeps without one, and reports that it did.
+    #[cfg(feature = "redis")]
+    pub(super) fn resend(&self, channel: &str, roster: Option<&str>) {
+        let listed = self.settings.max_listed_members;
+        let subscribers = self
+            .with(channel, |subscribed| subscribed.refresh(channel, roster, listed))
+            .unwrap_or(0);
+        self.log.scaling(|scaling| scaling.refreshed());
+        tracing::debug!(
+            target: super::TARGET,
+            app = self.settings.id,
+            channel,
+            subscribers,
+            "Channel members sent again"
+        );
     }
 
     /// The cache channels with subscribers.
@@ -852,31 +873,28 @@ impl Session {
             mut message,
         } = event;
         let membership = self.channels.get(&name);
-        if self.app.settings.client_events == ClientEvents::None {
-            return Err(PusherError::ClientEventsDisabled);
-        }
+        let members_only = match self.app.settings.client_events {
+            ClientEvents::None => return Err(PusherError::ClientEventsDisabled),
+            ClientEvents::All => false,
+            ClientEvents::Members => true,
+        };
         // Anyone may subscribe to a public channel, so nobody may send its subscribers events, as on Pusher,...
         // unless the application accepts that...
         if Channel::kind_of(&name) == Kind::Public && !self.app.settings.public_client_events {
             return Err(PusherError::PublicClientEvent);
         }
-        let message = match self.app.settings.client_events {
-            ClientEvents::None => return Err(PusherError::ClientEventsDisabled),
-            ClientEvents::All => message,
-            ClientEvents::Members => {
-                let membership = membership.ok_or(PusherError::NotAMember)?;
-                // Rebuild the event so a member can't claim another member's user ID...
-                let mut rebuilt = Map::new();
-                rebuilt.insert("event".into(), event.clone().into());
-                rebuilt.insert("channel".into(), name.clone().into());
-                rebuilt.insert("data".into(), message.remove("data").unwrap_or(Value::Null));
-                if let Some(id) = &membership.user_id {
-                    rebuilt.insert("user_id".into(), id.clone());
-                }
-
-                rebuilt
+        if members_only {
+            let membership = membership.ok_or(PusherError::NotAMember)?;
+            // Rebuild the event so a member can't claim another member's user ID...
+            let mut rebuilt = Map::new();
+            rebuilt.insert("event".into(), event.clone().into());
+            rebuilt.insert("channel".into(), name.clone().into());
+            rebuilt.insert("data".into(), message.remove("data").unwrap_or(Value::Null));
+            if let Some(id) = &membership.user_id {
+                rebuilt.insert("user_id".into(), id.clone());
             }
-        };
+            message = rebuilt;
+        }
 
         if let Some(relay) = &self.app.relay {
             relay.whisper(

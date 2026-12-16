@@ -225,3 +225,77 @@ async fn the_subscribers_of_a_public_cache_channel_are_answered_together() {
         assert_eq!(replayed["event"], expected, "{replayed}");
     }
 }
+
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_REDIS_URL pointing to a disposable Redis server"]
+async fn a_member_let_in_without_the_cluster_keeps_their_place_while_their_server_stops() {
+    let channel = channel();
+    let unhurried = |url: &str| {
+        let mut redis = prompt(url, &channel);
+        redis.timing.node_ttl = Duration::from_secs(60);
+        redis.timing.grace = Duration::from_secs(60);
+
+        redis
+    };
+    let (mut first, second) = (
+        Server::sharing_through(unhurried(&redis()), |_| {}).await,
+        Server::sharing_through(unhurried(&redis()), |_| {}).await,
+    );
+    let users = format!("{channel}:presence:users:3:app:presence-room");
+    let mut watcher = second.subscriber("presence-room", Some(member(9))).await;
+
+    // The first server let a member in with what it knew itself, and has sent the cluster its members since...
+    let state = &first.shared.apps[0].relay().unwrap().state;
+    state.set_sharing(false);
+    let mut moving = first.subscriber("presence-room", Some(member(1))).await;
+    state.set_sharing(true);
+    state.repair("app", "presence-room", crate::reverb::state::Repair::SYNC);
+    stores("HGET", &users, &["1"], Some("1:1".to_owned())).await;
+    second.publish(event("Ready", "presence-room")).await;
+    watcher.until("Ready").await;
+
+    // The cluster knows the member's connection by now, so it keeps their place until the server has left, as
+    // it does for the members it let in itself. The member connects to the other server meanwhile...
+    first.terminate();
+    moving.drained().await;
+    let mut moved = second.browser().await;
+    let subscribed = moved.subscribe("presence-room", Some(member(1))).await;
+    assert_eq!(
+        members(&subscribed),
+        json!({ "count": 2, "ids": [1, 9], "hash": { "1": {}, "9": {} } })
+    );
+    first.stopped(Duration::from_secs(4)).await;
+
+    stores("HGET", &users, &["1"], Some("1:1".to_owned())).await;
+    second.publish(event("Last", "presence-room")).await;
+    assert_eq!(watcher.until("Last").await, []);
+}
+
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_REDIS_URL pointing to a disposable Redis server"]
+async fn a_server_restarts_on_a_request_made_since_it_started_however_late_it_reads_it() {
+    let channel = channel();
+    // The server can't reach Redis when it starts, so it reads nothing yet...
+    let proxy = Proxy::start().await;
+    proxy.drop_connections(true);
+    let mut unreachable = super::connecting(
+        crate::config::redis::ConnectionConfig::new(proxy.url.as_str()),
+        &channel,
+        Duration::from_secs(2),
+    );
+    unreachable.timing.heartbeat = Duration::from_millis(50);
+    let mut server = Server::scaled(|_| {}, Some(unreachable)).await;
+    let mut browser = server.browser().await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Meanwhile the servers are told to restart, which this one neither hears nor reads...
+    assert_eq!(super::scaling(&redis(), &channel).restart(0).await.unwrap(), 0);
+    browser.send(json!({ "event": "pusher:ping" })).await;
+    assert_eq!(browser.receive().await["event"], "pusher:pong");
+
+    // The first request it reads was made after it started, so it's for this server too...
+    proxy.drop_connections(false);
+    browser.drained().await;
+    server.stopped(Duration::from_secs(4)).await;
+    assert_eq!(server.metric("reverb_restart_signals_total").await, 1);
+}

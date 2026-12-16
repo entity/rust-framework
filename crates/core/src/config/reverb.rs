@@ -49,6 +49,14 @@ pub struct Reverb {
     /// Kubernetes' 30-second grace period. `0` closes every connection at once.
     #[env("REVERB_SERVER_SHUTDOWN_TIMEOUT", seconds, default = 4)]
     pub shutdown_timeout: ExactDuration,
+    /// How long the server keeps serving after it's told to stop, before it begins to, read from
+    /// `REVERB_SERVER_SHUTDOWN_DELAY` in seconds. The default is no delay. Meanwhile `GET /up`
+    /// answers `503`, so a load balancer that checks it sends the server no more connections or
+    /// requests by the time the server refuses them. The delay comes before the
+    /// [shutdown timeout](Self::shutdown_timeout), so your platform has to give a process the
+    /// two together to stop.
+    #[env("REVERB_SERVER_SHUTDOWN_DELAY", seconds, default = 0)]
+    pub shutdown_delay: ExactDuration,
     /// The certificate to serve `wss://` and `https://` with, read from `REVERB_SERVER_TLS_CERT`,
     /// `REVERB_SERVER_TLS_KEY`, `REVERB_SERVER_TLS_MIN_VERSION`, and `REVERB_SERVER_TLS_CLIENT_CA`.
     /// `None`, the default, serves plain `ws://` and `http://`.
@@ -434,6 +442,9 @@ mod tests {
         );
         assert_eq!(*reverb.shutdown_timeout, Duration::from_secs(25));
         assert_eq!(*Reverb::default().shutdown_timeout, Duration::from_secs(4));
+        assert_eq!(*Reverb::default().shutdown_delay, Duration::ZERO);
+        let delayed = Reverb::from_env(&Env::from_iter([("REVERB_SERVER_SHUTDOWN_DELAY", "15")]));
+        assert_eq!(*delayed.shutdown_delay, Duration::from_secs(15));
         assert_eq!(
             (app.id.as_str(), app.key.as_str(), app.secret.as_str()),
             ("app-1", "key", "secret")

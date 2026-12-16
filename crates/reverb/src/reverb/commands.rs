@@ -6,7 +6,7 @@ use tracing::Instrument as _;
 
 use crate::console::ConsoleInternals as _;
 
-use super::scaling::Restart as Request;
+use super::scaling::{MAX_SPREAD, Restart as Request, Restarts};
 use super::{Log, Stop, TARGET, serve};
 use crate::cache::Repository;
 use crate::config::cache::StoreConfig;
@@ -17,7 +17,8 @@ pub fn register(commands: &mut Commands) {
 }
 
 /// The cache key that holds the latest request to restart, for the servers that don't scale. PHP
-/// Reverb uses the same key.
+/// Reverb keeps its own under the same name, as a timestamp rather than this request, so servers
+/// of the two that share a cache store don't act on each other's.
 const RESTART: &str = "laravel:reverb:restart";
 
 /// How often a server that doesn't scale reads the cache for a request to restart.
@@ -103,7 +104,7 @@ impl Start {
             Box::pin(std::future::pending())
         } else {
             let read = async || crate::cache::get::<Request>(RESTART).await;
-            Box::pin(restarted(read, RESTART_POLL).instrument(crate::foundation::telemetry::untraced()))
+            Box::pin(restarted(read, RESTART_POLL, now()).instrument(crate::foundation::telemetry::untraced()))
         };
         let address = (settings.host.as_str(), settings.port);
         let listener = tokio::net::TcpListener::bind(address)
@@ -224,11 +225,12 @@ fn trap_stop(console: &Console) -> std::io::Result<tokio::sync::watch::Receiver<
     Ok(stopping)
 }
 
-/// Completes with the first request to restart that `read` returns and the server hasn't seen
-/// before, reading `every` so often. The request it reads first was made before the server
-/// started. A request that can't be read is one the server hasn't seen yet.
-async fn restarted(read: impl AsyncFn() -> crate::Result<Option<Request>>, every: Duration) -> Request {
-    let mut seen: Option<u64> = None;
+/// Completes with the first request to restart that `read` returns and the server has to
+/// [act on](Restarts), reading `every` so often. `started` is when the server started, in
+/// milliseconds since the Unix epoch. A request that can't be read is one the server hasn't seen
+/// yet.
+async fn restarted(read: impl AsyncFn() -> crate::Result<Option<Request>>, every: Duration, started: u64) -> Request {
+    let mut restarts = Restarts::default();
     // Whether the outage that's going on has logged why the server can't read the cache...
     let mut explained = false;
 
@@ -236,10 +238,8 @@ async fn restarted(read: impl AsyncFn() -> crate::Result<Option<Request>>, every
         match read().await {
             Ok(request) => {
                 explained = false;
-                match (seen, request) {
-                    (None, request) => seen = Some(request.map_or(0, |request| request.at)),
-                    (Some(seen), Some(request)) if request.at != seen => return request,
-                    _ => {}
+                if let Some(request) = restarts.read(request, started) {
+                    return request;
                 }
             }
             Err(error) => {
@@ -263,7 +263,7 @@ async fn restarted(read: impl AsyncFn() -> crate::Result<Option<Request>>, every
 #[command(name = "reverb:restart")]
 struct Restart {
     /// Have each server wait a random time of up to this many seconds first, so they don't all restart at once.
-    #[arg(long, value_name = "SECONDS", default_value_t = 0, value_parser = clap::value_parser!(u64).range(..=3600))]
+    #[arg(long, value_name = "SECONDS", default_value_t = 0, value_parser = clap::value_parser!(u64).range(..=MAX_SPREAD))]
     spread: u64,
 }
 
@@ -273,9 +273,20 @@ impl Restart {
         match &crate::config().reverb.scaling {
             #[cfg(feature = "redis")]
             Some(scaling) => {
-                super::scaling::Redis::new(&crate::redis::manager(), &crate::config().redis, scaling)?
+                let servers = super::scaling::Redis::new(&crate::redis::manager(), &crate::config().redis, scaling)?
                     .restart(self.spread)
                     .await?;
+                match servers {
+                    0 => console.warn(format!(
+                        "No server is subscribed to the scaling channel `{}`. A server that's reconnecting to Redis \
+                         restarts once it reads the request.",
+                        scaling.channel
+                    )),
+                    1 => console.success("Restart signal sent to 1 server."),
+                    servers => console.success(format!("Restart signal sent to {servers} servers.")),
+                }
+
+                return Ok(0);
             }
             #[cfg(not(feature = "redis"))]
             Some(_) => {
@@ -283,11 +294,8 @@ impl Restart {
                 return Ok(1);
             }
             None => {
-                let at = std::time::SystemTime::UNIX_EPOCH
-                    .elapsed()
-                    .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
                 let request = Request {
-                    at,
+                    at: now(),
                     spread: self.spread,
                 };
                 shared_store(console)?.put(RESTART, request, KEPT_FOR).await?;
@@ -297,6 +305,15 @@ impl Restart {
         console.success("Restart signal sent.");
         Ok(0)
     }
+}
+
+/// The time on this machine's clock, in milliseconds since the Unix epoch, which times the
+/// requests to restart that go through the cache, and tells a server which of them came after it
+/// started.
+fn now() -> u64 {
+    std::time::SystemTime::UNIX_EPOCH
+        .elapsed()
+        .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// The default cache store, which carries the restart signal to the servers that don't scale.
@@ -383,7 +400,8 @@ mod tests {
                     .expect("a request before the reads run out")
             };
 
-            (restarted(read, every).await, started.elapsed())
+            // The server started at the sixth millisecond of the clock that times the requests...
+            (restarted(read, every, 6).await, started.elapsed())
         };
 
         // The request the cache held when the server started isn't for this server, and one that has expired or
@@ -403,5 +421,17 @@ mod tests {
         assert_eq!(watch(vec![Ok(None), Ok(Some(request(3)))]).await, (request(3), every));
         let reads = vec![unreadable(), Ok(Some(request(3))), Ok(Some(request(4)))];
         assert_eq!(watch(reads).await, (request(4), every * 2));
+
+        // A request that was made after the server started is for this server, however late the server first
+        // reads it...
+        assert_eq!(watch(vec![Ok(Some(request(7)))]).await, (request(7), Duration::ZERO));
+        assert_eq!(
+            watch(vec![unreadable(), Ok(Some(request(7)))]).await,
+            (request(7), every)
+        );
+        assert_eq!(
+            watch(vec![Ok(Some(request(6))), Ok(Some(request(6))), Ok(Some(request(8)))]).await,
+            (request(8), every * 2)
+        );
     }
 }

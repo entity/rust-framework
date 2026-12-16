@@ -102,6 +102,14 @@ pub(super) enum Envelope {
     },
     /// A request for every server to stop, for its process manager to start it again.
     Restart { payload: Restart },
+    /// The mark of a member list that a server read for its own subscribers: Redis publishes it in
+    /// the same step, so the messages before it are older than the list, and the ones after it
+    /// newer. Only the server that's reading the list `key` names does anything with it.
+    MembersRead {
+        app_id: String,
+        channel: String,
+        key: String,
+    },
     /// A message from a later release, which this server ignores.
     #[serde(other)]
     Unsupported,
@@ -119,13 +127,56 @@ pub(super) struct Restart {
     pub(super) spread: u64,
 }
 
+/// The longest a request to restart may have its servers wait, in seconds. `reverb:restart`
+/// accepts no more, and a server waits no longer whatever a request says.
+pub(super) const MAX_SPREAD: u64 = 3600;
+
 impl Restart {
     /// How long this server waits before it stops: a random time, up to the request's `spread`.
     pub(super) fn delay(&self) -> Duration {
-        let spread = self.spread.saturating_mul(1000);
+        let spread = self.spread.min(MAX_SPREAD) * 1000;
         let random = getrandom::u64().unwrap_or(0);
 
-        Duration::from_millis(random % spread.saturating_add(1))
+        Duration::from_millis(random % (spread + 1))
+    }
+}
+
+/// Which requests to restart a server acts on, of the ones it reads from where they're kept.
+///
+/// A request stays where it's kept, so a server that starts reads the one that had it start. It
+/// acts on a request it reads for the first time only when the request was made after the server
+/// started, which the request's time says, and from then on whenever it reads another one.
+#[derive(Debug, Default)]
+pub(super) struct Restarts {
+    /// When the latest request the server has read was made, `0` when there was none.
+    seen: Option<u64>,
+}
+
+impl Restarts {
+    /// Whether the server has yet to read a request, or that there's none.
+    #[cfg_attr(
+        not(feature = "redis"),
+        expect(dead_code, reason = "only a server that scales asks Redis when it started")
+    )]
+    pub(super) fn is_first(&self) -> bool {
+        self.seen.is_none()
+    }
+
+    /// The request to act on, if the server has to act on what it just read. `started` is when
+    /// the server started, on the clock that timed the request, in milliseconds since the Unix
+    /// epoch.
+    pub(super) fn read(&mut self, request: Option<Restart>, started: u64) -> Option<Restart> {
+        match (self.seen, request) {
+            (None, request) => {
+                self.seen = Some(request.map_or(0, |request| request.at));
+                request.filter(|request| request.at > started)
+            }
+            (Some(seen), Some(request)) if request.at != seen => {
+                self.seen = Some(request.at);
+                Some(request)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -203,7 +254,8 @@ impl Envelope {
             | Self::Whisper { app_id, .. }
             | Self::Terminate { app_id, .. }
             | Self::Metrics { app_id, .. }
-            | Self::MetricsRetrieved { app_id, .. } => Some(app_id),
+            | Self::MetricsRetrieved { app_id, .. }
+            | Self::MembersRead { app_id, .. } => Some(app_id),
             Self::Restart { .. } | Self::Unsupported => None,
         }
     }
@@ -218,8 +270,9 @@ impl Envelope {
                 ..
             }
             | Self::Unsupported => Err(Dropped::Unsupported),
-            // A restart concerns the server, which handles it as it receives it...
-            Self::Restart { .. } => Ok(()),
+            // A restart concerns the server, which handles it as it receives it, and the task that delivers...
+            // a channel's messages sends its members again at their mark...
+            Self::Restart { .. } | Self::MembersRead { .. } => Ok(()),
             Self::Metrics { key, payload, .. } => {
                 // This server's own question comes back as every other message does, and its answer is already counted...
                 if let Some(relay) = app.relay()
@@ -266,7 +319,11 @@ impl Envelope {
                 app.close_user(&payload.user_id);
                 Ok(())
             }
-            Self::Metrics { .. } | Self::MetricsRetrieved { .. } | Self::Restart { .. } | Self::Unsupported => Ok(()),
+            Self::Metrics { .. }
+            | Self::MetricsRetrieved { .. }
+            | Self::Restart { .. }
+            | Self::MembersRead { .. }
+            | Self::Unsupported => Ok(()),
         }
     }
 }
@@ -789,7 +846,6 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
             let publisher = tokio::spawn(publish(
                 Arc::clone(shared),
                 self.connection.clone(),
-                self.channel.clone(),
                 Outgoing {
                     messages: queued.messages,
                     whispers: queued.whispers,
@@ -881,34 +937,21 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
         }
     }
 
-    /// The commands that publish `batch` on `channel`, each message with its place among
-    /// `sequences`, and apart from them the ones that remember the events for cache channels, if
-    /// there are any.
-    fn pipelines(
-        store: &Store,
-        channel: &str,
-        node: u64,
-        batch: &[Envelope],
-        sequences: RangeInclusive<u64>,
-    ) -> (::redis::Pipeline, Option<::redis::Pipeline>) {
-        let mut publishes = ::redis::pipe();
-        let mut cached = ::redis::pipe();
-        let mut remembers = false;
+    /// The commands that publish `batch`, each message with its place among `sequences`. They
+    /// aren't one transaction, so a message Redis refuses doesn't cost the others. The commands
+    /// that also remember an event for cache channels each reply whether Redis did.
+    fn pipeline(store: &Store, node: u64, batch: &[Envelope], sequences: RangeInclusive<u64>) -> ::redis::Pipeline {
+        let mut pipeline = ::redis::pipe();
         for (envelope, sequence) in batch.iter().zip(sequences) {
             let message = Stamped {
                 envelope,
                 node,
                 sequence: Some(sequence),
             };
-            remembers |= store.remember(&mut cached, envelope);
-            publishes
-                .cmd("PUBLISH")
-                .arg(channel)
-                .arg(frame::json(&message))
-                .ignore();
+            store.publish_in(&mut pipeline, envelope, &frame::json(&message));
         }
 
-        (publishes, remembers.then_some(cached))
+        pipeline
     }
 
     /// What waits to be published: the server's messages, and apart from them its client events.
@@ -928,17 +971,15 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
     /// only. A publish that fails may have reached Redis, so the server tells `echoes` which
     /// messages it delivered itself, and delivers none that came back already.
     ///
-    /// An event for a cache channel is also remembered in `store`, just before it's published. The
-    /// two aren't one transaction: a Redis server that's out of memory refuses to remember the
-    /// event, and would then refuse the transaction's other messages with it, while it still
-    /// publishes them on their own.
+    /// An event for a cache channel is also remembered in `store`, in the same step as it's
+    /// published, so the event Redis remembers is the last one the servers received. A Redis
+    /// server that's out of memory refuses to remember the event, and still publishes it.
     ///
     /// Once the server stops, the task publishes what's still queued, counts it in `flushed`, and
     /// ends. The server's connections have closed by then, so nothing more is queued.
     async fn publish(
         shared: Arc<Shared>,
         connection: Connection,
-        channel: String,
         outgoing: Outgoing,
         echoes: Arc<Echoes>,
         store: Arc<Store>,
@@ -1003,20 +1044,17 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
             if subscribed {
                 echoes.assigned.store(*sequences.end(), Ordering::Relaxed);
             }
-            let (pipeline, cached) = pipelines(&store, &channel, node, &batch, sequences.clone());
-            // Redis refuses to remember an event when it's out of memory, and still publishes...
+            let pipeline = pipeline(&store, node, &batch, sequences.clone());
             let published = subscribed
                 && {
-                    let (mut remembering, mut publishing) = (connection.clone(), connection.clone());
-                    let remember = async {
-                        match &cached {
-                            Some(cached) => cached.query_async::<()>(&mut remembering).await.is_ok(),
-                            None => true,
-                        }
-                    };
-                    let (remembered, published) = tokio::join!(remember, pipeline.query_async::<()>(&mut publishing));
-                    if remembered == forgetting {
-                        forgetting = !remembered;
+                    // The commands that remember an event say whether Redis did, which it refuses when it's out...
+                    // of memory, while it still publishes...
+                    let remembered = pipeline.query_async::<Vec<u8>>(&mut connection.clone()).await;
+                    if let Ok(remembered) = &remembered
+                        && !remembered.is_empty()
+                        && remembered.contains(&0) != forgetting
+                    {
+                        forgetting = !forgetting;
                         if forgetting {
                             tracing::warn!(
                                 target: TARGET,
@@ -1027,7 +1065,7 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
                         }
                     }
 
-                    published.is_ok()
+                    remembered.is_ok()
                 };
             // A message keeps its sequence number once it may have reached Redis...
             if subscribed {
@@ -1127,7 +1165,9 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
                 Self::Whole(envelope) => {
                     let place = match envelope {
                         Envelope::Message { channels, .. } => channels.first().map(String::as_str),
-                        Envelope::Whisper { channel, .. } => Some(channel.as_str()),
+                        Envelope::Whisper { channel, .. } | Envelope::MembersRead { channel, .. } => {
+                            Some(channel.as_str())
+                        }
                         Envelope::Metrics { key, .. } | Envelope::MetricsRetrieved { key, .. } => Some(key.as_str()),
                         Envelope::Terminate { .. } | Envelope::Restart { .. } | Envelope::Unsupported => None,
                     };
@@ -1262,14 +1302,24 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
                     shared.log.scaling(metrics::Scaling::delivered);
                     shared.log.scaling(|scaling| scaling.dropped(Dropped::Overloaded));
                     let (_, received) = refused.into_inner();
-                    // Without the member who joined or left, the channel's subscribers would keep a wrong list...
-                    if let (Envelope::Message { payload, .. }, Some(channel)) = received.place()
-                        && payload
-                            .get("event")
-                            .and_then(serde_json::Value::as_str)
-                            .is_some_and(|event| event.starts_with("pusher_internal:member_"))
-                    {
-                        app.members_missed(channel);
+                    // Without the member who joined or left, the channel's subscribers would keep a wrong list,...
+                    // and without the mark of the list they're waiting for, they'd keep waiting...
+                    match received.place() {
+                        (Envelope::Message { payload, .. }, Some(channel))
+                            if payload
+                                .get("event")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|event| event.starts_with("pusher_internal:member_")) =>
+                        {
+                            app.members_missed(channel);
+                        }
+                        (Envelope::MembersRead { key, .. }, Some(channel)) => {
+                            if let Some(relay) = app.relay() {
+                                relay.state.forget_reading(key);
+                            }
+                            app.members_missed(channel);
+                        }
+                        _ => {}
                     }
                     let overloaded = self.is_overloaded();
                     self.overloaded[task] = true;
@@ -1305,9 +1355,30 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
             if matches!(message, Received::Whole(Envelope::Whisper { .. })) {
                 whispers.fetch_sub(1, Ordering::Relaxed);
             }
-            if let Err(reason) = message.deliver(&app) {
-                dropped(&shared, reason);
+            hand_over(&shared, &app, message).await;
+        }
+    }
+
+    /// Delivers one received message to this server's connections to `app`.
+    ///
+    /// At the mark of a member list that this server read for its own subscribers, it sends the
+    /// channel's subscribers that list. The channel's messages from before the read have been
+    /// delivered by then, and the ones from after it follow, so the subscribers end up with the
+    /// members as they are.
+    async fn hand_over(shared: &Shared, app: &Arc<App>, message: Received) {
+        if let Received::Whole(Envelope::MembersRead { channel, key, .. }) = &message {
+            let Some(relay) = app.relay() else {
+                return;
+            };
+            match relay.state.read(key).await {
+                Some(members) => app.resend(channel, Some(&members)),
+                // The list took too long, or its read failed, so the channel's task reads it again...
+                None => app.members_missed(channel),
             }
+            return;
+        }
+        if let Err(reason) = message.deliver(app) {
+            dropped(shared, reason);
         }
     }
 
@@ -1466,7 +1537,14 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
                     Some(app) if matches!(envelope, Envelope::Terminate { .. }) => {
                         let _ = envelope.receive(&app);
                     }
-                    Some(app) => workers.route(shared, &app, envelope),
+                    // Every server receives the mark of every list a server reads, and only that server waits for it...
+                    Some(app) => {
+                        let foreign = matches!(&envelope, Envelope::MembersRead { key, .. }
+                            if app.relay().is_none_or(|relay| !relay.state.is_reading(key)));
+                        if !foreign {
+                            workers.route(shared, &app, envelope);
+                        }
+                    }
                 },
             },
         }
@@ -1829,6 +1907,136 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
             receive(&shared, &mut workers, &echoes, joined);
             assert!(repairing().is_some_and(|repair| repair.refresh && !repair.sync));
             assert!(inbox.try_recv().is_err());
+
+            // Every server hears of every channel's members, and one with no subscriber on a channel has nobody
+            // to read its members for...
+            let elsewhere = br#"{"type":"message","app_id":"app","channels":["presence-elsewhere"],"payload":{"event":"pusher_internal:member_added","data":"{\"user_id\":9}"}}"#;
+            receive(&shared, &mut workers, &echoes, elsewhere);
+            assert_eq!(
+                app.relay().unwrap().state.waiting_repair("app", "presence-elsewhere"),
+                None
+            );
+        }
+
+        #[tokio::test]
+        async fn members_read_again_reach_a_channel_behind_the_messages_that_waited_ahead_of_them() {
+            let (relay, _queued) = crate::reverb::scaling::Relay::new(Duration::ZERO);
+            let app = Arc::new(
+                App::new(
+                    Settings::new("app", "key", "secret"),
+                    Arc::new(Node::new()),
+                    Log::default(),
+                )
+                .relayed(Some(relay)),
+            );
+            let shared = Shared::new(
+                vec![Arc::clone(&app)],
+                Writers::new(1, 0),
+                Log::default(),
+                Arc::new(Node::new()),
+            );
+            let echoes = Echoes::new(shared.node.id());
+            let state = &app.relay().unwrap().state;
+            let (outbox, mut inbox) = crate::reverb::connection::Outbox::new();
+            let mut session = app.open(outbox).unwrap();
+            let member = r#"{"user_id":9}"#;
+            let signature = crate::crypt::hmac::sign(b"secret", [session.id().as_str(), ":presence-room:", member]);
+            session
+                .subscribe(crate::reverb::message::Subscription {
+                    channel: "presence-room".to_owned(),
+                    auth: Some(format!("key:{signature}")),
+                    channel_data: Some(member.to_owned()),
+                })
+                .unwrap();
+            while inbox.try_recv().is_ok() {}
+            state.share();
+            // The task that delivers the channel's messages is behind, with room for a few more...
+            let (queue, mut waiting) = mpsc::channel(4);
+            let mut workers = Workers {
+                queues: vec![queue],
+                overloaded: vec![false],
+                whispers: vec![Arc::default()],
+                whisper_room: 1,
+            };
+            let member_event = |event: &str, user: u64| {
+                format!(
+                    r#"{{"type":"message","app_id":"app","channels":["presence-room"],"payload":{{"event":"pusher_internal:{event}","data":"{{\"user_id\":{user}}}"}}}}"#
+                )
+                .into_bytes()
+            };
+            let mark = |key: &str| {
+                format!(r#"{{"type":"members_read","app_id":"app","channel":"presence-room","key":"{key}"}}"#)
+                    .into_bytes()
+            };
+            let events = |inbox: &mut mpsc::Receiver<crate::reverb::frame::Frame>| {
+                std::iter::from_fn(|| inbox.try_recv().ok())
+                    .map(|frame| {
+                        let message: serde_json::Value = serde_json::from_str(frame.as_str()).unwrap();
+                        let data = message["data"].as_str().unwrap().to_owned();
+
+                        (message["event"].as_str().unwrap().to_owned(), data)
+                    })
+                    .collect::<Vec<_>>()
+            };
+
+            // A member joined, and waits to be announced. They left again, which the server had no room to hear,
+            // so it reads the channel's members again. Redis no longer lists the member, and marks its read among
+            // the channel's messages. Another member joins after it...
+            receive(&shared, &mut workers, &echoes, &member_event("member_added", 7));
+            let (key, read) = state.reading("1");
+            let members = r#"{"presence":{"count":1,"ids":[9],"hash":{"9":{}}}}"#;
+            read.send(members.to_owned()).unwrap();
+            receive(&shared, &mut workers, &echoes, &mark(&key));
+            receive(&shared, &mut workers, &echoes, &member_event("member_added", 8));
+            // and another server's mark is none of this server's business...
+            receive(&shared, &mut workers, &echoes, &mark("2.1"));
+            assert_eq!(waiting.len(), 3);
+            // Nothing has reached the subscriber yet: the members don't overtake the messages ahead of them...
+            assert!(inbox.try_recv().is_err());
+
+            while let Ok((app, message)) = waiting.try_recv() {
+                hand_over(&shared, &app, message).await;
+            }
+            // The subscriber ends up without the member who left, and with the one who joined since...
+            assert_eq!(
+                events(&mut inbox),
+                [
+                    ("pusher_internal:member_added".to_owned(), r#"{"user_id":7}"#.to_owned()),
+                    ("pusher_internal:subscription_succeeded".to_owned(), members.to_owned()),
+                    ("pusher_internal:member_added".to_owned(), r#"{"user_id":8}"#.to_owned()),
+                ]
+            );
+            assert!(!state.is_reading(&key));
+
+            // A mark the task has no room for is one the subscribers would wait for in vain, so the server reads
+            // the members again...
+            for _ in 0..4 {
+                receive(&shared, &mut workers, &echoes, &message("presence-room"));
+            }
+            let (key, _read) = state.reading("1");
+            assert_eq!(state.waiting_repair("app", "presence-room"), None);
+            receive(&shared, &mut workers, &echoes, &mark(&key));
+            assert!(!state.is_reading(&key));
+            assert!(
+                state
+                    .waiting_repair("app", "presence-room")
+                    .is_some_and(|repair| repair.refresh)
+            );
+            // as it does when the members never arrive at their mark...
+            while waiting.try_recv().is_ok() {}
+            assert!(state.repaired("app", "presence-room").refresh);
+            assert_eq!(state.waiting_repair("app", "presence-room"), None);
+            let (key, read) = state.reading("1");
+            drop(read);
+            receive(&shared, &mut workers, &echoes, &mark(&key));
+            let (app, message) = waiting.try_recv().unwrap();
+            hand_over(&shared, &app, message).await;
+            assert!(
+                state
+                    .waiting_repair("app", "presence-room")
+                    .is_some_and(|repair| repair.refresh)
+            );
+            assert!(events(&mut inbox).iter().all(|(event, _)| event == "Sent"));
         }
     }
 }

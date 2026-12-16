@@ -110,12 +110,15 @@ pub(super) enum Op {
         member: Option<Member>,
     },
     /// The presence member's connection `socket` unsubscribed or closed. When Redis doesn't know
-    /// the connection, and nobody else is the member `departed`, the member has left.
+    /// the connection, and nobody else is the member `departed`, the member has left. A
+    /// connection that's `held` stays in Redis when Redis does know it, since its server is
+    /// stopping and removes its connections as it leaves the cluster.
     Leave {
         app: String,
         channel: String,
         socket: SocketId,
         departed: Option<Departed>,
+        held: bool,
     },
     /// The channel waits to be [repaired](Repair).
     Repair { app: String, channel: String },
@@ -237,6 +240,10 @@ pub(super) struct State {
     /// heartbeat.
     #[cfg(feature = "redis")]
     beat: tokio::sync::Notify,
+    /// The member lists the server is reading for its own subscribers, by the key that marks
+    /// where among the scaling channel's messages Redis read each.
+    #[cfg(feature = "redis")]
+    rosters: Mutex<HashMap<String, redis::Reading>>,
     #[cfg(feature = "redis")]
     store: std::sync::OnceLock<Arc<redis::Store>>,
 }
@@ -267,6 +274,8 @@ impl State {
             stopped: Mutex::default(),
             #[cfg(feature = "redis")]
             beat: tokio::sync::Notify::new(),
+            #[cfg(feature = "redis")]
+            rosters: Mutex::default(),
             #[cfg(feature = "redis")]
             store: std::sync::OnceLock::new(),
         };
@@ -393,7 +402,7 @@ mod redis {
     use ::redis::Pipeline;
     use indexmap::IndexMap;
     use serde_json::{Map, Value, json};
-    use tokio::sync::mpsc;
+    use tokio::sync::{mpsc, oneshot};
     use tokio::task::JoinHandle;
     use tokio::time::Instant;
 
@@ -402,7 +411,7 @@ mod redis {
     use crate::reverb::app::App;
     use crate::reverb::channel::{Channel, SocketId};
     use crate::reverb::cluster::Answer;
-    use crate::reverb::scaling::{Envelope, Restart};
+    use crate::reverb::scaling::{Envelope, Restart, Restarts};
     use crate::reverb::{Log, Shared, TARGET, frame};
 
     /// How many changes a task takes from its queue at a time. It makes the changes of different
@@ -430,6 +439,26 @@ mod redis {
 
     /// How many cached events the server reads from Redis at a time.
     const CACHE_BATCH: usize = 256;
+
+    /// How long Redis may take to say its time for the answer to tell, to that precision, when
+    /// the server started on Redis's clock.
+    const PROMPT: Duration = Duration::from_millis(10);
+
+    /// How long the task that delivers a channel's messages waits at the mark of a member list
+    /// for the list itself, which Redis answers with over another connection. Normally the list
+    /// is there first.
+    const MARK_WAITS: Duration = Duration::from_secs(1);
+
+    /// How long the server expects a member list it's reading, whose mark may never arrive.
+    const READING_KEPT: Duration = Duration::from_secs(30);
+
+    /// A member list the server is reading for its own subscribers.
+    #[derive(Debug)]
+    pub(in crate::reverb) struct Reading {
+        since: Instant,
+        /// The list, once Redis has answered.
+        list: oneshot::Receiver<String>,
+    }
 
     /// When the server does what keeps the cluster's state right.
     #[derive(Clone, Copy, Debug)]
@@ -547,22 +576,27 @@ end
     /// JSON, and their `channel_data`. `j` adds the socket to the member's connections. `l`
     /// removes it, as does a subscriber without a user ID. A socket that leaves without Redis
     /// knowing it was announced by its server alone, so when it names a user that nobody else is
-    /// either, that member has left, and the script says so.
+    /// either, that member has left, and the script says so. `h` does only that, and leaves a
+    /// socket Redis knows where it is.
     ///
     /// `KEYS`: `roster`, `users`, `conns`, the server's channels, the cached event.
     /// `ARGV`: the scaling channel, the application, the channel, the channel's name among the
     /// server's channels, the keys' lifetime, `limit`, whether the channel caches, whether to
-    /// return the members, then the changes.
+    /// return the members, a key to mark the read with, then the changes.
+    ///
+    /// With a key, the script publishes a `members_read` message that carries it, in the same
+    /// step as it reads the members. Every message of the channel that the servers receive before
+    /// that one is older than the members read, and every one after it is newer.
     const CHANGE: &str = r#"
 local k = { roster = KEYS[1], users = KEYS[2], conns = KEYS[3] }
 local env = { pub = ARGV[1], app = ARGV[2], channel = ARGV[3] }
-for at = 9, #ARGV, 5 do
+for at = 10, #ARGV, 5 do
   local socket, user = ARGV[at + 1], ARGV[at + 2]
   if ARGV[at] == 'j' then
     join(k, env, socket, user, ARGV[at + 3], ARGV[at + 4])
   else
     local known = redis.call('HEXISTS', k.conns, socket)
-    leave(k, env, socket)
+    if ARGV[at] ~= 'h' then leave(k, env, socket) end
     if known == 0 and user ~= '' and redis.call('HEXISTS', k.users, user) == 0 then
       announce(env, 'pusher_internal:member_removed', '{"user_id":' .. ARGV[at + 3] .. '}')
     end
@@ -588,6 +622,9 @@ else
 end
 local cached = false
 if ARGV[7] == '1' then cached = redis.call('GET', KEYS[5]) end
+if ARGV[9] ~= '' then
+  redis.call('PUBLISH', env.pub, cjson.encode({ type = 'members_read', app_id = env.app, channel = env.channel, key = ARGV[9] }))
+end
 return { count, cached, members }
 "#;
 
@@ -688,6 +725,24 @@ for i = 3, #KEYS do redis.call('HDEL', KEYS[i], ARGV[1]) end
 return 0
 ";
 
+    /// Remembers an event as the latest of each cache channel it's for, and publishes it, as one
+    /// step. Returns whether Redis remembered it. A Redis server that's out of memory refuses to,
+    /// and still publishes: a script may publish then, where a transaction that holds a refused
+    /// command isn't run at all.
+    ///
+    /// `KEYS`: each cache channel's event.
+    /// `ARGV`: the scaling channel, the events' lifetime, the event for each key, then the
+    /// message to publish.
+    const PUBLISH_CACHED: &str = r"
+local remembered = 1
+for i = 1, #KEYS do
+  local reply = redis.pcall('SET', KEYS[i], ARGV[i + 2], 'PX', ARGV[2])
+  if type(reply) == 'table' and reply.err then remembered = 0 end
+end
+redis.call('PUBLISH', ARGV[1], ARGV[#ARGV])
+return remembered
+";
+
     // `REAP` and `RETIRE` build the keys of a stopped server's channels from their arguments,
     // rather than take each as one of `KEYS`. A Redis Cluster refuses that, and it can't serve the
     // subscription either, which is why a cluster connection is refused when the server starts.
@@ -741,6 +796,8 @@ return receivers
         /// The server's number, which starts its socket IDs.
         node: String,
         timing: Timing,
+        /// When the server started.
+        born: std::time::Instant,
     }
 
     /// A channel's name in its keys, such as `6:my-app:presence-room`. The application's length
@@ -770,6 +827,7 @@ return receivers
                 prefix: format!("{channel}:"),
                 node: node.to_string(),
                 timing,
+                born: std::time::Instant::now(),
             }
         }
 
@@ -833,13 +891,43 @@ return receivers
             matches!(tokio::time::timeout(PATIENCE, publishing).await, Ok(Ok(_)))
         }
 
-        /// Adds to `pipeline` the commands that remember `envelope`'s event as the latest of each
-        /// cache channel it's for. Returns whether it added any.
+        /// Adds to `pipeline` the command that publishes `message`, which is `envelope` as the
+        /// servers read it. An event for cache channels is remembered as the latest of each in the
+        /// same step, so the event Redis remembers is the last one the servers received, whichever
+        /// servers publish to the channel at once. Returns whether the command remembers an event,
+        /// and so replies whether Redis did.
         ///
         /// Only the events an application publishes are remembered for the cluster. A client event
         /// stays in the memory of the servers that deliver it, since any subscriber could
         /// otherwise fill Redis with channels of its own naming.
-        pub(in crate::reverb) fn remember(&self, pipeline: &mut Pipeline, envelope: &Envelope) -> bool {
+        pub(in crate::reverb) fn publish_in(
+            &self,
+            pipeline: &mut Pipeline,
+            envelope: &Envelope,
+            message: &str,
+        ) -> bool {
+            let cached = self.cached_by(envelope);
+            if cached.is_empty() {
+                pipeline.cmd("PUBLISH").arg(&self.channel).arg(message).ignore();
+                return false;
+            }
+
+            let command = pipeline.cmd("EVAL").arg(PUBLISH_CACHED).arg(cached.len());
+            for (key, _) in &cached {
+                command.arg(key);
+            }
+            command.arg(&self.channel).arg(milliseconds(self.timing.cache_ttl));
+            for (_, event) in &cached {
+                command.arg(event);
+            }
+            command.arg(message);
+
+            true
+        }
+
+        /// The key and the event that remember `envelope`'s event as the latest of each cache
+        /// channel it's for.
+        fn cached_by(&self, envelope: &Envelope) -> Vec<(String, String)> {
             let Envelope::Message {
                 app_id,
                 channels,
@@ -847,31 +935,23 @@ return receivers
                 ..
             } = envelope
             else {
-                return false;
+                return Vec::new();
             };
             // Cache channels replay the application's events, not the server's own...
             let internal = payload
                 .get("event")
                 .and_then(Value::as_str)
                 .is_none_or(|event| event.starts_with("pusher_internal:"));
-            let mut remembered = false;
-            for channel in channels
+            channels
                 .iter()
                 .filter(|channel| !internal && Channel::is_cache(channel))
-            {
-                let mut event = payload.clone();
-                event.insert("channel".into(), channel.as_str().into());
-                pipeline
-                    .cmd("SET")
-                    .arg(self.key("cache", &ident(app_id, channel)))
-                    .arg(frame::json(&event))
-                    .arg("PX")
-                    .arg(milliseconds(self.timing.cache_ttl))
-                    .ignore();
-                remembered = true;
-            }
+                .map(|channel| {
+                    let mut event = payload.clone();
+                    event.insert("channel".into(), channel.as_str().into());
 
-            remembered
+                    (self.key("cache", &ident(app_id, channel)), frame::json(&event))
+                })
+                .collect()
         }
 
         /// Sets the `cache` of each cache channel in `answer` to the event Redis remembers, which
@@ -912,6 +992,7 @@ return receivers
             channel: &str,
             changes: impl Iterator<Item = &Op>,
             listed: bool,
+            mark: Option<&str>,
         ) -> crate::Result<(usize, Option<String>, Vec<String>)> {
             let ident = ident(app, channel);
             let mut script = self
@@ -926,7 +1007,8 @@ return receivers
                 .arg(milliseconds(self.timing.key_ttl))
                 .arg(limit)
                 .arg(u8::from(Channel::is_cache(channel)))
-                .arg(u8::from(listed));
+                .arg(u8::from(listed))
+                .arg(mark.unwrap_or_default());
             for change in changes {
                 script = match change {
                     Op::Join {
@@ -942,8 +1024,10 @@ return receivers
                     Op::Join {
                         socket, member: None, ..
                     } => script.arg("l").arg(socket.as_str()).arg("").arg("").arg(""),
-                    Op::Leave { socket, departed, .. } => script
-                        .arg("l")
+                    Op::Leave {
+                        socket, departed, held, ..
+                    } => script
+                        .arg(if *held { "h" } else { "l" })
                         .arg(socket.as_str())
                         .arg(departed.as_ref().map_or("", |departed| &departed.user))
                         .arg(departed.as_ref().map_or("", |departed| &departed.id))
@@ -955,16 +1039,42 @@ return receivers
             script.await
         }
 
+        /// When the server started on Redis's clock, which times the requests to restart, in
+        /// milliseconds since the Unix epoch: Redis's time, less how long the server had run when
+        /// it asked for it. The answer is no earlier than the server really started, and later
+        /// by no more than the question took, so a request from before the server started never
+        /// passes for a later one. A question that took long, as the first one on a new
+        /// connection does, is asked once more.
+        async fn started(&self) -> crate::Result<u64> {
+            let mut started = 0;
+            for _ in 0..2 {
+                let uptime = self.born.elapsed();
+                let (seconds, microseconds) = self.connection.command::<(u64, u64)>("TIME").await?;
+                let now = seconds * 1000 + microseconds / 1000;
+                started = now.saturating_sub(u64::try_from(uptime.as_millis()).unwrap_or(u64::MAX));
+                if self.born.elapsed().saturating_sub(uptime) <= PROMPT {
+                    break;
+                }
+            }
+
+            Ok(started)
+        }
+
         /// The latest request to restart, which a server that isn't subscribed reads without
         /// pushing its deadline back.
-        async fn restart(&self) -> crate::Result<Option<Restart>> {
+        async fn restart(&self) -> crate::Result<Beat> {
             let restart = self
                 .connection
                 .command::<Option<String>>("GET")
                 .arg(restart_key(&self.channel))
                 .await?;
 
-            Ok(restart.and_then(|restart| serde_json::from_str(&restart).ok()))
+            Ok(Beat {
+                lapsed: false,
+                elsewhere: Vec::new(),
+                stopped: Vec::new(),
+                restart: restart.and_then(|restart| serde_json::from_str(&restart).ok()),
+            })
         }
 
         /// Keeps the latest event of each cache channel that has a subscriber on this server for
@@ -1113,7 +1223,7 @@ return receivers
 
             if !changes.is_empty() {
                 let joins = changes.values().any(|op| matches!(op, Op::Join { .. }));
-                let known = self.known(&app, state, channel, changes.values(), joins).await;
+                let known = self.known(&app, state, channel, changes.values(), joins, None).await;
                 for op in changes.into_values() {
                     if let Op::Join { socket, ticket, .. } = op {
                         let welcome = known.as_ref().map(|(roster, cached)| Welcome {
@@ -1137,11 +1247,34 @@ return receivers
                     state.lost(&app.log);
                 }
             }
-            if repair.refresh {
-                let known = self.known(&app, state, channel, std::iter::empty(), true).await;
-                let subscribers = app.refresh(channel, known.as_ref().map(|(roster, _)| roster.as_str()));
-                app.log.scaling(|scaling| scaling.refreshed());
-                tracing::debug!(target: TARGET, channel, subscribers, "Channel members sent again");
+            // A server with no subscriber on the channel has nobody to send its members...
+            if repair.refresh && app.holds_presence(channel) {
+                self.read_again(&app, state, channel).await;
+            }
+        }
+
+        /// Reads the members of `channel` for the server's subscribers, who missed a member who
+        /// joined or left.
+        ///
+        /// The members don't go to the subscribers from here. Messages about the channel's
+        /// members from before the read may still wait to be delivered, and would arrive after a
+        /// list that already accounts for them: a member who joined and left again would stay in
+        /// the subscribers' lists for good. So Redis marks the read among the channel's messages,
+        /// and the task that delivers them sends the list when it gets to the mark.
+        async fn read_again(&self, app: &App, state: &State, channel: &str) {
+            if !state.is_sharing() {
+                // What the server knows itself is all there is, and no read to put in its place...
+                app.resend(channel, None);
+                return;
+            }
+            let (key, read) = state.reading(&self.node);
+            match self
+                .known(app, state, channel, std::iter::empty(), true, Some(&key))
+                .await
+            {
+                // The task that delivers the mark may have given up on it, and asked for the members again...
+                Some((roster, _)) => drop(read.send(roster)),
+                None => state.forget_reading(&key),
             }
         }
 
@@ -1155,12 +1288,13 @@ return receivers
             channel: &str,
             changes: impl Iterator<Item = &'a Op>,
             listed: bool,
+            mark: Option<&str>,
         ) -> Option<(String, Option<String>)> {
             if !state.is_sharing() {
                 return None;
             }
             let limit = app.settings.max_listed_members.unwrap_or(MAX_LISTED);
-            let changing = self.change(&app.settings.id, limit, channel, changes, listed);
+            let changing = self.change(&app.settings.id, limit, channel, changes, listed, mark);
             match tokio::time::timeout(PATIENCE, changing).await {
                 Ok(Ok((count, cached, members))) => Some((roster(count, &members), cached)),
                 Ok(Err(_)) | Err(_) => {
@@ -1243,8 +1377,52 @@ return receivers
             }
         }
 
+        /// Expects the member list that this server, `node`, is about to read for its own
+        /// subscribers. Returns the key that marks the read among the scaling channel's messages,
+        /// and where the list goes once it's read.
+        pub(in crate::reverb) fn reading(&self, node: &str) -> (String, oneshot::Sender<String>) {
+            let key = format!("{node}.{}", self.ticket());
+            let (read, list) = oneshot::channel();
+            let mut rosters = self.rosters.lock().unwrap_or_else(PoisonError::into_inner);
+            // A mark the server never received, as when it lost its subscription, leaves its list behind...
+            rosters.retain(|_, reading| reading.since.elapsed() < READING_KEPT);
+            rosters.insert(
+                key.clone(),
+                Reading {
+                    since: Instant::now(),
+                    list,
+                },
+            );
+
+            (key, read)
+        }
+
+        /// Whether this server is reading the member list that `key` marks.
+        pub(in crate::reverb) fn is_reading(&self, key: &str) -> bool {
+            let rosters = self.rosters.lock().unwrap_or_else(PoisonError::into_inner);
+
+            rosters.contains_key(key)
+        }
+
+        /// Stops expecting the member list that `key` marks.
+        pub(in crate::reverb) fn forget_reading(&self, key: &str) {
+            self.rosters.lock().unwrap_or_else(PoisonError::into_inner).remove(key);
+        }
+
+        /// The member list that `key` marks, once the server has read it. `None` when the server
+        /// isn't reading it, the read failed, or its answer takes longer than the mark waits.
+        pub(in crate::reverb) async fn read(&self, key: &str) -> Option<String> {
+            let reading = self
+                .rosters
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(key)?;
+
+            tokio::time::timeout(MARK_WAITS, reading.list).await.ok()?.ok()
+        }
+
         /// What `channel` waits to have put right, which its task now does.
-        fn repaired(&self, app: &str, channel: &str) -> Repair {
+        pub(in crate::reverb) fn repaired(&self, app: &str, channel: &str) -> Repair {
             let mut repairs = self.repairs.lock().unwrap_or_else(PoisonError::into_inner);
 
             repairs
@@ -1414,15 +1592,14 @@ return receivers
     /// server that stopped.
     ///
     /// The task also asks the server to restart when Redis has a request to that the server
-    /// hasn't seen. The request Redis had when the server first read it came before the server
-    /// started, or reached the server over the scaling channel already.
+    /// hasn't [acted on](Restarts), for the requests that didn't reach the server over the
+    /// scaling channel.
     async fn beat(shared: Arc<Shared>, state: Arc<State>, store: Arc<Store>) {
         let mut shutdown = shared.shutdown.subscribe();
         let mut subscription = shared.subscribed.subscribe();
         // Whether the outage that's going on has logged why the server can't reach Redis...
         let mut explained = false;
-        // When the latest request to restart that the server has read was made, `0` when Redis had none...
-        let mut restarted: Option<u64> = None;
+        let mut restarts = Restarts::default();
 
         loop {
             let subscribed = *subscription.borrow_and_update() == Some(true);
@@ -1434,12 +1611,7 @@ return receivers
                 if subscribed {
                     store.heartbeat(&shared).await
                 } else {
-                    Ok(Beat {
-                        lapsed: false,
-                        elsewhere: Vec::new(),
-                        stopped: Vec::new(),
-                        restart: store.restart().await?,
-                    })
+                    store.restart().await
                 }
             };
             // A server that stops doesn't wait for a heartbeat that Redis is slow to answer...
@@ -1453,13 +1625,18 @@ return receivers
                 Err(_) => Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()),
             };
             if let Ok(beat) = &beat {
-                match (restarted, beat.restart) {
-                    (None, restart) => restarted = Some(restart.map_or(0, |restart| restart.at)),
-                    (Some(seen), Some(restart)) if restart.at != seen => {
-                        restarted = Some(restart.at);
-                        shared.restart(restart);
-                    }
-                    _ => {}
+                // Only the first request the server reads is told from an earlier one by when the server started...
+                let started = match restarts.is_first() {
+                    true => tokio::time::timeout(PATIENCE, store.started())
+                        .await
+                        .ok()
+                        .and_then(Result::ok),
+                    false => Some(0),
+                };
+                if let Some(started) = started
+                    && let Some(restart) = restarts.read(beat.restart, started)
+                {
+                    shared.restart(restart);
                 }
             }
             match beat {
@@ -1637,6 +1814,7 @@ return receivers
                 channel: channel.to_owned(),
                 socket: SocketId::from(socket),
                 departed: None,
+                held: false,
             }
         }
 

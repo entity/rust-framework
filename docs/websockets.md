@@ -19,6 +19,7 @@
 - [Restarting and deploying](#restarting-and-deploying)
     - [How a server stops](#how-a-server-stops)
     - [The shutdown timeout](#the-shutdown-timeout)
+    - [The shutdown delay](#the-shutdown-delay)
     - [Restarting servers](#restarting-servers)
     - [Rolling deploys](#rolling-deploys)
 - [Monitoring](#monitoring)
@@ -30,11 +31,11 @@
 <a name="introduction"></a>
 ## Introduction
 
-Laravel ships with Reverb, a local WebSocket server so you can develop realtime features with [broadcasting](broadcasting.md) and Laravel Echo on your machine without running an external service.
+Laravel ships with Reverb, a WebSocket server so you can build realtime features with [broadcasting](broadcasting.md) and Laravel Echo without running an external service.
 
 For example, while building an order tracking page, you can start Reverb alongside your application, dispatch an `OrderShipped` event from a handler, and watch the update arrive in your browser over a local WebSocket connection.
 
-This server is for local development. When you deploy to production, switch your credentials to managed Reverb on [Laravel Cloud](https://laravel.com/cloud). To learn how to broadcast events, authorize private and presence channels, and subscribe from the browser with Echo, check out the [broadcasting guide](broadcasting.md).
+You run the same server on your machine while you develop and, if you choose to host it yourself, [in production](#production), on one server or on several that share their state over Redis. You may also leave the hosting to managed Reverb on [Laravel Cloud](https://laravel.com/cloud), and switch to it by changing your credentials. To learn how to broadcast events, authorize private and presence channels, and subscribe from the browser with Echo, check out the [broadcasting guide](broadcasting.md).
 
 <a name="the-pusher-protocol"></a>
 ### The Pusher protocol
@@ -54,7 +55,7 @@ Reverb doesn't need access to your database or sessions. When a browser subscrib
 <a name="installation"></a>
 ## Installation
 
-The local Reverb server is enabled through the optional `reverb` Cargo feature, which is off by default so applications that don't run it don't compile its dependencies. Add `reverb` to the features your application already enables for `laravel-rust` in `Cargo.toml`:
+The Reverb server is enabled through the optional `reverb` Cargo feature, which is off by default so applications that don't run it don't compile its dependencies. Add `reverb` to the features your application already enables for `laravel-rust` in `Cargo.toml`:
 
 ```toml
 [dependencies]
@@ -98,13 +99,14 @@ REVERB_HOST=localhost
 REVERB_PORT=8080
 ```
 
-You may also configure three optional server settings in `.env` when your setup needs them:
+You may also configure four optional server settings in `.env` when your setup needs them:
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `REVERB_SERVER_PATH` | Empty | Prefixes every Reverb route with a path, such as `/reverb`, when a reverse proxy forwards a subpath to Reverb. |
 | `REVERB_MAX_REQUEST_SIZE` | `10000` | Sets the largest HTTP request Reverb accepts, in bytes. Larger requests receive a `413` response. |
 | `REVERB_SERVER_SHUTDOWN_TIMEOUT` | `4` | How many seconds the server may take to [stop](#the-shutdown-timeout) once it's told to. |
+| `REVERB_SERVER_SHUTDOWN_DELAY` | `0` | How many seconds the server [keeps serving](#the-shutdown-delay) after it's told to stop, while its health check fails. |
 
 `REVERB_MAX_REQUEST_SIZE` counts a request's line and headers along with its body, for the HTTP API your application publishes through and for the request a browser opens its WebSocket with. A browser sends your site's cookies with that request when Reverb is on the same domain, so raise the limit if your cookies are large and browsers are answered `413` instead of connecting.
 
@@ -172,7 +174,7 @@ Reverb checks that idle connections are still alive and caps message sizes and s
 
 A connection that would put its application over `REVERB_APP_MAX_CONNECTIONS` is refused with error `4004`, whatever its origin, and one from an origin that isn't allowed with error `4009`.
 
-Reverb doesn't limit how many members a presence channel has. `REVERB_APP_MAX_LISTED_MEMBERS` limits how many of them a new subscriber is sent, since a list of every member of a very large channel is a large message to build for each subscriber. A channel with more members still accepts subscribers, reports its full member `count`, and tells every subscriber of the members who join and leave. Echo's `here` callback then receives the listed members only. When the variable is unset, a server on its own lists every member, and servers that [scale](#shared-state) list 10,000. Pusher, by comparison, limits a presence channel to 100 members by default and refuses the subscribers beyond them.
+Reverb doesn't limit how many members a presence channel has. `REVERB_APP_MAX_LISTED_MEMBERS` limits how many of them a new subscriber is sent, since a list of every member of a very large channel is a large message to build for each subscriber. A channel with more members still accepts subscribers, reports its full member `count`, and tells every subscriber of the members who join and leave. Echo's `here` callback then receives the listed members only. When the variable is unset, a server on its own lists every member, and servers that [scale](#shared-state) list 10,000. Pusher's hosted service, by comparison, [documents](https://pusher.com/docs/channels/using_channels/presence-channels/) a maximum of 100 members for a presence channel.
 
 <a name="client-events"></a>
 ### Client events
@@ -303,10 +305,12 @@ Each server writes its deadline on a task that does nothing else, so a server th
 
 Size your Redis server for one small hash field per presence connection, each presence member's `channel_data` once per channel, and the latest event of each cache channel. Use a server that doesn't evict keys, such as one with the `noeviction` policy, and turn persistence on if your Redis server may restart. If Redis loses these keys, the servers write their members again within ten minutes, and every subscriber then receives a `member_added` for members it already knows.
 
+Keep that Redis server responsive. A server's heartbeat shares one Redis connection with the rest of what the server writes, and Redis runs one command at a time, so a heartbeat waits behind whatever Redis is busy with: a slow command from another application on the same Redis server, or Reverb's own cleanup after a large server stopped, which it does 1,024 connections at a time. A heartbeat that takes longer than five seconds has the server [keep its own state](#when-redis-is-unavailable) until the next one succeeds, and three in a row have the others take it for stopped. A connection of its own for the heartbeat wouldn't change that, since the wait is in Redis.
+
 <a name="cache-channels-across-servers"></a>
 #### Cache channels across servers
 
-When your application publishes an event to a cache channel (`cache-*`, `private-cache-*`, or `presence-cache-*`), the server that publishes it also stores it in Redis, just before it publishes it. The two aren't one transaction, so that a Redis server that has run out of memory, and refuses to store the event, still delivers it and the events published along with it. Reverb logs a warning when that starts and a message when Redis stores the events again. When two servers publish to the same cache channel in the same instant, the event Redis keeps may be the other one of the two. A new subscriber receives that event from Redis whichever server it connects to, even when the channel had no subscribers at the time, or `pusher:cache_miss` when Redis has none.
+When your application publishes an event to a cache channel (`cache-*`, `private-cache-*`, or `presence-cache-*`), the server that publishes it also stores it in Redis, in the same step as it publishes it, so the event Redis keeps for a channel is the last one the servers received for it, whichever servers publish to the channel at the same moment. A Redis server that has run out of memory refuses to store the event, and still delivers it and the events published along with it. Reverb logs a warning when that starts and a message when Redis stores the events again. A new subscriber receives that event from Redis whichever server it connects to, even when the channel had no subscribers at the time, or `pusher:cache_miss` when Redis has none.
 
 Redis keeps the event for 30 minutes after it was published, however many subscribers come and go, and for longer while a server has a subscriber on the channel: every ten minutes each server extends the events of the cache channels it has subscribers on by another 30 minutes. That differs from a server that doesn't scale, which forgets a cache channel's event as soon as the channel's last subscriber leaves, because the servers don't track when a channel empties across the whole cluster.
 
@@ -331,7 +335,7 @@ Each server delivers what it receives from Redis on a few background tasks, one 
 Two kinds of message are treated differently, because losing them would leave something wrong rather than something missing:
 
 - A request to terminate a user's connections is never dropped. The server carries it out as it reads it from Redis, without queueing it.
-- When the server has to drop a presence channel's `member_added` or `member_removed`, its subscribers to that channel would keep a member list that's wrong. The server reads the channel's members from Redis and sends them to each of those subscribers in a new `pusher_internal:subscription_succeeded` message, once for however many changes it dropped in the meantime. Pusher clients replace their member list with it, and `pusher-js` fires `pusher:subscription_succeeded` again, so Echo's `here` callback runs with the current members. The connections stay open, so a server that's behind isn't given reconnects to deal with as well. Reverb counts each list it sends this way in `reverb_scaling_members_resent_total`.
+- When the server has to drop a presence channel's `member_added` or `member_removed`, its subscribers to that channel would keep a member list that's wrong. The server reads the channel's members from Redis and sends them to each of those subscribers in a new `pusher_internal:subscription_succeeded` message, once for however many changes it dropped in the meantime. `pusher-js` replaces its member list with it and fires `pusher:subscription_succeeded` again, so Echo's `here` callback runs with the current members, and so does a callback you passed to Echo's `subscribed`: don't do there what should happen once per connection. Other Pusher client libraries may not expect a second `subscription_succeeded` for a channel, and keep the list they had. The server sends the list in its place among the channel's messages: after the members who joined and left before it read the list, and before those who do afterwards. The connections stay open, so a server that's behind isn't given reconnects to deal with as well. A server with no subscriber on the channel reads nothing. Reverb counts each list it sends this way in `reverb_scaling_members_resent_total`.
 
 The backlog that's bounded is Reverb's own. Before it, the Redis client library keeps every message it has read from the socket until Reverb takes it, and that buffer has no limit. Reverb takes each message immediately and does almost nothing with it at that point, so the buffer only grows if a server is starved of CPU altogether. Watch `reverb_scaling_received_total` against `reverb_scaling_published_total` on the other servers if you suspect that.
 
@@ -446,7 +450,7 @@ Each application needs an ID and a key of its own, since browsers name their app
 <a name="running-the-server"></a>
 ## Running the server
 
-Once you enable the `reverb` feature and set your credentials in `.env`, start the local Reverb server using the `reverb:start` command:
+Once you enable the `reverb` feature and set your credentials in `.env`, start the Reverb server using the `reverb:start` command:
 
 ```shell
 laravel reverb:start
@@ -491,16 +495,16 @@ With `--debug` enabled, Reverb prints connections opening and closing, channels 
 <a name="how-a-server-stops"></a>
 ### How a server stops
 
-A Reverb server stops when it receives `SIGTERM` or `SIGINT` (`Ctrl+C`), or when [`reverb:restart`](#restarting-servers) tells it to. It doesn't drop its connections. Within its [shutdown timeout](#the-shutdown-timeout), it does the following, in this order:
+A Reverb server stops when it receives `SIGTERM` or `SIGINT` (`Ctrl+C`), or when [`reverb:restart`](#restarting-servers) tells it to. It doesn't drop its connections. From that moment `GET /up` answers `503` instead of `200`. After its [shutdown delay](#the-shutdown-delay), if you've set one, and within its [shutdown timeout](#the-shutdown-timeout), it does the following, in this order:
 
-1. It closes its listening socket, so it accepts no new WebSocket connections or HTTP API requests, and a load balancer sends them to another server. Requests that are in progress finish. The [metrics address](#metrics-address) keeps answering until the process exits.
-2. It tells its connections to connect again, one after another at an even pace rather than all at once, so the servers that take them over don't receive every browser in the same instant. Each connection first receives the messages already queued for it, then a `pusher:error` with code `4200`, and is then closed with the WebSocket close code `4200` and the [reason](#logs) `drained`. Until its turn, a connection is served as usual.
+1. It closes its listening socket, so it accepts no new WebSocket connections or HTTP API requests. Requests that are in progress finish. The [metrics address](#metrics-address) keeps answering until the process exits.
+2. It tells its connections to connect again, one after another at an even pace rather than all at once, so the servers that take them over don't receive every browser in the same instant. Each connection first receives the messages already queued for it, and is then closed with the WebSocket close code `4200`, which Reverb logs with the [reason](#logs) `drained`. Until its turn, a connection is served as usual.
 3. With [scaling](#scaling) on, it waits up to a second after its last connection has closed, so that the browsers have reached another server. Meanwhile it keeps the presence members of the connections it closed in Redis.
 4. With scaling on, it publishes the events that are still in its queue, and makes the presence changes that are still waiting.
 5. With scaling on, it takes itself out of the cluster: it removes its connections from the presence member lists, its deadline, and its connection counts from Redis. A member whose only connection was on this server leaves with one `member_removed`, and a member who is connected to another server by then doesn't leave. The other servers don't wait 15 seconds for its deadline to pass, and stop counting its connections towards `REVERB_APP_MAX_CONNECTIONS` with their next heartbeat, within five seconds.
 6. It exits with status `0`.
 
-Pusher clients such as `pusher-js`, which Echo uses, reconnect immediately when a connection closes with a code from `4200` to `4299`, and subscribe to their channels again. Once a connection is established they decide that from the close code alone, not from the `pusher:error` message, and wait a second before they reconnect when a connection closes without a code. Reverb closes with code `4201` in the same way when a connection doesn't answer its ping. The browser authorizes its private and presence channels again as it does on any reconnect. A presence member who has subscribed again on another server before step 5 never leaves the channel for the other members, and causes no `member_added` either. One who takes longer leaves, and joins again when they're back. While the stopping server [can't reach Redis](#when-redis-is-unavailable), its members leave as their connections close.
+Pusher clients such as `pusher-js`, which Echo uses, reconnect immediately when a connection closes with a code from `4200` to `4299`, and subscribe to their channels again. Once a connection is established they decide that from the close code alone, and wait a second before they reconnect when a connection closes without one. `pusher-js` reports the close as an `error` event with that code, so Reverb doesn't send a `pusher:error` message ahead of it, which would report the same thing twice. Reverb closes with code `4201` when a connection doesn't answer its ping. The browser authorizes its private and presence channels again as it does on any reconnect. A presence member who has subscribed again on another server before step 5 never leaves the channel for the other members, and causes no `member_added` either. One who takes longer leaves, and joins again when they're back. While the stopping server [can't reach Redis](#when-redis-is-unavailable), its members leave as their connections close.
 
 The Pusher protocol doesn't replay events, so a browser misses the events that are published between the moment its server tells it to connect again and the moment it has subscribed on another server, as it does during any reconnect. That's typically a few tens of milliseconds, plus a channel authorization request for private and presence channels. Events that reached the stopping server before a connection's turn are delivered to it first.
 
@@ -509,7 +513,7 @@ On Unix, Reverb also stops on `SIGTSTP` (`Ctrl+Z`), as PHP Reverb does. A suspen
 <a name="the-shutdown-timeout"></a>
 ### The shutdown timeout
 
-`REVERB_SERVER_SHUTDOWN_TIMEOUT` is how many seconds a server may take to stop, from the signal to the exit. The default is `4`, which fits within the 5 seconds that Fly.io and many other platforms give a process before they kill it.
+`REVERB_SERVER_SHUTDOWN_TIMEOUT` is how many seconds a server may take to stop, from the signal, or the end of its [shutdown delay](#the-shutdown-delay), to the exit. The default is `4`, which fits within the 5 seconds that Fly.io and many other platforms give a process before they kill it.
 
 ```ini
 REVERB_SERVER_SHUTDOWN_TIMEOUT=25
@@ -522,7 +526,7 @@ The server divides that time as follows:
 
 When the time is up, the server exits regardless. A connection that hasn't closed by then is cut off, and is the only kind logged with the reason `stopped`. Queued events that couldn't be published in time are lost, and a server that couldn't take itself out of the cluster is cleaned up by the others once its deadline passes, as a crashed server is.
 
-A server holding many connections should get a longer timeout, so that it hands them over more slowly: at 25 seconds, 20,000 connections reconnect at 1,000 per second. Set the timeout below the time your process manager or platform waits before it kills the process, and raise that if you need to:
+A server holding many connections should get a longer timeout, so that it hands them over more slowly: at 25 seconds, 20,000 connections reconnect at 1,000 per second. Set the timeout, plus the [shutdown delay](#the-shutdown-delay) if you use one, below the time your process manager or platform waits before it kills the process, and raise that if you need to:
 
 | Platform | Setting | Default |
 | --- | --- | --- |
@@ -533,6 +537,29 @@ A server holding many connections should get a longer timeout, so that it hands 
 | Supervisor | `stopwaitsecs` | 10 seconds |
 
 `0` closes every connection at once, without waiting for them to close, for queued events, or to leave the cluster.
+
+<a name="the-shutdown-delay"></a>
+### The shutdown delay
+
+A server that's told to stop closes its listening socket, so whatever still sends it connections and requests gets them refused. Few load balancers stop sending the moment a server is told to stop:
+
+- Kubernetes sends `SIGTERM` and removes the pod from its Service's endpoints at the same time, and the proxies learn of the removal a moment later.
+- Load balancers that poll a health check, such as AWS's ALB and NLB or Google Cloud's, only take a server out after it has failed several checks in a row.
+
+Until then, a browser that's routed to the stopping server fails to connect and tries again, and an event your application publishes through it fails with a connection error, which Laravel reports as a failed broadcast.
+
+`REVERB_SERVER_SHUTDOWN_DELAY` closes that gap. For that many seconds after the server is told to stop, it serves exactly as before, and only `GET /up` changes: it answers `503` with `{"health":"STOPPING"}`. The load balancer takes the server out meanwhile, and the server then stops as described above, with nothing left to refuse.
+
+```ini
+REVERB_SERVER_SHUTDOWN_DELAY=15
+REVERB_SERVER_SHUTDOWN_TIMEOUT=10
+```
+
+Set the delay to a little more than your load balancer needs to notice: its health check's interval times the number of failures it waits for, plus a few seconds. The delay comes before the shutdown timeout, so the platform has to give the process both: with the settings above, a Kubernetes `terminationGracePeriodSeconds` of 30 leaves five seconds to spare. The default is `0`, which suits a platform whose proxy stops routing to a machine as it stops it, and a server on your own machine.
+
+On Kubernetes you can have the pod wait instead, with a `preStop` hook that sleeps, since Kubernetes sends `SIGTERM` only after the hook. The server then doesn't fail its health check during the wait, which doesn't matter there, as the endpoint is removed regardless. The hook's time counts towards the grace period as the delay does.
+
+A server that's told to [restart](#restarting-servers) waits out the same delay before it stops.
 
 <a name="restarting-servers"></a>
 ### Restarting servers
@@ -550,7 +577,9 @@ How the signal reaches the servers depends on whether they [scale](#scaling):
 - With scaling on, `reverb:restart` publishes a `restart` message on the scaling channel, which every subscribed server acts on at once. In the same step it stores the request in Redis under `reverb:restart`, where `reverb` is your `REVERB_SCALING_CHANNEL`, for an hour. A server that wasn't subscribed at that moment, because it was reconnecting to Redis, reads the request with its next heartbeat, within five seconds of reaching Redis again.
 - Without scaling, `reverb:restart` stores the request in your application's default [cache store](cache.md) under `laravel:reverb:restart`, and each server reads that key every five seconds, as PHP Reverb does. The store has to be one the server's process shares, such as `database` or `redis`. `reverb:restart` warns you when the default store is `memory`, which only reaches the process that wrote it, and fails when it's `discard`.
 
-Either way, a server only acts on a request that was made after it started, so the servers your process manager starts again don't restart a second time. Run `reverb:restart` with the same `.env` as the servers, so that it finds the same Redis connection, scaling channel, and cache store.
+With scaling on, `reverb:restart` says how many servers received the message, and warns you when none did. Without it, the command can't tell how many servers read the cache.
+
+Either way, a server only acts on a request that was made after it started, so the servers your process manager starts again don't restart a second time. It tells by the time the request was made, even when it reads the request late, for example because it couldn't reach Redis at first. With scaling on that time is Redis's own, so the servers' clocks don't matter. Without scaling it's the clock of the machine that ran `reverb:restart`, which has to agree with the servers' clocks: a server only reads the request for the first time after it started, and ignores one from a machine whose clock is behind its own start. Run `reverb:restart` with the same `.env` as the servers, so that it finds the same Redis connection, scaling channel, and cache store.
 
 By default every server begins to stop as soon as it hears of the request, so for a few seconds a cluster has no server accepting connections, and browsers keep retrying until the first one is back. To avoid that, pass `--spread` with a number of seconds, up to 3600:
 
@@ -566,14 +595,14 @@ Each server then waits for a random time of its own, between zero and that many 
 With [scaling](#scaling) on, you can replace the servers of a cluster one at a time without your users noticing more than a reconnect:
 
 1. Start a server of the new release, or let your platform do so, and wait until it answers `GET /up`.
-2. Send `SIGTERM` to a server of the old release. Your load balancer stops routing to it as soon as its listening socket closes, and its browsers reconnect to the other servers over the following seconds.
+2. Send `SIGTERM` to a server of the old release. Its health check fails from that moment, and once your load balancer has stopped routing to it, which the [shutdown delay](#the-shutdown-delay) gives it time for, its browsers reconnect to the other servers over the following seconds.
 3. Wait for it to exit, then repeat with the next server.
 
 Most platforms do this for you: Fly.io's `rolling` deploy strategy, a Kubernetes `RollingUpdate`, and similar. Check three things in their configuration:
 
-- The platform's stop timeout is longer than `REVERB_SERVER_SHUTDOWN_TIMEOUT`, as [above](#the-shutdown-timeout). Otherwise the platform kills the server before it has handed its connections over, published its queue, and left the cluster.
+- The platform's stop timeout is longer than `REVERB_SERVER_SHUTDOWN_DELAY` and `REVERB_SERVER_SHUTDOWN_TIMEOUT` together, as [above](#the-shutdown-timeout). Otherwise the platform kills the server before it has handed its connections over, published its queue, and left the cluster.
 - The servers that remain have room for the connections of the one that stops, both in memory and in `REVERB_APP_MAX_CONNECTIONS`. While a server is stopping, its remaining connections still count towards that limit.
-- The load balancer's health check uses `GET /up` on the server's own port. A stopping server refuses connections on that port from the first moment, so the health check fails and new browsers go elsewhere.
+- The load balancer's health check uses `GET /up` on the server's own port, and `REVERB_SERVER_SHUTDOWN_DELAY` is longer than the balancer takes to act on a failing check. A stopping server answers `503` there during the delay, and refuses connections on that port afterwards. Without a delay, the browsers and published events that the balancer still sends the server in the meantime are refused.
 
 While you deploy a release that adds the [shared state](#shared-state) to servers of one that doesn't have it, the old servers keep their own member lists. Until the last of them is replaced, a new subscriber on a new server isn't told of the members on the old ones, and a user who is connected to both kinds joins and leaves twice.
 
@@ -600,6 +629,7 @@ Each entry names the connection by its socket ID in `socket`, and the `channel` 
 | `Reverb server started` | `debug` | `address` |
 | `Reverb server stopped` | `debug` | |
 | `Reverb was told to restart` | `info` | `delay_ms` |
+| `Reverb was told to stop, and fails its health check until it does` | `info` | `delay` |
 | `Reverb is stopping, and telling its connections to connect again` | `info` | `connections`, `timeout` |
 | `Reverb closed its connections` | `info` | `drained`, `remaining` |
 | `Reverb closed its connections and left its cluster` | `info` | `drained`, `remaining`, `flushed`, `deregistered` |
@@ -708,7 +738,7 @@ The metrics of a stopping server are served until its process exits, so a scrape
 <a name="production"></a>
 ## Production
 
-A single `reverb:start` server keeps all connections and channel state in memory, which suits local development. With [scaling](#scaling) on, you can run several servers behind a load balancer: they share their events, presence members, cache channels, and connection limit over Redis, and answer the HTTP API for the whole cluster. You can [restart and deploy](#restarting-and-deploying) such a cluster one server at a time: a server that stops tells its browsers to reconnect, a few at a time, publishes what it has queued, and leaves the cluster before it exits. Its [logs and metrics](#monitoring) show you what the servers you run yourself are doing.
+You can host Reverb yourself. A single `reverb:start` server keeps all connections and channel state in memory, which suits local development and applications that one server can carry and that can afford its browsers reconnecting when it restarts. With [scaling](#scaling) on, you can run several servers behind a load balancer: they share their events, presence members, cache channels, and connection limit over Redis, and answer the HTTP API for the whole cluster. You can [restart and deploy](#restarting-and-deploying) such a cluster one server at a time: a server that stops tells its browsers to reconnect, a few at a time, publishes what it has queued, and leaves the cluster before it exits. Its [logs and metrics](#monitoring) show you what the servers you run yourself are doing.
 
 Some things stay with each server, and are worth knowing before you rely on a cluster:
 
@@ -718,7 +748,7 @@ Some things stay with each server, and are worth knowing before you rely on a cl
 - Rate limits, the ping that checks a connection is alive, and the [metrics](#metrics) are per server, and `REVERB_APP_MAX_CONNECTIONS` is enforced with counts that are up to five seconds old.
 - Reverb doesn't terminate TLS for a cluster or balance connections across it: put a load balancer that supports WebSockets in front of the servers.
 
-In production, use managed Reverb on [Laravel Cloud](https://laravel.com/cloud), which handles TLS and scaling for you. Point your production `REVERB_APP_ID`, `REVERB_APP_KEY`, `REVERB_APP_SECRET`, `REVERB_HOST`, `REVERB_PORT`, and `REVERB_SCHEME` variables at your Laravel Cloud Reverb cluster, and your application will publish to it without running `reverb:start`.
+If you'd rather not run the servers, their load balancer, and their Redis server yourself, use managed Reverb on [Laravel Cloud](https://laravel.com/cloud), which handles TLS and scaling for you. Point your production `REVERB_APP_ID`, `REVERB_APP_KEY`, `REVERB_APP_SECRET`, `REVERB_HOST`, `REVERB_PORT`, and `REVERB_SCHEME` variables at your Laravel Cloud Reverb cluster, and your application will publish to it without running `reverb:start`.
 
 <a name="differences-from-php-reverb"></a>
 ### Differences from PHP Reverb

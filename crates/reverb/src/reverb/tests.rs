@@ -100,6 +100,17 @@ impl Server {
         Self::serving(reverb, window, scaling).await
     }
 
+    /// A server that keeps serving for `delay` once it's told to stop, and then takes at most `window` to.
+    async fn stopping_after(delay: Duration, window: Duration) -> Self {
+        let reverb = Reverb {
+            apps: vec![Settings::new("app", "key", SECRET)],
+            shutdown_delay: delay.into(),
+            ..Reverb::default()
+        };
+
+        Self::serving(reverb, window, None).await
+    }
+
     /// A server with the settings `reverb`, which may name several applications.
     async fn serving(reverb: Reverb, window: Duration, scaling: Option<Redis>) -> Self {
         let log = Log::default().measured();
@@ -307,23 +318,39 @@ impl Browser {
         self.socket.send(WsMessage::text(message.to_string())).await.unwrap();
     }
 
-    /// The messages up to the error that tells the browser to connect again, which the server sends as it stops,
-    /// after which it closes the connection.
+    /// The messages up to the close frame that tells the browser to connect again, which a server sends as it
+    /// stops. Pusher clients connect again at once on its code, and after a second without one. No `pusher:error`
+    /// comes before it, which they'd report as a second error.
     async fn drained(&mut self) -> Vec<Value> {
         let mut received = Vec::new();
         loop {
-            let message = self.receive().await;
-            if message["event"] == "pusher:error" {
-                assert_eq!(
-                    message["data"],
-                    json!({ "code": 4200, "message": "Server is stopping" })
-                );
-                break;
+            let message = tokio::time::timeout(Duration::from_secs(5), self.socket.next())
+                .await
+                .expect("a message within five seconds")
+                .expect("an open connection")
+                .unwrap();
+            match message {
+                WsMessage::Close(frame) => {
+                    let frame = frame.expect("a close frame with a code");
+                    assert_eq!(
+                        (u16::from(frame.code), frame.reason.as_str()),
+                        (4200, "Server is stopping")
+                    );
+                    break;
+                }
+                message => {
+                    let mut message: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                    assert_ne!(message["event"], "pusher:error", "{message}");
+                    if let Some(Value::String(data)) = message.get("data")
+                        && let Ok(data) = serde_json::from_str::<Value>(data)
+                    {
+                        message["data"] = data;
+                    }
+                    received.push(message);
+                }
             }
-            received.push(message);
         }
-        // Pusher clients connect again at once on this code, and after a second without one...
-        assert_eq!(self.closed().await, Some(4200));
+        self.closed().await;
 
         received
     }

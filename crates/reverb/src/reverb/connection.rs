@@ -267,10 +267,9 @@ impl Connection {
 
         let reason = loop {
             tokio::select! {
-                () = &mut drained => {
-                    self.fail(PusherError::Stopping);
-                    break Reason::Drained;
-                }
+                // The code the connection closes with tells the browser to connect again. A `pusher:error` as...
+                // well would have Pusher clients report the same error twice...
+                () = &mut drained => break Reason::Drained,
                 () = &mut closed => {
                     break if closer.slow.load(Ordering::Relaxed) {
                         Reason::Slow

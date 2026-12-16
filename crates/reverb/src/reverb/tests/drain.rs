@@ -69,7 +69,7 @@ async fn a_server_that_stops_tells_its_connections_to_connect_again_one_after_an
         "{metrics}"
     );
     assert!(
-        metrics.contains("reverb_errors_total{app=\"app\",code=\"4200\"} 40\n"),
+        metrics.contains("reverb_errors_total{app=\"app\",code=\"4200\"} 0\n"),
         "{metrics}"
     );
     assert!(metrics.contains("\nreverb_connections{app=\"app\"} 0\n"), "{metrics}");
@@ -260,4 +260,63 @@ async fn a_server_waits_a_time_of_its_own_before_it_restarts_unless_its_told_to_
     server.await.unwrap().unwrap();
     // The one wait in sixty thousand that would have ended by now proves nothing either way...
     assert!(delay < 60 || started.elapsed() < Duration::from_secs(4));
+}
+
+/// The status and body of `GET /up`, which a load balancer checks.
+async fn health(server: &Server) -> (u16, serde_json::Value) {
+    use tower::ServiceExt as _;
+
+    let request = axum::http::Request::get("/up").body(axum::body::Body::empty()).unwrap();
+    let response = server.router.clone().oneshot(request).await.unwrap();
+    let status = response.status().as_u16();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+
+    (status, serde_json::from_slice(&body).unwrap())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_thats_told_to_stop_fails_its_health_check_and_serves_until_its_delay_has_passed() {
+    let (lines, _guard) = Lines::capture();
+    let (delay, window) = (Duration::from_secs(10), Duration::from_secs(2));
+    let mut server = Server::stopping_after(delay, window).await;
+    let mut browser = server.browser().await;
+    browser.subscribe("orders", None).await;
+    assert_eq!(health(&server).await, (200, json!({ "health": "OK" })));
+
+    let started = Instant::now();
+    server.terminate();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    // A load balancer that checks the server's health takes it out, while the server refuses nothing the
+    // balancer still sends it: connections, the events the application publishes, and the browsers it has...
+    assert_eq!(health(&server).await, (503, json!({ "health": "STOPPING" })));
+    let mut late = server.browser().await;
+    let (status, _) = server
+        .publish(json!({ "name": "OrderShipped", "channel": "orders", "data": "{}" }))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(browser.receive().await["event"], "OrderShipped");
+    let (_, metrics) = server.metrics().await;
+    assert!(metrics.contains("\nreverb_draining 0\n"), "{metrics}");
+    tokio::time::sleep(delay - Duration::from_secs(2)).await;
+    late.send(json!({ "event": "pusher:ping" })).await;
+    assert_eq!(late.receive().await["event"], "pusher:pong");
+    assert!(started.elapsed() < delay);
+
+    // Once the delay has passed the server stops as it does without one, within its window...
+    browser.drained().await;
+    late.drained().await;
+    server.stopped(window + Duration::from_secs(2)).await;
+    assert!(started.elapsed() >= delay, "{:?}", started.elapsed());
+    assert!(started.elapsed() < delay + window, "{:?}", started.elapsed());
+    assert!(TcpStream::connect(server.address).await.is_err());
+
+    let told = &lines.logged("Reverb was told to stop, and fails its health check until it does")[0];
+    assert_eq!((&told["level"], &told["fields"]["delay"]), (&json!("INFO"), &json!(10)));
+    assert_eq!(
+        lines
+            .logged("Reverb is stopping, and telling its connections to connect again")
+            .len(),
+        1
+    );
 }

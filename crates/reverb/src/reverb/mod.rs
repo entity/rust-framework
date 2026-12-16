@@ -27,6 +27,7 @@ mod tls;
 
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::Router;
@@ -59,6 +60,8 @@ const LOG_CAPACITY: usize = 1024;
 /// State that every request and connection shares.
 struct Shared {
     apps: Vec<Arc<App>>,
+    /// Whether the server has been told to stop, from when its health check fails.
+    stopping: AtomicBool,
     /// Set once the server begins to stop, which tells each connection when to close. Only
     /// connections subscribe to it, so it's closed once every connection has closed.
     drain: watch::Sender<Option<Drain>>,
@@ -95,6 +98,7 @@ impl Shared {
     fn new(apps: Vec<Arc<App>>, writers: Writers, log: Log, node: Arc<Node>) -> Self {
         Self {
             apps,
+            stopping: AtomicBool::new(false),
             drain: watch::Sender::new(None),
             shutdown: watch::Sender::new(false),
             writers: Arc::new(writers),
@@ -244,6 +248,8 @@ struct Server {
     cluster: Option<scaling::Running>,
     /// How long the server may take to stop.
     window: Duration,
+    /// How long the server keeps serving once it's told to stop, before it begins to.
+    delay: Duration,
 }
 
 impl Server {
@@ -267,10 +273,12 @@ impl Server {
             shared,
             cluster,
             window: *settings.shutdown_timeout,
+            delay: *settings.shutdown_delay,
         }
     }
 
-    /// Serves on `listener` until `stop` says to stop, then stops within the server's window:
+    /// Serves on `listener` until `stop` says to stop. From then on its health check fails, and
+    /// after the server's delay it stops within its window:
     ///
     /// 1. The server stops accepting connections and requests, and finishes the requests in
     ///    progress.
@@ -296,6 +304,7 @@ impl Server {
             router,
             cluster,
             window,
+            delay,
         } = self;
         let address = listener.local_addr()?;
         let (close, closed) = oneshot::channel::<()>();
@@ -331,6 +340,20 @@ impl Server {
             tokio::select! {
                 served = &mut server => return served,
                 () = stop.wait(&shared) => {}
+            }
+            // The health check fails from now on. A load balancer needs a few checks to notice, so the server...
+            // serves as before for as long as it's given to, and refuses nothing a balancer still sends it...
+            shared.stopping.store(true, Ordering::Relaxed);
+            if !delay.is_zero() {
+                tracing::info!(
+                    target: TARGET,
+                    delay = delay.as_secs(),
+                    "Reverb was told to stop, and fails its health check until it does"
+                );
+                tokio::select! {
+                    served = &mut server => return served,
+                    () = tokio::time::sleep(delay) => {}
+                }
             }
 
             // A member who connects to another server while this one stops shouldn't leave in between...
