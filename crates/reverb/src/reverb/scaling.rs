@@ -880,6 +880,36 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
         }
     }
 
+    /// The commands that publish `batch` on `channel`, each message with its place among
+    /// `sequences`, and apart from them the ones that remember the events for cache channels, if
+    /// there are any.
+    fn pipelines(
+        store: &Store,
+        channel: &str,
+        node: u64,
+        batch: &[Envelope],
+        sequences: RangeInclusive<u64>,
+    ) -> (::redis::Pipeline, Option<::redis::Pipeline>) {
+        let mut publishes = ::redis::pipe();
+        let mut cached = ::redis::pipe();
+        let mut remembers = false;
+        for (envelope, sequence) in batch.iter().zip(sequences) {
+            let message = Stamped {
+                envelope,
+                node,
+                sequence: Some(sequence),
+            };
+            remembers |= store.remember(&mut cached, envelope);
+            publishes
+                .cmd("PUBLISH")
+                .arg(channel)
+                .arg(frame::json(&message))
+                .ignore();
+        }
+
+        (publishes, remembers.then_some(cached))
+    }
+
     /// What waits to be published: the server's messages, and apart from them its client events.
     struct Outgoing {
         messages: mpsc::Receiver<Envelope>,
@@ -897,8 +927,10 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
     /// only. A publish that fails may have reached Redis, so the server tells `echoes` which
     /// messages it delivered itself, and delivers none that came back already.
     ///
-    /// An event for a cache channel is also remembered in `store`, in the same transaction as it's
-    /// published, so the event Redis remembers is the last one the servers received.
+    /// An event for a cache channel is also remembered in `store`, just before it's published. The
+    /// two aren't one transaction: a Redis server that's out of memory refuses to remember the
+    /// event, and would then refuse the transaction's other messages with it, while it still
+    /// publishes them on their own.
     ///
     /// Once the server stops, the task publishes what's still queued, counts it in `flushed`, and
     /// ends. The server's connections have closed by then, so nothing more is queued.
@@ -919,6 +951,8 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
         let mut subscription = shared.subscribed.subscribe();
         let mut batch = Vec::with_capacity(BATCH);
         let mut failing = false;
+        // Whether Redis is refusing to remember the events of cache channels...
+        let mut forgetting = false;
         let mut stopping = false;
         let node = shared.node.id();
         // The sequence number of the next message the server publishes...
@@ -968,25 +1002,32 @@ return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart 
             if subscribed {
                 echoes.assigned.store(*sequences.end(), Ordering::Relaxed);
             }
-            let mut pipeline = ::redis::pipe();
-            let mut remembers = false;
-            for (envelope, sequence) in batch.iter().zip(sequences.clone()) {
-                let message = Stamped {
-                    envelope,
-                    node,
-                    sequence: Some(sequence),
+            let (pipeline, cached) = pipelines(&store, &channel, node, &batch, sequences.clone());
+            // Redis refuses to remember an event when it's out of memory, and still publishes...
+            let published = subscribed
+                && {
+                    let (mut remembering, mut publishing) = (connection.clone(), connection.clone());
+                    let remember = async {
+                        match &cached {
+                            Some(cached) => cached.query_async::<()>(&mut remembering).await.is_ok(),
+                            None => true,
+                        }
+                    };
+                    let (remembered, published) = tokio::join!(remember, pipeline.query_async::<()>(&mut publishing));
+                    if remembered == forgetting {
+                        forgetting = !remembered;
+                        if forgetting {
+                            tracing::warn!(
+                                target: TARGET,
+                                "Reverb can't store the latest event of its cache channels in Redis, so new subscribers may miss it"
+                            );
+                        } else {
+                            tracing::info!(target: TARGET, "Reverb is storing the latest event of its cache channels again");
+                        }
+                    }
+
+                    published.is_ok()
                 };
-                remembers |= store.remember(&mut pipeline, envelope);
-                pipeline
-                    .cmd("PUBLISH")
-                    .arg(&channel)
-                    .arg(frame::json(&message))
-                    .ignore();
-            }
-            if remembers {
-                pipeline.atomic();
-            }
-            let published = subscribed && pipeline.query_async::<()>(&mut connection.clone()).await.is_ok();
             // A message keeps its sequence number once it may have reached Redis...
             if subscribed {
                 next = sequences.end() + 1;

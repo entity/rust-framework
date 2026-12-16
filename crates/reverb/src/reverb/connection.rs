@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
@@ -69,7 +69,19 @@ pub(super) async fn upgrade(
 async fn refuse(mut socket: WebSocket, error: PusherError, log: &Log) {
     log.record(Activity::Refused { error });
     let _ = timeout(WRITE_TIMEOUT, socket.send(WsMessage::Text(error.frame()))).await;
-    let _ = timeout(WRITE_TIMEOUT, socket.send(WsMessage::Close(None))).await;
+    // The message says why. Only a server that's stopping closes with its code, so the browser connects again...
+    // right away whichever of the two it reads...
+    let close = (error == PusherError::Stopping).then(|| close_frame(error));
+    let _ = timeout(WRITE_TIMEOUT, socket.send(WsMessage::Close(close))).await;
+}
+
+/// The close frame that carries `error`'s code, by which Pusher clients decide when to connect
+/// again: at once for the codes from 4200 to 4299.
+fn close_frame(error: PusherError) -> CloseFrame {
+    CloseFrame {
+        code: error.code(),
+        reason: error.message().into(),
+    }
 }
 
 /// Where the server queues messages for one connection, which writes them in order.
@@ -304,7 +316,7 @@ impl Connection {
                     return;
                 }
             }
-            let _ = self.write(WsMessage::Close(None)).await;
+            let _ = self.write(WsMessage::Close(reason.error().map(close_frame))).await;
         }
     }
 

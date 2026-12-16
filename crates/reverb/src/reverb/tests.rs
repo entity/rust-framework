@@ -238,12 +238,20 @@ impl Browser {
         assert!(next.is_err(), "expected no message, got {next:?}");
     }
 
-    /// Reads the connection's messages until the server has closed it.
-    async fn closed(&mut self) {
-        while let Some(Ok(_)) = tokio::time::timeout(Duration::from_secs(5), self.socket.next())
+    /// Reads the connection's messages until the server has closed it. Returns the code it closed the connection
+    /// with, if it gave one.
+    async fn closed(&mut self) -> Option<u16> {
+        let mut code = None;
+        while let Some(Ok(message)) = tokio::time::timeout(Duration::from_secs(5), self.socket.next())
             .await
             .expect("the connection closes within five seconds")
-        {}
+        {
+            if let WsMessage::Close(Some(frame)) = message {
+                code = Some(frame.code.into());
+            }
+        }
+
+        code
     }
 
     async fn send(&mut self, message: Value) {
@@ -265,7 +273,8 @@ impl Browser {
             }
             received.push(message);
         }
-        self.closed().await;
+        // Pusher clients connect again at once on this code, and after a second without one...
+        assert_eq!(self.closed().await, Some(4200));
 
         received
     }
@@ -1094,7 +1103,7 @@ async fn prunes_a_connection_that_doesnt_answer_its_ping() {
 
     assert_eq!(browser.receive().await["event"], "pusher:ping");
     assert_eq!(browser.receive().await["data"]["code"], 4201);
-    browser.closed().await;
+    assert_eq!(browser.closed().await, Some(4201));
 
     assert_eq!(lines.logged("Connection closed")[0]["fields"]["reason"], "pruned");
     let (_, metrics) = server.metrics().await;

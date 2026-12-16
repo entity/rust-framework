@@ -499,6 +499,10 @@ for i = 3, #KEYS do redis.call('HDEL', KEYS[i], ARGV[1]) end
 return 0
 ";
 
+    // `REAP` and `RETIRE` build the keys of a stopped server's channels from their arguments,
+    // rather than take each as one of `KEYS`. A Redis Cluster refuses that, and it can't serve the
+    // subscription either, which is why a cluster connection is refused when the server starts.
+
     /// Publishes a question, and returns how many answers to wait for: as many as the subscribers
     /// that received it, but no more than the servers whose deadline hasn't passed.
     ///

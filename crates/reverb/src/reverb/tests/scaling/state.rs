@@ -241,6 +241,45 @@ async fn the_members_of_a_server_that_stopped_are_removed_once_by_the_others() {
 
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_REDIS_URL pointing to a disposable Redis server"]
+async fn an_event_redis_refuses_to_remember_still_reaches_every_server() {
+    let (lines, _guard) = crate::reverb::tests::Lines::capture();
+    let channel = channel();
+    // Redis refuses a lifetime this long, as it refuses every `SET` once it's out of memory...
+    let mut refused = scaling(&redis(), &channel);
+    refused.timing.cache_ttl = Duration::MAX;
+    let first = Server::sharing_through(refused, |_| {}).await;
+    let second = Server::node(&redis(), &channel).await;
+    let mut far = second.subscriber("cache-prices", None).await;
+    assert_eq!(far.receive().await["event"], "pusher:cache_miss");
+    far.subscribe("orders", None).await;
+
+    // The event for the cache channel and the one published along with it both arrive...
+    let batch = json!({ "batch": [event("Priced", "cache-prices"), event("Shipped", "orders")] });
+    first.request("POST", "/apps/app/batch_events", Some(batch)).await;
+    first.publish(event("Last", "orders")).await;
+    let mut received = Vec::new();
+    for _ in 0..3 {
+        received.push(far.receive().await["event"].as_str().unwrap().to_owned());
+    }
+    received.sort();
+    assert_eq!(received, ["Last", "Priced", "Shipped"]);
+
+    first.metric_reaches("reverb_scaling_published_total", 3).await;
+    assert_eq!(first.metric("reverb_scaling_publish_failures_total").await, 0);
+    assert_eq!(
+        stored::<i64>("EXISTS", &format!("{channel}:cache:3:app:cache-prices"), &[]).await,
+        0
+    );
+    logged(
+        &lines,
+        "Reverb can't store the latest event of its cache channels in Redis, so new subscribers may miss it",
+        1,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_REDIS_URL pointing to a disposable Redis server"]
 async fn a_cache_channels_latest_event_reaches_a_new_subscriber_on_any_server() {
     let channel = channel();
     let (first, second) = (

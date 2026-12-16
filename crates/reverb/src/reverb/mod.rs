@@ -519,6 +519,19 @@ impl Reason {
     fn by_server(self) -> bool {
         !matches!(self, Self::Client | Self::WriteTimeout)
     }
+
+    /// The error whose code closes the connection, for the reasons that have the browser connect
+    /// again right away. Pusher clients decide whether and when to connect again from the code
+    /// the connection closes with, not from the `pusher:error` message before it, and wait a
+    /// second when there's none.
+    fn error(self) -> Option<PusherError> {
+        match self {
+            Self::Drained => Some(PusherError::Stopping),
+            Self::OutOfSync => Some(PusherError::OutOfSync),
+            Self::Pruned => Some(PusherError::PongNotReceived),
+            _ => None,
+        }
+    }
 }
 
 /// Something that happened on the server.

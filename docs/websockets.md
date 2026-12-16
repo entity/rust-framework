@@ -277,7 +277,7 @@ Size your Redis server for one small hash field per presence connection, each pr
 <a name="cache-channels-across-servers"></a>
 #### Cache channels across servers
 
-When your application publishes an event to a cache channel (`cache-*`, `private-cache-*`, or `presence-cache-*`), the server that publishes it also stores it in Redis, in the same transaction. A new subscriber receives that event from Redis whichever server it connects to, even when the channel had no subscribers at the time, or `pusher:cache_miss` when Redis has none.
+When your application publishes an event to a cache channel (`cache-*`, `private-cache-*`, or `presence-cache-*`), the server that publishes it also stores it in Redis, just before it publishes it. The two aren't one transaction, so that a Redis server that has run out of memory, and refuses to store the event, still delivers it and the events published along with it. Reverb logs a warning when that starts and a message when Redis stores the events again. When two servers publish to the same cache channel in the same instant, the event Redis keeps may be the other one of the two. A new subscriber receives that event from Redis whichever server it connects to, even when the channel had no subscribers at the time, or `pusher:cache_miss` when Redis has none.
 
 Redis keeps the event for 30 minutes after it was published, however many subscribers come and go. That differs from a server that doesn't scale, which forgets a cache channel's event as soon as the channel's last subscriber leaves, because the servers don't track when a channel empties across the whole cluster.
 
@@ -427,13 +427,13 @@ With `--debug` enabled, Reverb prints connections opening and closing, channels 
 A Reverb server stops when it receives `SIGTERM` or `SIGINT` (`Ctrl+C`), or when [`reverb:restart`](#restarting-servers) tells it to. It doesn't drop its connections. Within its [shutdown timeout](#the-shutdown-timeout), it does the following, in this order:
 
 1. It closes its listening socket, so it accepts no new WebSocket connections or HTTP API requests, and a load balancer sends them to another server. Requests that are in progress finish. The [metrics address](#metrics-address) keeps answering until the process exits.
-2. It tells its connections to connect again, one after another at an even pace rather than all at once, so the servers that take them over don't receive every browser in the same instant. Each connection first receives the messages already queued for it, then a `pusher:error` with code `4200`, and is then closed with the [reason](#logs) `drained`. Until its turn, a connection is served as usual.
+2. It tells its connections to connect again, one after another at an even pace rather than all at once, so the servers that take them over don't receive every browser in the same instant. Each connection first receives the messages already queued for it, then a `pusher:error` with code `4200`, and is then closed with the WebSocket close code `4200` and the [reason](#logs) `drained`. Until its turn, a connection is served as usual.
 3. With [scaling](#scaling) on, it waits up to a second after its last connection has closed, so that the browsers have reached another server. Meanwhile it keeps the presence members of the connections it closed in Redis.
 4. With scaling on, it publishes the events that are still in its queue, and makes the presence changes that are still waiting.
 5. With scaling on, it takes itself out of the cluster: it removes its connections from the presence member lists, its deadline, and its connection counts from Redis. A member whose only connection was on this server leaves with one `member_removed`, and a member who is connected to another server by then doesn't leave. The other servers don't wait 15 seconds for its deadline to pass, and stop counting its connections towards `REVERB_APP_MAX_CONNECTIONS` with their next heartbeat, within five seconds.
 6. It exits with status `0`.
 
-Pusher clients such as `pusher-js`, which Echo uses, reconnect immediately on code `4200`, and subscribe to their channels again. The browser authorizes its private and presence channels again as it does on any reconnect. A presence member who has subscribed again on another server before step 5 never leaves the channel for the other members, and causes no `member_added` either. One who takes longer leaves, and joins again when they're back. While the stopping server [can't reach Redis](#when-redis-is-unavailable), its members leave as their connections close.
+Pusher clients such as `pusher-js`, which Echo uses, reconnect immediately when a connection closes with a code from `4200` to `4299`, and subscribe to their channels again. Once a connection is established they decide that from the close code alone, not from the `pusher:error` message, and wait a second before they reconnect when a connection closes without a code. Reverb closes with code `4201` in the same way when a connection doesn't answer its ping. The browser authorizes its private and presence channels again as it does on any reconnect. A presence member who has subscribed again on another server before step 5 never leaves the channel for the other members, and causes no `member_added` either. One who takes longer leaves, and joins again when they're back. While the stopping server [can't reach Redis](#when-redis-is-unavailable), its members leave as their connections close.
 
 The Pusher protocol doesn't replay events, so a browser misses the events that are published between the moment its server tells it to connect again and the moment it has subscribed on another server, as it does during any reconnect. That's typically a few tens of milliseconds, plus a channel authorization request for private and presence channels. Events that reached the stopping server before a connection's turn are delivered to it first.
 
@@ -561,6 +561,8 @@ With [scaling](#scaling) on, Reverb also logs the state of its Redis subscriptio
 | `Reverb is publishing to the other servers again` | `info` | |
 | `Reverb receives events faster than it delivers them, so it's dropping some` | `warn` | |
 | `Reverb is keeping up with the scaling channel again` | `info` | |
+| `Reverb can't store the latest event of its cache channels in Redis, so new subscribers may miss it` | `warn` | |
+| `Reverb is storing the latest event of its cache channels again` | `info` | |
 | `Scaling message dropped` | `debug` | `reason` |
 | `Scaling question answered in part` | `debug` | `answered`, `expected` |
 | `Reverb is sharing its presence members, cache channels, and connection count with the cluster` | `info` | |
