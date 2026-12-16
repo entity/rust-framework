@@ -35,6 +35,11 @@ impl Node {
         }
     }
 
+    /// The server's number, which also marks the messages it publishes for its cluster.
+    pub(super) fn id(&self) -> u64 {
+        self.id
+    }
+
     /// A new ID, in the `digits.digits` form that Pusher clients send back in `X-Socket-ID`: the
     /// server's number, then a sequence number no other connection of this server has.
     pub(super) fn socket_id(&self) -> SocketId {
@@ -413,8 +418,9 @@ pub(super) struct Details {
 
 impl Details {
     /// Adds what another server knows of the channel. A user who is a member on both servers is
-    /// one member, and the cached event is the first server's that has one, since the servers
-    /// with subscribers remember the same events.
+    /// one member. The cached event is the first server's that has one: the servers with
+    /// subscribers usually remember the same event, and when they don't, no server knows which
+    /// event is the latest, since each keeps its own and none is dated.
     #[cfg_attr(
         not(any(feature = "redis", test)),
         expect(dead_code, reason = "only a server with a Redis connection hears the others")

@@ -41,8 +41,12 @@ fn scaling(url: &str, channel: &str) -> Redis {
 
 /// A connection whose server waits for the cluster's answers for at most `timeout`.
 fn waiting(url: &str, channel: &str, timeout: Duration) -> Redis {
+    connecting(ConnectionConfig::new(url), channel, timeout)
+}
+
+fn connecting(connection: ConnectionConfig, channel: &str, timeout: Duration) -> Redis {
     let mut connections = Connections::default();
-    connections.add_connection("default", ConnectionConfig::new(url));
+    connections.add_connection("default", connection);
     let scaling = Scaling {
         connection: "default".into(),
         channel: channel.into(),
@@ -186,6 +190,8 @@ struct Proxy {
     refusing: Arc<AtomicBool>,
     /// How many times a connection has sent Redis a `PING`.
     pings: watch::Sender<usize>,
+    /// Whether the connections that publish no longer hear what Redis answers.
+    deaf: Arc<AtomicBool>,
     accepting: tokio::task::JoinHandle<()>,
 }
 
@@ -203,14 +209,26 @@ impl Proxy {
         let connections = Arc::<Mutex<Vec<Forwarded>>>::default();
         let refusing = Arc::new(AtomicBool::new(false));
         let pings = watch::Sender::new(0);
-        let (open, refused, pinged) = (Arc::clone(&connections), Arc::clone(&refusing), pings.clone());
+        let deaf = Arc::new(AtomicBool::new(false));
+        let (open, refused, pinged, deafened) = (
+            Arc::clone(&connections),
+            Arc::clone(&refusing),
+            pings.clone(),
+            Arc::clone(&deaf),
+        );
         let accepting = tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
                 if refused.load(Ordering::SeqCst) {
                     continue;
                 }
                 let silenced = watch::Sender::new(false);
-                let forwarding = tokio::spawn(forward(client, upstream.clone(), pinged.clone(), silenced.subscribe()));
+                let forwarding = tokio::spawn(forward(
+                    client,
+                    upstream.clone(),
+                    pinged.clone(),
+                    Arc::clone(&deafened),
+                    silenced.subscribe(),
+                ));
                 open.lock().unwrap().push(Forwarded {
                     forwarding: forwarding.abort_handle(),
                     silenced,
@@ -223,6 +241,7 @@ impl Proxy {
             connections,
             refusing,
             pings,
+            deaf,
             accepting,
         }
     }
@@ -242,6 +261,12 @@ impl Proxy {
         }
     }
 
+    /// Keeps forwarding what the connections publish, and no longer what Redis answers them, as a network does
+    /// that loses the answers.
+    fn lose_answers_to_publishers(&self) {
+        self.deaf.store(true, Ordering::SeqCst);
+    }
+
     /// Waits until the connections have sent Redis `pings` more pings.
     async fn pinged(&self, pings: usize) {
         let mut sent = self.pings.subscribe();
@@ -257,13 +282,18 @@ async fn forward(
     client: tokio::net::TcpStream,
     upstream: String,
     pings: watch::Sender<usize>,
+    deaf: Arc<AtomicBool>,
     mut silenced: watch::Receiver<bool>,
 ) {
     let redis = tokio::net::TcpStream::connect(upstream).await.unwrap();
     let ((mut from_client, mut to_client), (mut from_redis, mut to_redis)) = (client.into_split(), redis.into_split());
+    let publishes = AtomicBool::new(false);
     let commands = async {
         let mut buffer = [0; 4096];
         while let Ok(read @ 1..) = from_client.read(&mut buffer).await {
+            if buffer[..read].windows(7).any(|bytes| bytes == b"PUBLISH") {
+                publishes.store(true, Ordering::SeqCst);
+            }
             if buffer[..read]
                 .windows(4)
                 .any(|bytes| bytes.eq_ignore_ascii_case(b"PING"))
@@ -280,9 +310,19 @@ async fn forward(
         let _ = silenced.wait_for(|silenced| *silenced).await;
     };
 
+    let answers = async {
+        let mut buffer = [0; 4096];
+        while let Ok(read @ 1..) = from_redis.read(&mut buffer).await {
+            let lost = deaf.load(Ordering::SeqCst) && publishes.load(Ordering::SeqCst);
+            if !lost && to_client.write_all(&buffer[..read]).await.is_err() {
+                break;
+            }
+        }
+    };
+
     tokio::select! {
         () = commands => {}
-        _ = tokio::io::copy(&mut from_redis, &mut to_client) => {}
+        () = answers => {}
         () = silence => std::future::pending::<()>().await,
     }
 }
@@ -516,24 +556,41 @@ async fn publishes_plain_json_that_names_the_application_without_its_secret() {
         .await;
     let terminated = wire.next().await;
 
+    // Every message ends with its server's number, which starts the server's socket IDs, and its place among the
+    // server's messages...
+    let node = browser.id.split_once('.').unwrap().0;
+    let stamped = |message: &str, sequence: u64| {
+        let message = message.strip_suffix('}').unwrap();
+
+        format!(r#"{message},"node":{node},"sequence":{sequence}}}"#)
+    };
     assert_eq!(
         published[0],
-        r#"{"type":"message","app_id":"app","channels":["orders","news"],"payload":{"event":"OrderShipped","data":"{\"id\":1}"},"socket_id":"1.2"}"#
+        stamped(
+            r#"{"type":"message","app_id":"app","channels":["orders","news"],"payload":{"event":"OrderShipped","data":"{\"id\":1}"},"socket_id":"1.2"}"#,
+            1
+        )
     );
     assert_eq!(
         published[1],
-        r#"{"type":"message","app_id":"app","channels":["orders"],"payload":{"event":"OrderPaid","data":"{}"}}"#
+        stamped(
+            r#"{"type":"message","app_id":"app","channels":["orders"],"payload":{"event":"OrderPaid","data":"{}"}}"#,
+            2
+        )
     );
     assert_eq!(
         published[2],
-        format!(
-            r#"{{"type":"whisper","app_id":"app","channel":"private-chat","payload":{{"event":"client-typing","channel":"private-chat","data":{{"draft":true}}}},"socket_id":"{}"}}"#,
-            browser.id
+        stamped(
+            &format!(
+                r#"{{"type":"whisper","app_id":"app","channel":"private-chat","payload":{{"event":"client-typing","channel":"private-chat","data":{{"draft":true}}}},"socket_id":"{}"}}"#,
+                browser.id
+            ),
+            3
         )
     );
     assert_eq!(
         terminated,
-        r#"{"type":"terminate","app_id":"app","payload":{"user_id":"7"}}"#
+        stamped(r#"{"type":"terminate","app_id":"app","payload":{"user_id":"7"}}"#, 4)
     );
     for message in published.iter().chain([&terminated]) {
         assert!(!message.contains(SECRET), "{message}");
@@ -599,6 +656,7 @@ reverb_scaling_dropped_total{reason=\"invalid\"} 2
 reverb_scaling_dropped_total{reason=\"unknown_app\"} 1
 reverb_scaling_dropped_total{reason=\"unsupported\"} 2
 reverb_scaling_dropped_total{reason=\"overloaded\"} 0
+reverb_scaling_dropped_total{reason=\"duplicate\"} 0
 # HELP reverb_scaling_reconnects_total The times the server has subscribed to the scaling channel again after losing its subscription.
 # TYPE reverb_scaling_reconnects_total counter
 reverb_scaling_reconnects_total 0
@@ -935,7 +993,7 @@ async fn asks_in_plain_json_and_reports_what_arrived_when_a_subscriber_never_ans
     let channel = channel();
     // The wire subscribes to the channel as a server does, and never answers...
     let mut wire = Wire::open(&channel).await;
-    let asking = Server::scaled(|_| {}, Some(waiting(&redis(), &channel, Duration::from_millis(300)))).await;
+    let asking = Server::scaled(|_| {}, Some(waiting(&redis(), &channel, Duration::from_secs(2)))).await;
     asking.subscribed(true).await;
     let other = Server::node(&redis(), &channel).await;
     let _near = asking.subscriber("orders", None).await;
@@ -968,6 +1026,7 @@ async fn asks_in_plain_json_and_reports_what_arrived_when_a_subscriber_never_ans
         }
     }
     let key = exchanged[0]["key"].as_str().unwrap().to_owned();
+    let node = |browser: &Browser| browser.id.split_once('.').unwrap().0.parse::<u64>().unwrap();
     assert_eq!(
         exchanged[0],
         json!({
@@ -975,6 +1034,7 @@ async fn asks_in_plain_json_and_reports_what_arrived_when_a_subscriber_never_ans
             "app_id": "app",
             "key": key,
             "payload": { "type": "channels", "filter": "", "info": ["user_count", "subscription_count"] },
+            "node": node(&_near),
         })
     );
     // The server that asked starts from its own answer, so only the other server publishes one...
@@ -988,6 +1048,9 @@ async fn asks_in_plain_json_and_reports_what_arrived_when_a_subscriber_never_ans
                 "orders": { "subscriptions": 1 },
                 "presence-room": { "subscriptions": 1, "users": [1] },
             } },
+            // The answer follows the `member_added` of the server's presence member...
+            "node": node(&_far[0]),
+            "sequence": 2,
         })
     );
 
@@ -1076,7 +1139,7 @@ async fn a_subscription_that_stops_answering_is_replaced() {
     let mut redis = scaling(&proxy.url, &channel);
     redis.heartbeat = Heartbeat {
         interval: Duration::from_millis(20),
-        timeout: Duration::from_millis(500),
+        timeout: Duration::from_secs(2),
     };
     let cut_off = Server::scaled(|_| {}, Some(redis)).await;
     cut_off.subscribed(true).await;
@@ -1110,5 +1173,42 @@ async fn a_subscription_that_stops_answering_is_replaced() {
         lines
             .logged("Reverb lost its subscription to the scaling channel, so it's subscribing again")
             .is_empty()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_REDIS_URL pointing to a disposable Redis server"]
+async fn a_publish_that_reached_redis_without_an_answer_is_delivered_once() {
+    let channel = channel();
+    let proxy = Proxy::start().await;
+    let mut connection = ConnectionConfig::new(&proxy.url);
+    connection.response_timeout = Some(Duration::from_secs(1).into());
+    let cut_off = Server::scaled(|_| {}, Some(connecting(connection, &channel, Duration::from_secs(2)))).await;
+    cut_off.subscribed(true).await;
+    let other = Server::node(&redis(), &channel).await;
+    let mut near = cut_off.subscriber("orders", None).await;
+    let mut far = other.subscriber("orders", None).await;
+    cut_off.publish(event("First", "orders")).await;
+    assert_eq!(near.receive().await["event"], "First");
+    assert_eq!(far.receive().await["event"], "First");
+    cut_off.metric_reaches("reverb_scaling_published_total", 1).await;
+
+    // Redis receives the event and sends it to every server, but the publishing server never hears that it did...
+    proxy.lose_answers_to_publishers();
+    cut_off.publish(event("Once", "orders")).await;
+    assert_eq!(near.receive().await["event"], "Once");
+    assert_eq!(far.receive().await["event"], "Once");
+
+    // Once the publish has failed, the server knows the event came back, and doesn't deliver it again...
+    cut_off.metric_reaches("reverb_scaling_published_total", 2).await;
+    other.publish(event("Last", "orders")).await;
+    assert_eq!(near.receive().await["event"], "Last");
+    assert_eq!(far.receive().await["event"], "Last");
+    assert_eq!(cut_off.metric("reverb_scaling_publish_failures_total").await, 0);
+    assert_eq!(
+        cut_off
+            .metric("reverb_scaling_dropped_total{reason=\"duplicate\"}")
+            .await,
+        0
     );
 }

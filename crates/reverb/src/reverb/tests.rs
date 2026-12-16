@@ -83,15 +83,18 @@ impl Server {
             (redis, relay)
         });
         let relay = scaling.as_ref().map(|(_, (relay, _))| relay.clone());
+        let node = Arc::new(Node::new());
         let shared = Arc::new(Shared {
             apps: vec![Arc::new(
-                App::new(settings, Arc::new(Node::new()), log.clone()).relayed(relay),
+                App::new(settings, Arc::clone(&node), log.clone()).relayed(relay),
             )],
             shutdown: tokio::sync::watch::Sender::new(false),
             writers: Arc::new(Writers::new(1, 0)),
             log: log.clone(),
             #[cfg(feature = "redis")]
             subscribed: tokio::sync::watch::Sender::new(None),
+            #[cfg(feature = "redis")]
+            node,
         });
         if let Some((redis, (_, queued))) = scaling {
             redis.start(&shared, queued);

@@ -60,6 +60,9 @@ struct Shared {
     /// Whether the server is subscribed to the scaling channel. `None` when scaling is off.
     #[cfg(feature = "redis")]
     subscribed: watch::Sender<Option<bool>>,
+    /// The server's number, which marks the messages it publishes for its cluster.
+    #[cfg(feature = "redis")]
+    node: Arc<Node>,
 }
 
 /// The server's [`Writers`]. Connections take turns once nearly every CPU is busy writing, which
@@ -111,6 +114,8 @@ async fn serve(
         log,
         #[cfg(feature = "redis")]
         subscribed: watch::Sender::new(None),
+        #[cfg(feature = "redis")]
+        node,
     });
     if let Some((redis, (_, queued))) = scaling {
         redis.start(&shared, queued);

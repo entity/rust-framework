@@ -18,6 +18,11 @@
 //! The servers also ask each other what the HTTP API reports about the [cluster](super::cluster):
 //! a server publishes a question, and every server publishes its answer.
 //!
+//! A server marks each message it publishes with its own number and the message's place among
+//! them. When a publish fails, the server can't tell whether Redis received it, so it delivers
+//! the messages to its own connections itself, and recognises the ones that come back from Redis
+//! all the same, before or after, so its connections receive each of them once.
+//!
 //! A message names its application by ID, and never carries the application's secret. A server
 //! ignores a message whose `type` it doesn't know, so a later release may add its own while
 //! servers of this one are still running.
@@ -81,6 +86,19 @@ pub(super) enum Envelope {
     /// A message from a later release, which this server ignores.
     #[serde(other)]
     Unsupported,
+}
+
+/// A message as a server publishes it, such as
+/// `{"type":"terminate","app_id":"my-app","payload":{"user_id":"7"},"node":11400714819323198485,"sequence":42}`.
+#[derive(Debug, Serialize)]
+struct Stamped<'a> {
+    #[serde(flatten)]
+    envelope: &'a Envelope,
+    /// The number of the server that publishes the message.
+    node: u64,
+    /// The message's place among those the server queued. A question has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sequence: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -212,10 +230,19 @@ pub(super) enum Dropped {
     Unsupported,
     /// The server had no room for the message, since it receives them faster than it delivers.
     Overloaded,
+    /// The server had delivered its own message already, when it couldn't tell whether Redis had
+    /// received it.
+    Duplicate,
 }
 
 impl Dropped {
-    pub(super) const ALL: [Self; 4] = [Self::Invalid, Self::UnknownApp, Self::Unsupported, Self::Overloaded];
+    pub(super) const ALL: [Self; 5] = [
+        Self::Invalid,
+        Self::UnknownApp,
+        Self::Unsupported,
+        Self::Overloaded,
+        Self::Duplicate,
+    ];
 
     pub(super) fn as_str(self) -> &'static str {
         match self {
@@ -223,6 +250,7 @@ impl Dropped {
             Self::UnknownApp => "unknown_app",
             Self::Unsupported => "unsupported",
             Self::Overloaded => "overloaded",
+            Self::Duplicate => "duplicate",
         }
     }
 }
@@ -304,7 +332,11 @@ impl Relay {
                 };
                 let asked = Asked {
                     key: inquiry.key().to_owned(),
-                    message: frame::json(&message),
+                    message: frame::json(&Stamped {
+                        envelope: &message,
+                        node: app.node(),
+                        sequence: None,
+                    }),
                 };
                 if self.questions.try_send(asked).is_err() {
                     self.inquiries.published(inquiry.key(), None);
@@ -385,8 +417,10 @@ pub(super) use self::redis::Redis;
 
 #[cfg(feature = "redis")]
 mod redis {
+    use std::collections::VecDeque;
     use std::hash::{Hash as _, Hasher as _};
-    use std::sync::Arc;
+    use std::ops::RangeInclusive;
+    use std::sync::{Arc, Mutex, PoisonError};
     use std::time::Duration;
 
     use ::redis::aio::{PubSubSink, PubSubStream};
@@ -394,7 +428,7 @@ mod redis {
     use futures_util::StreamExt as _;
     use tokio::sync::mpsc;
 
-    use super::{Asked, Dropped, Envelope, Queued};
+    use super::{Asked, Dropped, Envelope, Queued, Stamped};
     use crate::config::redis::{Redis as Connections, Source};
     use crate::config::reverb::Scaling;
     use crate::redis::{Connection, RedisManager};
@@ -435,6 +469,75 @@ mod redis {
                 interval: Duration::from_secs(5),
                 timeout: Duration::from_secs(5),
             }
+        }
+    }
+
+    /// How many failed publishes the server remembers, to recognise their messages if they come
+    /// back from Redis after all.
+    const REMEMBERED_FAILURES: usize = 64;
+
+    /// The server's own messages that Redis sent back, and those the server delivered itself
+    /// because a publish failed, which may still come back. Between them, the server's
+    /// connections receive each of its messages once.
+    struct Echoes {
+        /// How every message this server publishes ends, up to its sequence number.
+        marker: Vec<u8>,
+        state: Mutex<EchoState>,
+    }
+
+    #[derive(Default)]
+    struct EchoState {
+        /// The highest sequence number that came back from Redis.
+        returned: u64,
+        /// The sequence numbers the server delivered itself, for the latest failed publishes.
+        delivered: VecDeque<RangeInclusive<u64>>,
+    }
+
+    impl Echoes {
+        fn new(node: u64) -> Self {
+            Self {
+                marker: format!(r#""node":{node},"sequence":"#).into_bytes(),
+                state: Mutex::default(),
+            }
+        }
+
+        /// The sequence number of `message`, when this server published it. The server's messages
+        /// end with its number and their sequence number, and nothing a browser sends can end a
+        /// message that way, since the quotes inside JSON strings are escaped.
+        fn sequence_of(&self, message: &[u8]) -> Option<u64> {
+            let end = &message[message.len().saturating_sub(self.marker.len() + 24)..];
+            let at = end.windows(self.marker.len()).position(|bytes| bytes == self.marker)?;
+            let sequence = end[at + self.marker.len()..].strip_suffix(b"}")?;
+
+            std::str::from_utf8(sequence).ok()?.parse().ok()
+        }
+
+        /// Notes that the server's message `sequence` came back from Redis. Returns whether the
+        /// server still has to deliver it, which it doesn't when it already did so itself.
+        fn returned(&self, sequence: u64) -> bool {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.delivered.iter().any(|delivered| delivered.contains(&sequence)) {
+                return false;
+            }
+            state.returned = state.returned.max(sequence);
+
+            true
+        }
+
+        /// Notes that the publish of the messages `sequences` failed. Returns the first of them
+        /// that the server has to deliver itself: the ones before it came back from Redis
+        /// already, and the rest are ignored if they come back later.
+        fn failed(&self, sequences: RangeInclusive<u64>) -> u64 {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let first = (*sequences.start()).max(state.returned + 1);
+            if first <= *sequences.end() {
+                if state.delivered.len() == REMEMBERED_FAILURES {
+                    state.delivered.pop_front();
+                }
+                state.delivered.push_back(first..=*sequences.end());
+            }
+
+            first
         }
     }
 
@@ -502,11 +605,13 @@ mod redis {
         /// `shared`'s connections, until the server stops.
         pub(in crate::reverb) fn start(self, shared: &Arc<Shared>, queued: Queued) {
             connected(shared, false);
+            let echoes = Arc::new(Echoes::new(shared.node.id()));
             tokio::spawn(publish(
                 Arc::clone(shared),
                 self.connection.clone(),
                 self.channel.clone(),
                 queued.messages,
+                Arc::clone(&echoes),
             ));
             tokio::spawn(ask(
                 Arc::clone(shared),
@@ -523,6 +628,7 @@ mod redis {
                 self.channel,
                 self.heartbeat,
                 workers,
+                echoes,
             ));
         }
     }
@@ -535,18 +641,22 @@ mod redis {
 
     /// Publishes each queued message on `channel`. While the server isn't subscribed, or can't
     /// publish, it wouldn't receive its own messages, so it delivers them to its own connections
-    /// only. A publish that fails may have reached Redis, so those connections may receive its
-    /// messages twice.
+    /// only. A publish that fails may have reached Redis, so the server tells `echoes` which
+    /// messages it delivered itself, and delivers none that came back already.
     async fn publish(
         shared: Arc<Shared>,
         connection: Connection,
         channel: String,
         mut queued: mpsc::Receiver<Envelope>,
+        echoes: Arc<Echoes>,
     ) {
         let mut shutdown = shared.shutdown.subscribe();
         let mut subscription = shared.subscribed.subscribe();
         let mut batch = Vec::with_capacity(BATCH);
         let mut failing = false;
+        let node = shared.node.id();
+        // The sequence number of the next message the server publishes...
+        let mut next = 1_u64;
 
         loop {
             tokio::select! {
@@ -563,32 +673,48 @@ mod redis {
             if subscribed && resubscribed {
                 let _ = connection.command::<String>("PING").await;
             }
+            let sequences = next..=next + batch.len() as u64 - 1;
             let published = subscribed
                 && connection
                     .pipeline::<()>(|pipe| {
-                        for envelope in &batch {
-                            pipe.cmd("PUBLISH").arg(&channel).arg(frame::json(envelope)).ignore();
+                        for (envelope, sequence) in batch.iter().zip(sequences.clone()) {
+                            let message = Stamped {
+                                envelope,
+                                node,
+                                sequence: Some(sequence),
+                            };
+                            pipe.cmd("PUBLISH").arg(&channel).arg(frame::json(&message)).ignore();
                         }
                     })
                     .await
                     .is_ok();
-            if published {
-                shared.log.scaling(|scaling| scaling.published(batch.len()));
+            // A message keeps its sequence number once it may have reached Redis...
+            if subscribed {
+                next = sequences.end() + 1;
+            }
+            // A failed publish may have reached Redis, and the messages that came back already are published...
+            let returned = match (subscribed, published) {
+                (_, true) => batch.len(),
+                (true, false) => (echoes.failed(sequences.clone()) - sequences.start()) as usize,
+                (false, false) => 0,
+            };
+            shared.log.scaling(|scaling| scaling.published(returned));
+            if returned == batch.len() {
                 batch.clear();
-                if std::mem::take(&mut failing) {
+                if published && std::mem::take(&mut failing) {
                     tracing::info!(target: TARGET, "Reverb is publishing to the other servers again");
                 }
                 continue;
             }
 
-            shared.log.scaling(|scaling| scaling.failed(batch.len()));
+            shared.log.scaling(|scaling| scaling.failed(batch.len() - returned));
             if !std::mem::replace(&mut failing, true) {
                 tracing::warn!(
                     target: TARGET,
                     "Reverb can't publish to the other servers, so events reach this server's connections only"
                 );
             }
-            for envelope in batch.drain(..) {
+            for envelope in batch.drain(..).skip(returned) {
                 if let Some(app) = envelope.app_id().and_then(|id| shared.app_by_id(id)) {
                     let _ = envelope.deliver(&app);
                 }
@@ -754,6 +880,7 @@ mod redis {
         channel: String,
         heartbeat: Heartbeat,
         mut workers: Workers,
+        echoes: Arc<Echoes>,
     ) {
         let mut shutdown = shared.shutdown.subscribe();
         let listen = async {
@@ -776,7 +903,9 @@ mod redis {
                         let lost = loop {
                             tokio::select! {
                                 message = messages.next() => match message {
-                                    Some(message) => receive(&shared, &mut workers, message.get_payload_bytes()),
+                                    Some(message) => {
+                                        receive(&shared, &mut workers, &echoes, message.get_payload_bytes());
+                                    }
                                     None => break Lost::Closed,
                                 },
                                 lost = &mut silent => break lost,
@@ -857,8 +986,13 @@ mod redis {
     /// takes each one at once and does no more with it here than read it. Anyone who can publish
     /// on the channel can send one, so a message the server can't use is counted and logged
     /// without its contents, and otherwise ignored.
-    fn receive(shared: &Shared, workers: &mut Workers, message: &[u8]) {
+    fn receive(shared: &Shared, workers: &mut Workers, echoes: &Echoes, message: &[u8]) {
         shared.log.scaling(metrics::Scaling::received);
+        if let Some(sequence) = echoes.sequence_of(message)
+            && !echoes.returned(sequence)
+        {
+            return dropped(shared, Dropped::Duplicate);
+        }
         match serde_json::from_slice::<Envelope>(message) {
             Err(_) => dropped(shared, Dropped::Invalid),
             Ok(envelope) => match envelope.app_id() {
@@ -905,7 +1039,9 @@ mod redis {
                 writers: Arc::new(Writers::new(1, 0)),
                 log,
                 subscribed: watch::Sender::new(None),
+                node: Arc::new(Node::new()),
             };
+            let echoes = Echoes::new(shared.node.id());
             let metrics = || shared.log.metrics.as_ref().unwrap().render();
             // One task that delivers nothing yet, with room for four messages...
             let (queue, mut waiting) = mpsc::channel(4);
@@ -915,7 +1051,7 @@ mod redis {
             };
 
             for _ in 0..6 {
-                receive(&shared, &mut workers, &message("orders"));
+                receive(&shared, &mut workers, &echoes, &message("orders"));
             }
             assert!(workers.overloaded);
             assert!(metrics().contains("\nreverb_scaling_backlog 4\n"), "{}", metrics());
@@ -927,18 +1063,62 @@ mod redis {
 
             // The server stays overloaded until half of its room is free again...
             waiting.recv().await.unwrap();
-            receive(&shared, &mut workers, &message("orders"));
+            receive(&shared, &mut workers, &echoes, &message("orders"));
             assert!(workers.overloaded);
             for _ in 0..3 {
                 waiting.recv().await.unwrap();
             }
-            receive(&shared, &mut workers, &message("orders"));
+            receive(&shared, &mut workers, &echoes, &message("orders"));
             assert!(!workers.overloaded);
             assert!(
                 metrics().contains("\nreverb_scaling_dropped_total{reason=\"overloaded\"} 2\n"),
                 "{}",
                 metrics()
             );
+        }
+
+        #[test]
+        fn delivers_its_own_messages_once_when_a_failed_publish_reached_redis_after_all() {
+            let echoes = Echoes::new(42);
+            let published = |sequence: u64| {
+                let message = Stamped {
+                    envelope: &Envelope::Terminate {
+                        app_id: "app".into(),
+                        payload: crate::reverb::scaling::Terminate { user_id: "7".into() },
+                    },
+                    node: 42,
+                    sequence: Some(sequence),
+                };
+
+                frame::json(&message).into_bytes()
+            };
+            assert_eq!(echoes.sequence_of(&published(7)), Some(7));
+            // Another server's message, a question, and a browser's own words aren't this server's messages...
+            for other in [
+                r#"{"type":"terminate","app_id":"app","payload":{"user_id":"7"},"node":43,"sequence":7}"#,
+                r#"{"type":"metrics","app_id":"app","key":"1.1","payload":{"type":"connections"},"node":42}"#,
+                r#"{"type":"whisper","app_id":"app","channel":"a","payload":{"node":42,"sequence":7},"socket_id":"1.2"}"#,
+                r#"{"type":"whisper","app_id":"app","channel":"a","socket_id":"1.2","payload":{"node":42,"sequence":7}}"#,
+                r#"{"type":"whisper","app_id":"app","channel":"a","payload":{},"socket_id":"\"node\":42,\"sequence\":7}"}"#,
+            ] {
+                assert_eq!(echoes.sequence_of(other.as_bytes()), None, "{other}");
+            }
+
+            // The messages 1 and 2 came back before their publish failed, so the server delivers 3 and 4 itself...
+            assert!(echoes.returned(1));
+            assert!(echoes.returned(2));
+            assert_eq!(echoes.failed(1..=4), 3);
+            // and ignores them when they come back after all...
+            assert!(!echoes.returned(3));
+            assert!(!echoes.returned(4));
+            assert!(echoes.returned(5));
+
+            // A publish that came back whole leaves nothing to deliver...
+            assert!(echoes.returned(6));
+            assert_eq!(echoes.failed(6..=6), 7);
+            // and one that never reached Redis is delivered whole...
+            assert_eq!(echoes.failed(7..=9), 7);
+            assert!(echoes.returned(10));
         }
 
         #[tokio::test]
@@ -954,7 +1134,9 @@ mod redis {
                 writers: Arc::new(Writers::new(1, 0)),
                 log,
                 subscribed: watch::Sender::new(None),
+                node: Arc::new(Node::new()),
             };
+            let echoes = Echoes::new(shared.node.id());
             let (queue, mut waiting) = mpsc::channel(4);
             let mut workers = Workers {
                 queues: vec![queue],
@@ -962,7 +1144,7 @@ mod redis {
             };
 
             let event = br#"{"type":"message","app_id":"app","channels":["orders","news"],"payload":{"event":"Sent","data":"{}"},"socket_id":"1.2"}"#;
-            receive(&shared, &mut workers, event);
+            receive(&shared, &mut workers, &echoes, event);
 
             for channel in ["orders", "news"] {
                 let (_, envelope) = waiting.try_recv().unwrap();

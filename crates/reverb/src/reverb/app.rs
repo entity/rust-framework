@@ -346,6 +346,11 @@ impl App {
         self.relay.as_ref()
     }
 
+    /// The number of the server the application's connections are on.
+    pub(super) fn node(&self) -> u64 {
+        self.node.id()
+    }
+
     /// What this server knows of what `question` asks, for the cluster to merge.
     pub(super) fn answer(&self, question: &Question) -> Answer {
         let mut answer = Answer::default();
