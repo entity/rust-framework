@@ -269,7 +269,7 @@ LOG_LEVEL=info,laravel::cache=debug,laravel::http::client=debug
 | `laravel::redis` | `debug` | Each [Redis](redis.md) command, without its arguments |
 | `laravel::mail` | `debug` | Each email sent by a [mailer](mail.md#tracing-and-logging) |
 | `laravel::view` | `debug` | Each rendered [view](views.md), including `duration_ms` |
-| `laravel::reverb` | `debug`, `trace` for each received message, and `info` or `warn` when a [scaling](websockets.md#scaling) server's Redis subscription changes | Each connection, subscription, and published event on the [Reverb server](websockets.md#logs), without event data |
+| `laravel::reverb` | `debug`, `trace` for each received message, and `info` or `warn` when a [scaling](websockets.md#scaling) server's Redis subscription changes or the server falls behind | Each connection, subscription, and published event on the [Reverb server](websockets.md#logs), without event data |
 
 Request lines log at `info` only while `APP_ENV` is `local`, so you can watch requests in your terminal as you develop. In production, your hosting platform's access logs typically already record each request, so Laravel logs these lines at `debug` to avoid writing every request twice. If nothing in front of your application keeps access logs, you may turn the lines back on:
 

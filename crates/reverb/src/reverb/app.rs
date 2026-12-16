@@ -7,8 +7,9 @@
 //! a channel receive its messages in the order the server handled them.
 //!
 //! A server that [scales](super::scaling) queues those messages for every server of its cluster
-//! instead, once it lets go of the channel's lock. They keep their order, but a new subscriber may
-//! then receive the `member_added` of a member its list already has.
+//! instead. It queues a presence channel's `member_added` and `member_removed` while it holds the
+//! channel's lock, so they keep the order in which the members joined and left, but a new
+//! subscriber may then receive the `member_added` of a member its list already has.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -146,19 +147,25 @@ impl App {
     fn leave(&self, socket: &SocketId, name: &str, channel: &SharedChannel) {
         let mut locked = lock(channel);
         let left = locked.unsubscribe(socket).flatten();
-        if let Some(user_id) = &left
-            && self.relay.is_none()
-        {
-            locked.broadcast(&frame::member_removed(name, user_id), None);
+        let mut refused = None;
+        if let Some(user_id) = &left {
+            match &self.relay {
+                // Queued before the lock lets the member join again, so the two stay in order...
+                Some(relay) => {
+                    let data = frame::json(&json!({ "user_id": user_id }));
+                    let member =
+                        Envelope::event(self, "pusher_internal:member_removed", &data, &[name.to_owned()], None);
+                    refused = relay.queue(self, member);
+                }
+                None => {
+                    locked.broadcast(&frame::member_removed(name, user_id), None);
+                }
+            }
         }
         let emptied = locked.is_empty().then_some(locked.kind);
         drop(locked);
-        if let Some(user_id) = &left
-            && let Some(relay) = &self.relay
-        {
-            let data = frame::json(&json!({ "user_id": user_id }));
-            let member = Envelope::event(self, "pusher_internal:member_removed", &data, &[name.to_owned()], None);
-            relay.send(self, member);
+        if let Some(refused) = refused {
+            refused.deliver(self);
         }
         let Some(kind) = emptied else {
             return;
@@ -222,50 +229,66 @@ impl App {
         }
     }
 
-    /// Sends a message that a server of the cluster published to the subscribers of its channel
-    /// on this server, except the connection with the socket ID `except`.
-    pub(super) fn deliver(&self, mut message: Map<String, Value>, except: Option<&str>) -> Result<(), Malformed> {
-        let Some(Value::String(event)) = message.get("event").cloned() else {
+    /// Sends an event that a server of the cluster published to the subscribers of each of
+    /// `channels` on this server, except the connection with the socket ID `except`.
+    pub(super) fn deliver(
+        &self,
+        channels: &[String],
+        mut event: Map<String, Value>,
+        except: Option<&str>,
+    ) -> Result<(), Malformed> {
+        let Some(Value::String(name)) = event.get("event").cloned() else {
             return Err(Malformed);
         };
-        let channels = match message.remove("channels") {
-            Some(Value::Array(channels)) => channels,
-            Some(_) => return Err(Malformed),
-            None => vec![message.get("channel").cloned().ok_or(Malformed)?],
-        };
-        // Cache channels replay the application's events and client events, not the server's own...
-        let remembered = !event.starts_with("pusher_internal:");
-        let whisperer = except.filter(|_| event.starts_with("client-")).map(SocketId::from);
+        // Cache channels replay the application's events, not the server's own, which aren't logged either...
+        let remembered = !name.starts_with("pusher_internal:");
 
-        for name in channels {
-            let Value::String(name) = name else {
-                return Err(Malformed);
-            };
-            message.insert("channel".into(), name.as_str().into());
-            let frame = frame::client_event(&message);
-            let Some(recipients) = self.with(&name, |channel| {
+        for channel in channels {
+            event.insert("channel".into(), channel.as_str().into());
+            let frame = frame::client_event(&event);
+            let Some(recipients) = self.with(channel, |subscribed| {
                 if remembered {
-                    channel.remember(&frame);
+                    subscribed.remember(&frame);
                 }
-                channel.broadcast(&frame, except)
+                subscribed.broadcast(&frame, except)
             }) else {
                 continue;
             };
 
-            match &whisperer {
-                Some(socket) => self.log.record(Activity::Whispered {
-                    socket,
-                    event: &event,
-                    channel: &name,
+            if remembered {
+                self.log.record(Activity::Published {
+                    event: &name,
+                    channel,
                     recipients,
-                }),
-                None if remembered => self.log.record(Activity::Published {
-                    event: &event,
-                    channel: &name,
-                    recipients,
-                }),
-                None => {}
+                });
             }
+        }
+
+        Ok(())
+    }
+
+    /// Sends a client event that a connection of the cluster sent to the other subscribers of
+    /// `channel` on this server. Only `channel` receives the message, whatever the message says.
+    pub(super) fn deliver_whisper(
+        &self,
+        channel: &str,
+        message: &Map<String, Value>,
+        socket: &str,
+    ) -> Result<(), Malformed> {
+        let Some(Value::String(event)) = message.get("event") else {
+            return Err(Malformed);
+        };
+        let frame = frame::client_event(message);
+        if let Some(recipients) = self.with(channel, |subscribed| {
+            subscribed.remember(&frame);
+            subscribed.broadcast(&frame, Some(socket))
+        }) {
+            self.log.record(Activity::Whispered {
+                socket: &SocketId::from(socket),
+                event,
+                channel,
+                recipients,
+            });
         }
 
         Ok(())
@@ -434,7 +457,7 @@ impl Session {
         });
         let subscriber = Subscriber::new(self.outbox.clone(), data);
         let user_id = subscriber.user_id().cloned();
-        let mut joined = None;
+        let mut refused = None;
         let channel = self.app.enter(&name, |channel| {
             let joins = channel.subscribe(self.id.clone(), subscriber);
             self.outbox
@@ -446,14 +469,15 @@ impl Session {
                 Some(Member::Local(member)) if joins => {
                     channel.broadcast(&member, Some(self.id.as_str()));
                 }
-                Some(Member::Relayed(member)) if joins => joined = Some(member),
+                // Queued before the lock lets the member leave again, so the two stay in order...
+                Some(Member::Relayed(member)) if joins => {
+                    refused = self.app.relay.as_ref().and_then(|relay| relay.queue(&self.app, member));
+                }
                 _ => {}
             }
         });
-        if let Some(member) = joined
-            && let Some(relay) = &self.app.relay
-        {
-            relay.send(&self.app, member);
+        if let Some(refused) = refused {
+            refused.deliver(&self.app);
         }
 
         if self.channels.is_empty() {
@@ -510,7 +534,10 @@ impl Session {
         };
 
         if let Some(relay) = &self.app.relay {
-            relay.send(&self.app, Envelope::message(&self.app, message, Some(self.id.as_str())));
+            relay.send(
+                &self.app,
+                Envelope::whisper(&self.app, &name, message, self.id.as_str()),
+            );
             return Ok(());
         }
 
@@ -615,6 +642,61 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(err, PusherError::InvalidMessage);
+    }
+
+    #[test]
+    fn a_member_who_rejoins_while_leaving_is_added_after_they_are_removed() {
+        let (relay, mut queued) = Relay::new();
+        let app = Arc::new(App::new(Settings::new("app", "key", "secret"), Log::default()).relayed(Some(relay)));
+        let member = r#"{"user_id":1}"#;
+        let tab = || {
+            let session = app.open(Outbox::new().0).unwrap();
+            let signature = hmac::sign(b"secret", [session.id().as_str(), ":presence-chat:", member]);
+            let subscription = Subscription {
+                channel: "presence-chat".to_owned(),
+                auth: Some(format!("key:{signature}")),
+                channel_data: Some(member.to_owned()),
+            };
+
+            (session, subscription)
+        };
+        let mut membership = || {
+            std::iter::from_fn(|| queued.try_recv().ok())
+                .map(|envelope| match envelope {
+                    Envelope::Message { payload, .. } => payload["event"].as_str().unwrap().to_owned(),
+                    other => panic!("unexpected {other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        for _ in 0..2_000 {
+            let (mut leaving, subscription) = tab();
+            leaving.subscribe(subscription).unwrap();
+            assert_eq!(membership(), ["pusher_internal:member_added"]);
+
+            // One of the user's tabs leaves while another joins...
+            let (mut joining, subscription) = tab();
+            let together = std::sync::Barrier::new(2);
+            std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    together.wait();
+                    leaving.unsubscribe("presence-chat");
+                });
+                threads.spawn(|| {
+                    together.wait();
+                    joining.subscribe(subscription).unwrap();
+                });
+            });
+
+            // The user either never left, or left and came back, in that order...
+            let changed = membership();
+            assert!(
+                changed.is_empty() || changed == ["pusher_internal:member_removed", "pusher_internal:member_added"],
+                "{changed:?}"
+            );
+            drop(joining);
+            assert_eq!(membership(), ["pusher_internal:member_removed"]);
+        }
     }
 
     #[test]

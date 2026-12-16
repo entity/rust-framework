@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::{Browser, Log, SECRET, Server};
 use crate::config::redis::{ConnectionConfig, Redis as Connections};
-use crate::config::reverb::{App as Settings, Reverb, Scaling};
+use crate::config::reverb::{App as Settings, ClientEvents, Reverb, Scaling};
 use crate::redis::RedisManager;
 use crate::reverb::scaling::Redis;
 
@@ -58,6 +58,29 @@ impl Server {
         .await
         .expect("the subscription changes within five seconds")
         .unwrap();
+    }
+
+    /// The value of the server's metric `name`.
+    async fn metric(&self, name: &str) -> u64 {
+        let (_, metrics) = self.metrics().await;
+        let line = metrics
+            .lines()
+            .find(|line| line.split(' ').next() == Some(name))
+            .unwrap_or_else(|| panic!("`{name}` isn't in {metrics}"));
+
+        line.rsplit(' ').next().unwrap().parse().unwrap()
+    }
+
+    /// Waits until the server's metric `name` is `value`, which a task of the server may still be about to count.
+    async fn metric_reaches(&self, name: &str, value: u64) {
+        let reached = async {
+            while self.metric(name).await != value {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(5), reached).await.is_err() {
+            panic!("`{name}` is {}, not {value}", self.metric(name).await);
+        }
     }
 
     /// A browser that's subscribed to `channel`.
@@ -162,6 +185,21 @@ impl Drop for Proxy {
     }
 }
 
+/// Waits until the server has logged `message` `times` times, which a task of the server may still be about to.
+async fn logged(lines: &super::Lines, message: &str, times: usize) {
+    let reached = async {
+        while lines.logged(message).len() != times {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    if tokio::time::timeout(Duration::from_secs(5), reached).await.is_err() {
+        panic!(
+            "`{message}` is logged {} times, not {times}",
+            lines.logged(message).len()
+        );
+    }
+}
+
 fn event(name: &str, channel: &str) -> Value {
     json!({ "name": name, "channel": channel, "data": "{}" })
 }
@@ -197,15 +235,19 @@ async fn an_event_published_on_one_server_reaches_every_servers_subscribers_once
     );
     assert_eq!(near.receive().await["event"], "OrderPaid");
     assert_eq!(near.receive().await["event"], "Last");
-    // The other server's subscriber receives each event once, on each of its channels, in the order published...
-    let received = [far.receive().await, far.receive().await];
-    assert_eq!(
-        received.each_ref().map(|event| &event["event"]),
-        ["OrderShipped", "OrderShipped"]
-    );
-    assert_eq!(received.each_ref().map(|event| &event["channel"]), ["orders", "news"]);
-    assert_eq!(far.receive().await["event"], "OrderPaid");
-    assert_eq!(far.receive().await["event"], "Last");
+    // The other server's subscriber receives each event once, on each of its channels. A channel's events arrive in
+    // the order published, and the other channel's event at any point among them...
+    let mut received = Vec::new();
+    for _ in 0..4 {
+        let event = far.receive().await;
+        received.push((event["channel"].as_str().unwrap().to_owned(), event["event"].clone()));
+    }
+    let on = |channel: &str| {
+        let events = received.iter().filter(|(on, _)| on == channel);
+        events.map(|(_, event)| event.as_str().unwrap()).collect::<Vec<_>>()
+    };
+    assert_eq!(on("orders"), ["OrderShipped", "OrderPaid", "Last"]);
+    assert_eq!(on("news"), ["OrderShipped"]);
 }
 
 #[tokio::test]
@@ -367,16 +409,16 @@ async fn publishes_plain_json_that_names_the_application_without_its_secret() {
 
     assert_eq!(
         published[0],
-        r#"{"type":"message","app_id":"app","payload":{"event":"OrderShipped","data":"{\"id\":1}","channels":["orders","news"]},"socket_id":"1.2"}"#
+        r#"{"type":"message","app_id":"app","channels":["orders","news"],"payload":{"event":"OrderShipped","data":"{\"id\":1}"},"socket_id":"1.2"}"#
     );
     assert_eq!(
         published[1],
-        r#"{"type":"message","app_id":"app","payload":{"event":"OrderPaid","data":"{}","channel":"orders"}}"#
+        r#"{"type":"message","app_id":"app","channels":["orders"],"payload":{"event":"OrderPaid","data":"{}"}}"#
     );
     assert_eq!(
         published[2],
         format!(
-            r#"{{"type":"message","app_id":"app","payload":{{"event":"client-typing","channel":"private-chat","data":{{"draft":true}}}},"socket_id":"{}"}}"#,
+            r#"{{"type":"whisper","app_id":"app","channel":"private-chat","payload":{{"event":"client-typing","channel":"private-chat","data":{{"draft":true}}}},"socket_id":"{}"}}"#,
             browser.id
         )
     );
@@ -398,17 +440,20 @@ async fn drops_messages_it_cant_use_and_counts_them() {
     let server = Server::node(&redis(), &channel).await;
     let mut browser = server.subscriber("orders", None).await;
 
-    let payload = r#"{"event":"OrderShipped","data":"{\"planted\":1}","channel":"orders"}"#;
+    let payload = r#"{"event":"OrderShipped","data":"{\"planted\":1}"}"#;
     wire.publish("not json").await;
     wire.publish(r#"{"type":"resize","app_id":"app","payload":{}}"#).await;
-    wire.publish(r#"{"type":"message","app_id":"app","payload":{"data":"{}","channel":"orders"}}"#)
+    // An event without a name is found out by the task that delivers its channel's events...
+    wire.publish(r#"{"type":"message","app_id":"app","channels":["orders"],"payload":{"data":"{}"}}"#)
         .await;
     wire.publish(&format!(
-        r#"{{"type":"message","app_id":"other-app","payload":{payload}}}"#
+        r#"{{"type":"message","app_id":"other-app","channels":["orders"],"payload":{payload}}}"#
     ))
     .await;
-    wire.publish(&format!(r#"{{"type":"message","app_id":"app","payload":{payload}}}"#))
-        .await;
+    wire.publish(&format!(
+        r#"{{"type":"message","app_id":"app","channels":["orders"],"payload":{payload}}}"#
+    ))
+    .await;
 
     let shipped = browser.receive().await;
     assert_eq!(
@@ -431,10 +476,14 @@ reverb_scaling_publish_failures_total 0
 # HELP reverb_scaling_received_total The messages the server has received on the scaling channel.
 # TYPE reverb_scaling_received_total counter
 reverb_scaling_received_total 5
+# HELP reverb_scaling_backlog The received messages that wait to be delivered to the server's connections.
+# TYPE reverb_scaling_backlog gauge
+reverb_scaling_backlog 0
 # HELP reverb_scaling_dropped_total The received messages the server ignored, by the reason it ignored them.
 # TYPE reverb_scaling_dropped_total counter
 reverb_scaling_dropped_total{reason=\"invalid\"} 3
 reverb_scaling_dropped_total{reason=\"unknown_app\"} 1
+reverb_scaling_dropped_total{reason=\"overloaded\"} 0
 # HELP reverb_scaling_reconnects_total The times the server has subscribed to the scaling channel again after losing its subscription.
 # TYPE reverb_scaling_reconnects_total counter
 reverb_scaling_reconnects_total 0
@@ -442,11 +491,13 @@ reverb_scaling_reconnects_total 0
         ),
         "{metrics}"
     );
-    let dropped = lines.logged("Scaling message dropped");
-    assert_eq!(
-        dropped.iter().map(|line| &line["fields"]["reason"]).collect::<Vec<_>>(),
-        ["invalid", "invalid", "invalid", "unknown_app"]
-    );
+    let mut dropped: Vec<Value> = lines
+        .logged("Scaling message dropped")
+        .into_iter()
+        .map(|line| line["fields"]["reason"].clone())
+        .collect();
+    dropped.sort_by_key(Value::to_string);
+    assert_eq!(dropped, ["invalid", "invalid", "invalid", "unknown_app"]);
     for planted in ["planted", "other-app", "not json"] {
         assert!(!lines.text().contains(planted), "`{planted}` is logged");
     }
@@ -520,6 +571,9 @@ async fn a_server_that_loses_redis_delivers_to_its_own_connections_until_it_subs
     cut_off.subscribed(false).await;
     cut_off.publish(event("DuringTheOutage", "orders")).await;
     assert_eq!(near.receive().await["event"], "DuringTheOutage");
+    // The outage lasts until the server has tried to subscribe again, and has said why it couldn't...
+    let refused = "Reverb couldn't subscribe to the scaling channel, so it keeps trying";
+    logged(&lines, refused, 1).await;
 
     proxy.drop_connections(false);
     cut_off.subscribed(true).await;
@@ -530,24 +584,69 @@ async fn a_server_that_loses_redis_delivers_to_its_own_connections_until_it_subs
     assert_eq!(near.receive().await["event"], "Restored");
     assert_eq!(far.receive().await["event"], "Restored");
 
-    let (_, metrics) = cut_off.metrics().await;
-    assert!(metrics.contains("\nreverb_scaling_reconnects_total 1\n"), "{metrics}");
-    assert!(
-        metrics.contains("\nreverb_scaling_publish_failures_total 1\n"),
-        "{metrics}"
-    );
-    assert!(metrics.contains("\nreverb_scaling_published_total 1\n"), "{metrics}");
+    // The server's tasks count and log after they publish and deliver, so the browsers may hear of an event first...
+    cut_off.metric_reaches("reverb_scaling_published_total", 1).await;
+    cut_off.metric_reaches("reverb_scaling_reconnects_total", 1).await;
+    cut_off.metric_reaches("reverb_scaling_publish_failures_total", 1).await;
+    for message in [
+        "Reverb lost its subscription to the scaling channel, so it's subscribing again",
+        "Reverb can't publish to the other servers, so events reach this server's connections only",
+        "Reverb is publishing to the other servers again",
+        // Each outage says once why the server can't subscribe, the one that follows a lost subscription too...
+        refused,
+    ] {
+        logged(&lines, message, 1).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_REDIS_URL pointing to a disposable Redis server"]
+async fn a_client_event_reaches_its_own_channel_only_whatever_it_says() {
+    let channel = channel();
+    let accepting = |settings: &mut Settings| settings.client_events = ClientEvents::All;
+    let first = Server::scaled(accepting, Some(scaling(&redis(), &channel))).await;
+    first.subscribed(true).await;
+    let second = Server::node(&redis(), &channel).await;
+    let mut whisperer = first.subscriber("orders", None).await;
+    let mut far = second.subscriber("orders", None).await;
+    far.subscribe("news", None).await;
+
+    // A browser can't name more channels for its event, nor make the servers drop it...
+    let spread = json!({ "event": "client-typing", "channel": "orders", "channels": ["news", "orders"], "data": {} });
+    let broken = json!({ "event": "client-typing", "channel": "orders", "channels": 5, "data": {} });
+    whisperer.send(spread.clone()).await;
+    whisperer.send(broken.clone()).await;
+
+    assert_eq!(far.receive().await, spread);
+    assert_eq!(far.receive().await, broken);
+    second.publish(event("Last", "news")).await;
+    assert_eq!(far.receive().await["event"], "Last");
+    assert_eq!(second.metric("reverb_client_events_total").await, 2);
     assert_eq!(
-        lines
-            .logged("Reverb lost its subscription to the scaling channel, so it's subscribing again")
-            .len(),
-        1
+        second.metric("reverb_scaling_dropped_total{reason=\"invalid\"}").await,
+        0
     );
-    assert_eq!(
-        lines
-            .logged("Reverb can't publish to the other servers, so events reach this server's connections only")
-            .len(),
-        1
+}
+
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_REDIS_URL pointing to a disposable Redis server"]
+async fn an_application_event_named_as_a_client_event_is_a_published_event() {
+    let channel = channel();
+    let (first, second) = (
+        Server::node(&redis(), &channel).await,
+        Server::node(&redis(), &channel).await,
     );
-    assert_eq!(lines.logged("Reverb is publishing to the other servers again").len(), 1);
+    let mut sender = second.subscriber("orders", None).await;
+    let mut far = second.subscriber("orders", None).await;
+
+    let mut named = event("client-typing", "orders");
+    named["socket_id"] = json!(sender.id);
+    first.publish(named).await;
+    first.publish(event("Last", "orders")).await;
+
+    assert_eq!(far.receive().await["event"], "client-typing");
+    assert_eq!(far.receive().await["event"], "Last");
+    assert_eq!(sender.receive().await["event"], "Last");
+    assert_eq!(second.metric("reverb_events_published_total").await, 2);
+    assert_eq!(second.metric("reverb_client_events_total").await, 0);
 }

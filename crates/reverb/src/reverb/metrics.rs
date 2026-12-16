@@ -44,6 +44,8 @@ pub(super) struct Scaling {
     /// The received messages the server ignored, for each [`Dropped`] reason.
     dropped: [AtomicU64; Dropped::ALL.len()],
     reconnects: AtomicU64,
+    /// The received messages that wait to be delivered.
+    backlog: AtomicU64,
     /// Whether the server is subscribed to the scaling channel. `None` when scaling is off.
     pub(super) connected: watch::Sender<Option<bool>>,
 }
@@ -66,6 +68,15 @@ impl Scaling {
     /// Counts a message the server received from the cluster.
     pub(super) fn received(&self) {
         self.received.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts a received message that waits to be delivered, until it's [`delivered`](Self::delivered).
+    pub(super) fn waiting(&self) {
+        self.backlog.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn delivered(&self) {
+        self.backlog.fetch_sub(1, Ordering::Relaxed);
     }
 
     pub(super) fn dropped(&self, reason: Dropped) {
@@ -117,7 +128,7 @@ impl Metrics {
     }
 
     /// The metrics in the Prometheus text format.
-    fn render(&self) -> String {
+    pub(super) fn render(&self) -> String {
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         let closed = || Reason::ALL.iter().zip(&self.closed);
         let mut errors = BTreeMap::<u16, u64>::new();
@@ -243,6 +254,13 @@ impl Scaling {
             "counter",
             "The messages the server has received on the scaling channel.",
             [(String::new(), load(&self.received))],
+        );
+        family(
+            text,
+            "reverb_scaling_backlog",
+            "gauge",
+            "The received messages that wait to be delivered to the server's connections.",
+            [(String::new(), load(&self.backlog))],
         );
         family(
             text,

@@ -229,11 +229,18 @@ Each server still keeps the following to itself, so these describe one server ra
 - The latest event of a cache channel, which a server remembers only while it has subscribers on that channel.
 - The channel and connection counts the HTTP API reports, and the `REVERB_APP_MAX_CONNECTIONS` limit, which each server applies to its own connections.
 
-Each server publishes its events in order, so two events that one server publishes on a channel arrive in that order on every server.
+The events that one server publishes on a channel arrive in the order it published them, on every server. That includes a presence channel's `member_added` and `member_removed` messages, so a user who closes one tab while opening another on the same server is never reported gone. Events on different channels, and events published through different servers, arrive in no particular order.
+
+A server queues what it publishes, and publishes the queue in the background. When the queue is full, or a publish fails, the events concerned go straight to that server's own connections, where they can arrive ahead of events that are still waiting in the queue. A server that stops doesn't publish what's still in its queue, so the other servers miss those events and the `member_removed` messages of the connections it closes.
+
+<a name="when-a-server-falls-behind"></a>
+#### When a server falls behind
+
+Each server delivers what it receives from Redis on a few background tasks, one per channel at a time, and keeps a bounded backlog for them. A server that receives events faster than it can deliver them drops the events it has no room for, as it would during a Redis outage, rather than using more and more memory. It logs a warning when it starts dropping and a message when it has caught up, counts the dropped events under `reverb_scaling_dropped_total{reason="overloaded"}`, and reports its backlog in `reverb_scaling_backlog`.
 
 #### When Redis is unavailable
 
-Reverb keeps serving its connections when it can't reach Redis. `reverb:start` starts without Redis and keeps trying to subscribe, waiting up to five seconds between attempts. While a server isn't subscribed, or a publish fails, it delivers its events to its own connections only, and it misses the events the other servers publish, since Redis doesn't keep them. When a publish fails after Redis received it, the publishing server's own connections may receive those events twice. The server logs a warning when its subscription is lost and when it starts delivering only to its own connections, and counts both in its [metrics](#metrics).
+Reverb keeps serving its connections when it can't reach Redis. `reverb:start` starts without Redis and keeps trying to subscribe, waiting up to five seconds between attempts. Each outage logs once why Reverb couldn't subscribe, so a rejected password, for example, shows up in your log. While a server isn't subscribed, or a publish fails, it delivers its events to its own connections only, and it misses the events the other servers publish, since Redis doesn't keep them. When a publish fails after Redis received it, the publishing server's own connections may receive those events twice. The server logs a warning when its subscription is lost and when it starts delivering only to its own connections, and counts both in its [metrics](#metrics).
 
 #### Securing the scaling channel
 
@@ -347,9 +354,11 @@ With [scaling](#scaling) on, Reverb also logs the state of its Redis subscriptio
 | `Reverb lost its subscription to the scaling channel, so it's subscribing again` | `warn` | |
 | `Reverb can't publish to the other servers, so events reach this server's connections only` | `warn` | |
 | `Reverb is publishing to the other servers again` | `info` | |
+| `Reverb receives events faster than it delivers them, so it's dropping some` | `warn` | |
+| `Reverb is keeping up with the scaling channel again` | `info` | |
 | `Scaling message dropped` | `debug` | `reason` |
 
-A dropped message's `reason` is `invalid` when Reverb can't read the message, or `unknown_app` when the message names an application the server doesn't serve.
+A dropped message's `reason` is `invalid` when Reverb can't read the message, or `unknown_app` when the message names an application the server doesn't serve. Messages dropped because the server [fell behind](#when-a-server-falls-behind) are counted in the metrics, and aren't logged one by one.
 
 Reverb refuses a connection whose application key is unknown, whose origin isn't allowed, or whose application is over its connection limit. Each `pusher:error` message Reverb sends a connection, such as a failed channel authorization, is logged with its Pusher error `code` and the error's message as its `reason`. Reverb doesn't log the `pusher:subscription_error` message that answers a subscription to a channel whose name is too long or that would put the connection over `REVERB_APP_MAX_CHANNELS_PER_CONNECTION`.
 
@@ -395,7 +404,8 @@ With [scaling](#scaling) on, each server also reports how it shares events with 
 | `reverb_scaling_published_total` | Counter | Messages the server published on the scaling channel. |
 | `reverb_scaling_publish_failures_total` | Counter | Messages the server couldn't publish, which reached its own connections only. |
 | `reverb_scaling_received_total` | Counter | Messages the server received on the scaling channel, its own included. |
-| `reverb_scaling_dropped_total` | Counter | Received messages the server ignored, by `reason`: `invalid` or `unknown_app`. |
+| `reverb_scaling_backlog` | Gauge | Received messages waiting to be delivered to the server's connections. |
+| `reverb_scaling_dropped_total` | Counter | Received messages the server ignored, by `reason`: `invalid`, `unknown_app`, or `overloaded` when the server had no room for them. |
 | `reverb_scaling_reconnects_total` | Counter | Times the server subscribed again after losing its subscription. |
 
 For example, `reverb_connections_closed_total{reason="slow"}` counts the connections Reverb closed because the browser stopped reading, and `reverb_errors_total{code="4004"}` counts the connections refused because an application was over `REVERB_APP_MAX_CONNECTIONS`.
