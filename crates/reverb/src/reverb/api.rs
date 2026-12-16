@@ -45,7 +45,10 @@ impl FromRequest<Arc<Shared>> for Signed {
         let uri = parts.uri.clone();
         let body = Bytes::from_request(Request::from_parts(parts, body), shared)
             .await
-            .map_err(IntoResponse::into_response)?;
+            .map_err(|rejection| match rejection.status() {
+                StatusCode::PAYLOAD_TOO_LARGE => super::payload_too_large(),
+                _ => rejection.into_response(),
+            })?;
         let query: BTreeMap<String, String> = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
             .into_owned()
             .collect();

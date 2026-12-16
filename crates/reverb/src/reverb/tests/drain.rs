@@ -46,7 +46,7 @@ async fn a_server_that_stops_tells_its_connections_to_connect_again_one_after_an
     assert!(TcpStream::connect(server.address).await.is_err());
     let (_, metrics) = server.metrics().await;
     assert!(metrics.contains("\nreverb_draining 1\n"), "{metrics}");
-    assert!(metrics.contains("\nreverb_connections 39\n"), "{metrics}");
+    assert!(metrics.contains("\nreverb_connections{app=\"app\"} 39\n"), "{metrics}");
 
     let mut closed = Vec::new();
     for turn in turns {
@@ -65,11 +65,14 @@ async fn a_server_that_stops_tells_its_connections_to_connect_again_one_after_an
 
     let (_, metrics) = server.metrics().await;
     assert!(
-        metrics.contains("reverb_connections_closed_total{reason=\"drained\"} 40\n"),
+        metrics.contains("reverb_connections_closed_total{app=\"app\",reason=\"drained\"} 40\n"),
         "{metrics}"
     );
-    assert!(metrics.contains("reverb_errors_total{code=\"4200\"} 40\n"), "{metrics}");
-    assert!(metrics.contains("\nreverb_connections 0\n"), "{metrics}");
+    assert!(
+        metrics.contains("reverb_errors_total{app=\"app\",code=\"4200\"} 40\n"),
+        "{metrics}"
+    );
+    assert!(metrics.contains("\nreverb_connections{app=\"app\"} 0\n"), "{metrics}");
     let stopping = &lines.logged("Reverb is stopping, and telling its connections to connect again")[0];
     assert_eq!(
         (

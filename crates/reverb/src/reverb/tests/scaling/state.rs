@@ -519,3 +519,50 @@ async fn a_server_that_was_presumed_stopped_adds_its_members_again() {
     .await;
     stores("ZCARD", &format!("{channel}:nodes"), &[], 2).await;
 }
+
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_REDIS_URL pointing to a disposable Redis server"]
+async fn a_cluster_lists_as_many_members_as_the_application_says_and_relays_public_client_events() {
+    let channel = channel();
+    let configure = |limit: usize| {
+        move |app: &mut Settings| {
+            app.max_listed_members = Some(limit);
+            app.public_client_events = true;
+        }
+    };
+    let (first, second) = (
+        Server::sharing_through(prompt(&redis(), &channel), configure(2)).await,
+        Server::sharing_through(prompt(&redis(), &channel), configure(0)).await,
+    );
+
+    // Every member on every server is counted, and as many are listed as the server's application says...
+    let mut browsers = Vec::new();
+    for user in 1..=3 {
+        let mut browser = first.browser().await;
+        let subscribed = browser.subscribe("presence-room", Some(member(user))).await;
+        let presence = &subscribed["data"]["presence"];
+        let listed = usize::try_from(user.min(2)).unwrap();
+        assert_eq!(presence["count"], user);
+        assert_eq!(presence["ids"].as_array().unwrap().len(), listed);
+        assert_eq!(presence["hash"].as_object().unwrap().len(), listed);
+        browsers.push(browser);
+    }
+    let mut unlisted = second.browser().await;
+    let subscribed = unlisted.subscribe("presence-room", Some(member(4))).await;
+    assert_eq!(
+        subscribed["data"]["presence"],
+        json!({ "count": 4, "ids": [], "hash": {} })
+    );
+    let (status, users) = second
+        .request("GET", "/apps/app/channels/presence-room/users", None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(users["users"].as_array().unwrap().len(), 4);
+
+    // A client event on a public channel reaches the subscribers on the other server...
+    let mut near = first.subscriber("orders", None).await;
+    let mut far = second.subscriber("orders", None).await;
+    let typing = json!({ "event": "client-typing", "channel": "orders", "data": { "draft": true } });
+    near.send(typing.clone()).await;
+    assert_eq!(far.receive().await, typing);
+}

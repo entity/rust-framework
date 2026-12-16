@@ -96,6 +96,12 @@ impl Server {
             apps: vec![settings],
             ..Reverb::default()
         };
+
+        Self::serving(reverb, window, scaling).await
+    }
+
+    /// A server with the settings `reverb`, which may name several applications.
+    async fn serving(reverb: Reverb, window: Duration, scaling: Option<Redis>) -> Self {
         let log = Log::default().measured();
         let mut server = super::Server::new(&reverb, scaling, log.clone(), Writers::new(1, 0));
         server.window = window;
@@ -139,9 +145,20 @@ impl Server {
     }
 
     async fn connect(&self, key: &str) -> Browser {
-        let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{}/app/{key}?protocol=7", self.address))
-            .await
+        self.connect_from(key, None).await
+    }
+
+    /// A connection from a page of `origin`, as a browser names it.
+    async fn connect_from(&self, key: &str, origin: Option<&str>) -> Browser {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+        let mut request = format!("ws://{}/app/{key}?protocol=7", self.address)
+            .into_client_request()
             .unwrap();
+        if let Some(origin) = origin {
+            request.headers_mut().insert("origin", origin.parse().unwrap());
+        }
+        let (socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
 
         Browser {
             socket,
@@ -191,31 +208,54 @@ impl Server {
     }
 
     async fn request(&self, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        self.request_signed(SECRET, method, path, body).await
+    }
+
+    /// A request that the application with `secret` signed.
+    async fn request_signed(&self, secret: &str, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
         let body = body.map(|body| body.to_string().into_bytes()).unwrap_or_default();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let query = signed_query(SECRET, method, path, &body, now.try_into().unwrap());
-        let query = url::form_urlencoded::Serializer::new(String::new())
-            .extend_pairs(&query)
-            .finish();
-        let request = Request::builder()
-            .method(method)
-            .uri(format!("{path}?{query}"))
-            .header("content-type", "application/json")
-            .body(Body::from(body))
-            .unwrap();
-        let response = self.router.clone().oneshot(request).await.unwrap();
+        let response = self.send(signed(secret, method, path, body)).await;
         let status = response.status();
         let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
 
         (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
     }
 
+    async fn send(&self, request: Request<Body>) -> axum::response::Response {
+        self.router.clone().oneshot(request).await.unwrap()
+    }
+
+    /// The status and text of the answer to `request`.
+    async fn answer(&self, request: Request<Body>) -> (StatusCode, String) {
+        let response = self.send(request).await;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
     async fn publish(&self, event: Value) -> (StatusCode, Value) {
         self.request("POST", "/apps/app/events", Some(event)).await
     }
+}
+
+/// A request to the HTTP API with `body`, signed with `secret` as the application's broadcaster signs it.
+fn signed(secret: &str, method: &str, path: &str, body: Vec<u8>) -> Request<Body> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let query = signed_query(secret, method, path, &body, now.try_into().unwrap());
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(&query)
+        .finish();
+
+    Request::builder()
+        .method(method)
+        .uri(format!("{path}?{query}"))
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .unwrap()
 }
 
 struct Browser {
@@ -562,6 +602,255 @@ async fn nobody_sends_client_events_to_a_public_channel() {
 }
 
 #[tokio::test]
+async fn an_application_may_accept_client_events_on_its_public_channels() {
+    let server = Server::start(|app| app.public_client_events = true).await;
+    let mut sender = server.browser().await;
+    let mut visitor = server.browser().await;
+    let mut outsider = server.browser().await;
+    for channel in ["orders", "cache-prices"] {
+        sender.subscribe(channel, None).await;
+        visitor.subscribe(channel, None).await;
+    }
+    for browser in [&mut sender, &mut visitor] {
+        assert_eq!(browser.receive().await["event"], "pusher:cache_miss");
+    }
+
+    // A public channel has no members with a user ID, so the event carries none, as on PHP Reverb...
+    let typing = |channel: &str| json!({ "event": "client-typing", "channel": channel, "data": { "name": "Taylor" } });
+    sender.send(typing("orders")).await;
+    assert_eq!(visitor.receive().await, typing("orders"));
+    sender.receives_nothing().await;
+
+    // Only its subscribers send them, while the application accepts client events from members...
+    outsider.send(typing("orders")).await;
+    assert_eq!(outsider.receive().await["data"]["code"], 4009);
+
+    // Anyone may subscribe to a public cache channel, so a later subscriber isn't sent what one of them said...
+    sender.send(typing("cache-prices")).await;
+    assert_eq!(visitor.receive().await, typing("cache-prices"));
+    outsider.subscribe("cache-prices", None).await;
+    assert_eq!(outsider.receive().await["event"], "pusher:cache_miss");
+}
+
+#[tokio::test]
+async fn a_presence_channel_lists_as_many_members_as_its_application_says() {
+    let server = Server::start(|app| app.max_listed_members = Some(2)).await;
+    let mut browsers = Vec::new();
+    for user in 1..=3 {
+        let mut browser = server.browser().await;
+        let subscribed = browser
+            .subscribe("presence-chat", Some(json!({ "user_id": user })))
+            .await;
+        // Every member is counted, and the first two are listed...
+        assert_eq!(
+            subscribed["data"]["presence"],
+            json!({
+                "count": user,
+                "ids": (1..=user.min(2)).collect::<Vec<_>>(),
+                "hash": (1..=user.min(2)).map(|id| (id.to_string(), json!({}))).collect::<serde_json::Map<_, _>>(),
+            })
+        );
+        browsers.push(browser);
+    }
+
+    // The members who aren't listed still join, and are still told who joins and leaves...
+    let first = &mut browsers[0];
+    for user in [2, 3] {
+        let added = first.receive().await;
+        assert_eq!(
+            (&added["event"], &added["data"]["user_id"]),
+            (&json!("pusher_internal:member_added"), &json!(user))
+        );
+    }
+    let (status, users) = server
+        .request("GET", "/apps/app/channels/presence-chat/users", None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(users["users"].as_array().unwrap().len(), 3);
+    let mut third = browsers.pop().unwrap();
+    third.socket.close(None).await.unwrap();
+    assert_eq!(browsers[0].receive().await["event"], "pusher_internal:member_removed");
+}
+
+#[tokio::test]
+async fn serves_each_application_with_its_own_credentials_and_settings() {
+    let mut admin = Settings::new("admin", "admin-key", "admin-secret");
+    admin.allowed_origins = vec!["admin.example.com".into()];
+    admin.max_connections = Some(1);
+    admin.activity_timeout = Duration::from_secs(10).into();
+    let reverb = Reverb {
+        apps: vec![Settings::new("app", "key", SECRET), admin],
+        ..Reverb::default()
+    };
+    let (lines, _guard) = Lines::capture();
+    let server = Server::serving(reverb, Duration::from_secs(4), None).await;
+
+    // Each application's settings apply to the connections that name its key...
+    let mut visitor = server.browser().await;
+    let mut editor = server
+        .connect_from("admin-key", Some("https://admin.example.com"))
+        .await;
+    let established = editor.receive().await;
+    assert_eq!(established["data"]["activity_timeout"], 10);
+    let mut stranger = server.connect_from("admin-key", Some("https://example.com")).await;
+    assert_eq!(stranger.receive().await["data"]["code"], 4004);
+    let _second = server.browser().await;
+
+    // A channel belongs to its application, whatever its name...
+    visitor.subscribe("orders", None).await;
+    editor.subscribe("orders", None).await;
+    let shipped = json!({ "name": "OrderShipped", "channel": "orders", "data": "{}" });
+    let (status, _) = server
+        .request_signed("admin-secret", "POST", "/apps/admin/events", Some(shipped.clone()))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(editor.receive().await["event"], "OrderShipped");
+    visitor.receives_nothing().await;
+
+    // One application's secret signs nothing for another...
+    let (status, _) = server.request("POST", "/apps/admin/events", Some(shipped)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (_, connections) = server.request("GET", "/apps/app/connections", None).await;
+    assert_eq!(connections, json!({ "connections": 1 }));
+
+    // The metrics and the log name the application...
+    let (_, metrics) = server.metrics().await;
+    for line in [
+        "reverb_connections{app=\"app\"} 2\n",
+        "reverb_connections{app=\"admin\"} 1\n",
+        "reverb_errors_total{app=\"admin\",code=\"4004\"} 1\n",
+        "reverb_errors_total{app=\"app\",code=\"4004\"} 0\n",
+        "reverb_events_published_total{app=\"admin\"} 1\n",
+        "reverb_events_published_total{app=\"app\"} 0\n",
+        "reverb_channels{app=\"admin\",type=\"public\"} 1\n",
+    ] {
+        assert!(metrics.contains(line), "{line} in {metrics}");
+    }
+    let published = lines.logged("Event published");
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0]["fields"]["app"], "admin");
+    let created: Vec<Value> = lines
+        .logged("Channel created")
+        .into_iter()
+        .map(|line| line["fields"]["app"].clone())
+        .collect();
+    assert_eq!(created, ["app", "admin"]);
+}
+
+#[tokio::test]
+async fn an_application_thats_full_says_so_before_it_looks_at_the_origin() {
+    let server = Server::start(|app| {
+        app.max_connections = Some(1);
+        app.allowed_origins = vec!["*.example.com".into()];
+    })
+    .await;
+
+    // PHP Reverb checks the two in this order...
+    let mut stranger = server.connect_from("key", Some("https://example.org")).await;
+    assert_eq!(
+        stranger.receive().await["data"],
+        json!({ "code": 4009, "message": "Origin not allowed" })
+    );
+    let mut first = server.connect_from("key", Some("https://app.example.com")).await;
+    assert_eq!(first.receive().await["event"], "pusher:connection_established");
+    for origin in ["https://example.org", "https://app.example.com"] {
+        let mut late = server.connect_from("key", Some(origin)).await;
+        assert_eq!(late.receive().await["data"]["code"], 4004, "{origin}");
+    }
+}
+
+#[tokio::test]
+async fn answers_unknown_paths_and_methods_as_php_reverb_does() {
+    for path in ["", "/reverb"] {
+        let reverb = Reverb {
+            path: path.to_owned(),
+            apps: vec![Settings::new("app", "key", SECRET)],
+            ..Reverb::default()
+        };
+        let server = Server::serving(reverb, Duration::from_secs(4), None).await;
+        let get = |uri: String| Request::get(uri).body(Body::empty()).unwrap();
+
+        assert_eq!(
+            server.answer(get(format!("{path}/nowhere"))).await,
+            (StatusCode::NOT_FOUND, "Not found.".to_owned())
+        );
+        assert_eq!(
+            server.answer(get("/".to_owned())).await,
+            (StatusCode::NOT_FOUND, "Not found.".to_owned())
+        );
+        let response = server.send(get(format!("{path}/apps/app/events"))).await;
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(response.headers()["allow"], "POST");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(body, "Method not allowed.");
+        let (status, health) = server.request("GET", &format!("{path}/up"), None).await;
+        assert_eq!((status, health), (StatusCode::OK, json!({ "health": "OK" })));
+    }
+}
+
+#[tokio::test]
+async fn a_request_counts_its_headers_and_body_towards_the_largest_request() {
+    let reverb = Reverb {
+        max_request_size: 1000,
+        apps: vec![Settings::new("app", "key", SECRET)],
+        ..Reverb::default()
+    };
+    let server = Server::serving(reverb, Duration::from_secs(4), None).await;
+    let too_large = (StatusCode::PAYLOAD_TOO_LARGE, "Payload too large.".to_owned());
+    let event = |data: usize| {
+        let event = json!({ "name": "OrderShipped", "channel": "orders", "data": "x".repeat(data) });
+
+        signed(SECRET, "POST", "/apps/app/events", event.to_string().into_bytes())
+    };
+
+    // A body that fits on its own is too large once the request's line and headers are counted...
+    assert_eq!(server.send(event(100)).await.status(), StatusCode::OK);
+    assert_eq!(server.answer(event(900)).await, too_large);
+
+    // The headers count on their own, for a request without a body...
+    let padded = |padding: usize| {
+        let mut request = signed(SECRET, "GET", "/apps/app/connections", Vec::new());
+        request
+            .headers_mut()
+            .insert("cookie", "x".repeat(padding).parse().unwrap());
+
+        request
+    };
+    assert_eq!(server.send(padded(100)).await.status(), StatusCode::OK);
+    assert_eq!(server.answer(padded(1000)).await, too_large);
+
+    // A body that doesn't say how long it is counts as it's read...
+    let streamed = |data: usize| {
+        let (parts, body) = event(data).into_parts();
+        let chunks = futures_util::stream::once(async move { axum::body::to_bytes(body, usize::MAX).await });
+
+        Request::from_parts(parts, Body::from_stream(chunks))
+    };
+    assert_eq!(server.send(streamed(100)).await.status(), StatusCode::OK);
+    assert_eq!(server.answer(streamed(900)).await, too_large);
+
+    // The request that opens a WebSocket counts too, which a browser's cookies can make large...
+    let open = |padding: usize| {
+        let mut request = Request::get("/app/key?protocol=7").body(Body::empty()).unwrap();
+        for (name, value) in [
+            ("connection", "upgrade"),
+            ("upgrade", "websocket"),
+            ("sec-websocket-version", "13"),
+            ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+        ] {
+            request.headers_mut().insert(name, value.parse().unwrap());
+        }
+        request
+            .headers_mut()
+            .insert("cookie", "x".repeat(padding).parse().unwrap());
+
+        request
+    };
+    assert_eq!(server.answer(open(1000)).await, too_large);
+    assert_ne!(server.send(open(100)).await.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
 async fn cache_channels_replay_their_latest_event() {
     let server = Server::start(|_| {}).await;
     let mut early = server.browser().await;
@@ -708,7 +997,7 @@ async fn members_churning_on_a_channel_keep_one_consistent_member_list() {
         let (_, metrics) = server.metrics().await;
         let slow = metrics
             .lines()
-            .find(|line| line.starts_with("reverb_connections_closed_total{reason=\"slow\"}"))
+            .find(|line| line.starts_with("reverb_connections_closed_total{app=\"app\",reason=\"slow\"}"))
             .unwrap_or_default()
             .to_owned();
 
@@ -774,10 +1063,12 @@ async fn serves_secure_websockets_with_the_configured_certificate() {
     use rustls::pki_types::{CertificateDer, ServerName};
 
     let tls = crate::config::reverb::Tls {
-        certificate: "src/reverb/testdata/localhost.pem".into(),
         key: Some("src/reverb/testdata/localhost-key.pem".into()),
+        ..crate::config::reverb::Tls::new("src/reverb/testdata/localhost.pem")
     };
-    let tls = super::tls::config(&tls, std::path::Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let tls = super::tls::config(&tls, std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
+        .unwrap()
+        .config;
     let settings = Reverb {
         apps: vec![Settings::new("app", "key", SECRET)],
         ..Reverb::default()
@@ -832,6 +1123,97 @@ async fn serves_secure_websockets_with_the_configured_certificate() {
 }
 
 #[tokio::test]
+async fn asks_connections_for_a_certificate_and_a_tls_version_when_configured() {
+    use rustls::pki_types::pem::PemObject as _;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+
+    let tls = crate::config::reverb::Tls {
+        key: Some("src/reverb/testdata/localhost-key.pem".into()),
+        min_version: crate::config::reverb::TlsVersion::V1_3,
+        client_ca: Some("src/reverb/testdata/client-ca.pem".into()),
+        ..crate::config::reverb::Tls::new("src/reverb/testdata/localhost.pem")
+    };
+    let tls = super::tls::config(&tls, std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
+        .unwrap()
+        .config;
+    let settings = Reverb {
+        apps: vec![Settings::new("app", "key", SECRET)],
+        ..Reverb::default()
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        super::serve(
+            listener,
+            &settings,
+            Some(tls),
+            None,
+            None,
+            Log::default(),
+            Stop::on(std::future::pending()),
+        )
+        .await
+    });
+
+    let roots = || {
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_slice(include_bytes!("testdata/ca.pem")).unwrap())
+            .unwrap();
+
+        roots
+    };
+    let certificate = || {
+        let pem = include_bytes!("testdata/client.pem");
+
+        (
+            vec![CertificateDer::from_pem_slice(pem).unwrap()],
+            PrivateKeyDer::from_pem_slice(pem).unwrap(),
+        )
+    };
+    // Whether a connection with `client`'s settings gets as far as its first message...
+    let established = async |client: rustls::ClientConfig| {
+        let stream = tokio_rustls::TlsConnector::from(Arc::new(client))
+            .connect(
+                ServerName::try_from("localhost").unwrap(),
+                TcpStream::connect(address).await.unwrap(),
+            )
+            .await
+            .ok()?;
+        let url = format!("wss://localhost:{}/app/key?protocol=7", address.port());
+        let (mut socket, _) = tokio_tungstenite::client_async(url, stream).await.ok()?;
+
+        socket.next().await?.ok()
+    };
+
+    let (chain, key) = certificate();
+    let trusted = rustls::ClientConfig::builder()
+        .with_root_certificates(roots())
+        .with_client_auth_cert(chain, key)
+        .unwrap();
+    let message = established(trusted).await.expect("a connection with a certificate");
+    assert!(
+        message
+            .to_text()
+            .unwrap()
+            .starts_with(r#"{"event":"pusher:connection_established""#),
+        "{message}"
+    );
+
+    // A connection without a certificate, or one that only speaks TLS 1.2, is turned away...
+    let anonymous = rustls::ClientConfig::builder()
+        .with_root_certificates(roots())
+        .with_no_client_auth();
+    assert!(established(anonymous).await.is_none());
+    let (chain, key) = certificate();
+    let outdated = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS12])
+        .with_root_certificates(roots())
+        .with_client_auth_cert(chain, key)
+        .unwrap();
+    assert!(established(outdated).await.is_none());
+}
+
+#[tokio::test]
 async fn logs_activity_without_event_data_members_or_signatures() {
     let (lines, _guard) = Lines::capture();
     let server = Server::start(|_| {}).await;
@@ -872,31 +1254,43 @@ async fn logs_activity_without_event_data_members_or_signatures() {
     };
     assert_eq!(
         fields("Connection opened"),
-        [json!({ "socket": taylor.id }), json!({ "socket": jess.id })]
+        [
+            json!({ "app": "app", "socket": taylor.id }),
+            json!({ "app": "app", "socket": jess.id })
+        ]
     );
-    assert_eq!(fields("Channel created"), [json!({ "channel": "presence-chat" })]);
+    assert_eq!(
+        fields("Channel created"),
+        [json!({ "app": "app", "channel": "presence-chat" })]
+    );
     assert_eq!(
         fields("Connection subscribed"),
         [
-            json!({ "socket": taylor.id, "channel": "presence-chat" }),
-            json!({ "socket": jess.id, "channel": "presence-chat" }),
+            json!({ "app": "app", "socket": taylor.id, "channel": "presence-chat" }),
+            json!({ "app": "app", "socket": jess.id, "channel": "presence-chat" }),
         ]
     );
     assert_eq!(
         fields("Event published"),
-        [json!({ "event": "OrderShipped", "channel": "presence-chat", "recipients": 2 })]
+        [json!({ "app": "app", "event": "OrderShipped", "channel": "presence-chat", "recipients": 2 })]
     );
     assert_eq!(
         fields("Client event sent"),
-        [json!({ "socket": taylor.id, "event": "client-typing", "channel": "presence-chat", "recipients": 1 })]
+        [json!({
+            "app": "app",
+            "socket": taylor.id,
+            "event": "client-typing",
+            "channel": "presence-chat",
+            "recipients": 1,
+        })]
     );
     assert_eq!(
         fields("Connection received an error"),
-        [json!({ "socket": jess.id, "code": 4009, "reason": "Connection is unauthorized" })]
+        [json!({ "app": "app", "socket": jess.id, "code": 4009, "reason": "Connection is unauthorized" })]
     );
     assert_eq!(
         fields("Connection closed"),
-        [json!({ "socket": taylor.id, "reason": "client" })]
+        [json!({ "app": "app", "socket": taylor.id, "reason": "client" })]
     );
     assert_eq!(fields("Message received").len(), 4);
     assert!(
@@ -951,48 +1345,48 @@ async fn reports_metrics_in_the_prometheus_text_format() {
         "\
 # HELP reverb_connections The connections that are open.
 # TYPE reverb_connections gauge
-reverb_connections 1
+reverb_connections{app=\"app\"} 1
 # HELP reverb_channels The channels that have subscribers.
 # TYPE reverb_channels gauge
-reverb_channels{type=\"public\"} 1
-reverb_channels{type=\"private\"} 0
-reverb_channels{type=\"presence\"} 0
+reverb_channels{app=\"app\",type=\"public\"} 1
+reverb_channels{app=\"app\",type=\"private\"} 0
+reverb_channels{app=\"app\",type=\"presence\"} 0
 # HELP reverb_connections_opened_total The connections the server has opened.
 # TYPE reverb_connections_opened_total counter
-reverb_connections_opened_total 2
+reverb_connections_opened_total{app=\"app\"} 2
 # HELP reverb_connections_closed_total The connections that have closed, by the reason they closed.
 # TYPE reverb_connections_closed_total counter
-reverb_connections_closed_total{reason=\"client\"} 1
-reverb_connections_closed_total{reason=\"stopped\"} 0
-reverb_connections_closed_total{reason=\"drained\"} 0
-reverb_connections_closed_total{reason=\"terminated\"} 0
-reverb_connections_closed_total{reason=\"slow\"} 0
-reverb_connections_closed_total{reason=\"rate_limited\"} 0
-reverb_connections_closed_total{reason=\"pruned\"} 0
-reverb_connections_closed_total{reason=\"write_timeout\"} 0
+reverb_connections_closed_total{app=\"app\",reason=\"client\"} 1
+reverb_connections_closed_total{app=\"app\",reason=\"stopped\"} 0
+reverb_connections_closed_total{app=\"app\",reason=\"drained\"} 0
+reverb_connections_closed_total{app=\"app\",reason=\"terminated\"} 0
+reverb_connections_closed_total{app=\"app\",reason=\"slow\"} 0
+reverb_connections_closed_total{app=\"app\",reason=\"rate_limited\"} 0
+reverb_connections_closed_total{app=\"app\",reason=\"pruned\"} 0
+reverb_connections_closed_total{app=\"app\",reason=\"write_timeout\"} 0
 # HELP reverb_messages_received_total The messages connections have sent the server.
 # TYPE reverb_messages_received_total counter
-reverb_messages_received_total 5
+reverb_messages_received_total{app=\"app\"} 5
 # HELP reverb_messages_sent_total The messages the server has written to connections.
 # TYPE reverb_messages_sent_total counter
-reverb_messages_sent_total 8
+reverb_messages_sent_total{app=\"app\"} 8
 # HELP reverb_events_published_total The events applications have published to channels that had subscribers.
 # TYPE reverb_events_published_total counter
-reverb_events_published_total 1
+reverb_events_published_total{app=\"app\"} 1
 # HELP reverb_client_events_total The client events the server has relayed.
 # TYPE reverb_client_events_total counter
-reverb_client_events_total 1
+reverb_client_events_total{app=\"app\"} 1
 # HELP reverb_errors_total The errors the server has reported to connections, by their Pusher code.
 # TYPE reverb_errors_total counter
 reverb_errors_total{code=\"4001\"} 1
-reverb_errors_total{code=\"4004\"} 1
-reverb_errors_total{code=\"4009\"} 0
-reverb_errors_total{code=\"4200\"} 0
-reverb_errors_total{code=\"4201\"} 0
-reverb_errors_total{code=\"4301\"} 0
+reverb_errors_total{app=\"app\",code=\"4004\"} 1
+reverb_errors_total{app=\"app\",code=\"4009\"} 0
+reverb_errors_total{app=\"app\",code=\"4200\"} 0
+reverb_errors_total{app=\"app\",code=\"4201\"} 0
+reverb_errors_total{app=\"app\",code=\"4301\"} 0
 # HELP reverb_rate_limited_total The messages the server has refused from connections over their rate limit.
 # TYPE reverb_rate_limited_total counter
-reverb_rate_limited_total 0
+reverb_rate_limited_total{app=\"app\"} 0
 # HELP reverb_draining Whether the server is stopping, and telling its connections to connect elsewhere.
 # TYPE reverb_draining gauge
 reverb_draining 0
@@ -1023,9 +1417,12 @@ async fn closes_a_connection_over_a_rate_limit_that_terminates() {
 
     assert_eq!(lines.logged("Connection closed")[0]["fields"]["reason"], "rate_limited");
     let (_, metrics) = server.metrics().await;
-    assert!(metrics.contains("reverb_rate_limited_total 1\n"), "{metrics}");
     assert!(
-        metrics.contains("reverb_connections_closed_total{reason=\"rate_limited\"} 1\n"),
+        metrics.contains("reverb_rate_limited_total{app=\"app\"} 1\n"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("reverb_connections_closed_total{app=\"app\",reason=\"rate_limited\"} 1\n"),
         "{metrics}"
     );
 }
@@ -1053,7 +1450,7 @@ async fn closes_a_connection_that_stops_reading_once_its_queue_fills() {
     );
     let (_, metrics) = server.metrics().await;
     assert!(
-        metrics.contains("reverb_connections_closed_total{reason=\"slow\"} 1\n"),
+        metrics.contains("reverb_connections_closed_total{app=\"app\",reason=\"slow\"} 1\n"),
         "{metrics}"
     );
 }
@@ -1083,7 +1480,7 @@ async fn closes_the_connections_of_a_user_the_application_terminates() {
     assert_eq!(jess.receive().await["event"], "pusher_internal:member_removed");
     let (_, metrics) = server.metrics().await;
     assert!(
-        metrics.contains("reverb_connections_closed_total{reason=\"terminated\"} 1\n"),
+        metrics.contains("reverb_connections_closed_total{app=\"app\",reason=\"terminated\"} 1\n"),
         "{metrics}"
     );
 }
@@ -1116,10 +1513,13 @@ async fn prunes_a_connection_that_doesnt_answer_its_ping() {
     assert_eq!(lines.logged("Connection closed")[0]["fields"]["reason"], "pruned");
     let (_, metrics) = server.metrics().await;
     assert!(
-        metrics.contains("reverb_connections_closed_total{reason=\"pruned\"} 1\n"),
+        metrics.contains("reverb_connections_closed_total{app=\"app\",reason=\"pruned\"} 1\n"),
         "{metrics}"
     );
-    assert!(metrics.contains("reverb_errors_total{code=\"4201\"} 1\n"), "{metrics}");
+    assert!(
+        metrics.contains("reverb_errors_total{app=\"app\",code=\"4201\"} 1\n"),
+        "{metrics}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1145,7 +1545,7 @@ async fn closes_a_connection_whose_write_times_out() {
     );
     let (_, metrics) = server.metrics().await;
     assert!(
-        metrics.contains("reverb_connections_closed_total{reason=\"write_timeout\"} 1\n"),
+        metrics.contains("reverb_connections_closed_total{app=\"app\",reason=\"write_timeout\"} 1\n"),
         "{metrics}"
     );
 }
@@ -1202,7 +1602,7 @@ async fn serves_metrics_on_their_own_address_until_the_server_stops() {
     };
     let response = get(metrics_address).await;
     assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
-    assert!(response.contains("\nreverb_connections 1\n"), "{response}");
+    assert!(response.contains("\nreverb_connections{app=\"app\"} 1\n"), "{response}");
     assert!(get(address).await.starts_with("HTTP/1.1 404"));
 
     stop.send(()).unwrap();

@@ -351,13 +351,13 @@ impl Channel {
     /// subscription's answer receives the list with that. Returns how many subscribers it sent
     /// the list.
     #[cfg(feature = "redis")]
-    pub(super) fn refresh(&self, name: &str, roster: Option<&str>) -> usize {
+    pub(super) fn refresh(&self, name: &str, roster: Option<&str>, listed: Option<usize>) -> usize {
         if self.kind != Kind::Presence {
             return 0;
         }
         let members = match roster {
             Some(roster) => frame::subscription_succeeded(name, roster),
-            None => frame::subscription_succeeded(name, &self.subscription_data()),
+            None => frame::subscription_succeeded(name, &self.subscription_data(listed)),
         };
         let mut sent = 0;
         for subscriber in self.subscribers.values().filter(|held| held.waiting.is_none()) {
@@ -386,19 +386,28 @@ impl Channel {
     }
 
     /// The `data` of `pusher_internal:subscription_succeeded`, as JSON: the members of a
-    /// presence channel, or an empty object for other channels.
-    pub(super) fn subscription_data(&self) -> String {
+    /// presence channel, or an empty object for other channels. A channel with more than `listed`
+    /// members lists that many of them, and counts them all.
+    pub(super) fn subscription_data(&self, listed: Option<usize>) -> String {
         if self.kind != Kind::Presence {
             return "{}".to_owned();
         }
 
-        frame::json(&Roster::of(self))
+        frame::json(&Roster::of(self, listed.unwrap_or(usize::MAX)))
     }
 
     /// Remembers `frame` for later subscribers, if this is a cache channel.
     pub(super) fn remember(&mut self, frame: &Frame) {
         if !matches!(self.cache, Cache::Off) {
             self.cache = Cache::Event(frame.clone());
+        }
+    }
+
+    /// Remembers a client event as [`remember`](Self::remember) does, unless anyone may subscribe
+    /// to the channel, and so choose what its later subscribers receive first.
+    pub(super) fn remember_client_event(&mut self, frame: &Frame) {
+        if self.kind != Kind::Public {
+            self.remember(frame);
         }
     }
 
@@ -482,18 +491,18 @@ impl Serialize for UserInfo<'_> {
 }
 
 impl<'a> Roster<'a> {
-    fn of(channel: &'a Channel) -> Self {
+    fn of(channel: &'a Channel, listed: usize) -> Self {
         // A subscriber without a user ID makes the member list unknowable, so it's empty...
-        let listed = if channel.anonymous > 0 {
+        let count = if channel.anonymous > 0 {
             0
         } else {
             channel.members.len()
         };
-        let members = || channel.members().take(listed);
+        let members = || channel.members().take(count.min(listed));
 
         Self {
             presence: Members {
-                count: listed,
+                count,
                 ids: members().filter_map(|(_, member)| member.user_id()).collect(),
                 hash: members()
                     .map(|(user, member)| {
@@ -651,7 +660,7 @@ mod tests {
     }
 
     fn subscription_data(channel: &Channel) -> Value {
-        serde_json::from_str(&channel.subscription_data()).expect("the member list is JSON")
+        serde_json::from_str(&channel.subscription_data(None)).expect("the member list is JSON")
     }
 
     #[test]

@@ -38,6 +38,9 @@ struct Start {
     /// A path to prefix every route with, instead of the Reverb configuration's.
     #[arg(long, value_name = "PATH")]
     path: Option<String>,
+    /// The hostname browsers reach the server by, instead of the Reverb configuration's.
+    #[arg(long, value_name = "HOSTNAME")]
+    hostname: Option<String>,
     /// Show each connection, subscription, and message.
     #[arg(long)]
     debug: bool,
@@ -57,18 +60,9 @@ impl Start {
         settings.host = self.host.unwrap_or(settings.host);
         settings.port = self.port.unwrap_or(settings.port);
         settings.path = self.path.unwrap_or(settings.path);
-        if settings.apps.is_empty() {
-            console.error(
-                "no Reverb application is configured; set `REVERB_APP_ID`, `REVERB_APP_KEY`, and `REVERB_APP_SECRET`",
-            );
-            return Ok(1);
-        }
-        if settings
-            .apps
-            .iter()
-            .any(|app| app.id.is_empty() || app.key.is_empty() || app.secret.is_empty())
-        {
-            console.error("each Reverb application needs an ID, a key, and a secret");
+        settings.hostname = self.hostname.or(settings.hostname);
+        if let Some(problem) = misconfigured(&settings.apps) {
+            console.error(problem);
             return Ok(1);
         }
 
@@ -77,6 +71,14 @@ impl Start {
             .as_ref()
             .map(|tls| super::tls::config(tls, &crate::config().app.base_path))
             .transpose()?;
+        if let (Some(tls), Some(hostname)) = (&tls, &settings.hostname)
+            && !tls.covers(hostname)
+        {
+            console.warn(format!(
+                "The TLS certificate doesn't cover `{hostname}`, so browsers that connect to it will refuse it."
+            ));
+        }
+        let tls = tls.map(|tls| tls.config);
         #[cfg(feature = "redis")]
         let scaling = match &settings.scaling {
             Some(scaling) => Some(super::scaling::Redis::new(
@@ -128,8 +130,12 @@ impl Start {
         };
 
         let scheme = if tls.is_some() { "wss" } else { "ws" };
+        let reached = match &settings.hostname {
+            Some(hostname) if *hostname != settings.host => format!(", reached as `{hostname}`"),
+            _ => String::new(),
+        };
         console.info(format!(
-            "Reverb running at `{scheme}://{local}{path}`. Press Ctrl+C to stop."
+            "Reverb running at `{scheme}://{local}{path}`{reached}. Press Ctrl+C to stop."
         ));
 
         if let Some(metrics) = &metrics {
@@ -168,6 +174,38 @@ impl Start {
 
         Ok(0)
     }
+}
+
+/// What keeps the server from serving `apps`, if anything: connections name their application by
+/// its key and the HTTP API by its ID, so each needs its own.
+fn misconfigured(apps: &[crate::config::reverb::App]) -> Option<String> {
+    if apps.is_empty() {
+        return Some(
+            "no Reverb application is configured; set `REVERB_APP_ID`, `REVERB_APP_KEY`, and `REVERB_APP_SECRET`"
+                .into(),
+        );
+    }
+    if apps
+        .iter()
+        .any(|app| app.id.is_empty() || app.key.is_empty() || app.secret.is_empty())
+    {
+        return Some("each Reverb application needs an ID, a key, and a secret".into());
+    }
+    for (place, app) in apps.iter().enumerate() {
+        for earlier in &apps[..place] {
+            if earlier.id == app.id {
+                return Some(format!("two Reverb applications have the ID `{}`", app.id));
+            }
+            if earlier.key == app.key {
+                return Some(format!(
+                    "the Reverb applications `{}` and `{}` have the same key",
+                    earlier.id, app.id
+                ));
+            }
+        }
+    }
+
+    None
 }
 
 /// Traps the signals that stop the server: Ctrl+C and, on Unix, `SIGTERM` and `SIGTSTP`. A
@@ -311,6 +349,25 @@ mod tests {
     use std::collections::VecDeque;
 
     use super::*;
+    use crate::config::reverb::App;
+
+    #[test]
+    fn serves_only_applications_with_credentials_of_their_own() {
+        let app = |id: &str, key: &str| App::new(id, key, "secret");
+        let problem = |apps: &[App]| misconfigured(apps).unwrap_or_default();
+
+        assert_eq!(misconfigured(&[app("storefront", "a"), app("admin", "b")]), None);
+        assert!(problem(&[]).contains("no Reverb application is configured"));
+        assert!(problem(&[app("storefront", "a"), app("admin", "")]).contains("needs an ID, a key, and a secret"));
+        assert_eq!(
+            problem(&[app("storefront", "a"), app("storefront", "b")]),
+            "two Reverb applications have the ID `storefront`"
+        );
+        assert_eq!(
+            problem(&[app("storefront", "a"), app("admin", "a")]),
+            "the Reverb applications `storefront` and `admin` have the same key"
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn restarts_on_the_first_request_made_since_the_server_started() {

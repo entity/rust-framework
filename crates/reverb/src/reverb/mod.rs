@@ -30,7 +30,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::DefaultBodyLimit;
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::StatusCode;
+use axum::http::header::CONTENT_LENGTH;
+use axum::middleware::Next;
+use axum::response::{IntoResponse as _, Response};
 use axum::routing::{get, post};
 use axum::serve::ListenerExt as _;
 use tokio::net::TcpListener;
@@ -388,13 +392,58 @@ fn router(shared: Arc<Shared>, settings: &Reverb) -> Router {
             post(api::terminate_user),
         )
         .route("/up", get(api::health))
-        .layer(DefaultBodyLimit::max(settings.max_request_size))
         .with_state(shared);
-
-    match settings.path.trim_matches('/') {
+    let routes = match settings.path.trim_matches('/') {
         "" => routes,
         path => Router::new().nest(&format!("/{path}"), routes),
+    };
+
+    routes
+        .fallback(async || (StatusCode::NOT_FOUND, "Not found."))
+        .method_not_allowed_fallback(async || (StatusCode::METHOD_NOT_ALLOWED, "Method not allowed."))
+        .layer(axum::middleware::from_fn_with_state(
+            settings.max_request_size,
+            limit_request_size,
+        ))
+}
+
+/// Refuses a request that's larger than `max` bytes with a `413` response, and has the handlers
+/// that read a body read no more than what the request's head leaves of `max`.
+///
+/// The request's line and headers count along with its body, as in PHP Reverb, so the limit
+/// covers the request that opens a WebSocket too.
+async fn limit_request_size(State(max): State<usize>, mut request: Request, next: Next) -> Response {
+    let declared = request
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|length| length.to_str().ok()?.parse::<usize>().ok())
+        .unwrap_or(0);
+    match max.checked_sub(head_size(&request)) {
+        Some(remaining) if declared <= remaining => {
+            DefaultBodyLimit::max(remaining).apply(&mut request);
+            next.run(request).await
+        }
+        _ => payload_too_large(),
     }
+}
+
+/// How many bytes the request's line and headers took on the wire, give or take the spaces a
+/// client may put around a header's value.
+fn head_size(request: &Request) -> usize {
+    // `GET /path HTTP/1.1`, a line for each header, and the empty line that ends them...
+    let target = request.uri().path_and_query().map_or(0, |target| target.as_str().len());
+    let line = request.method().as_str().len() + " ".len() + target + " HTTP/1.1\r\n".len();
+    let headers: usize = request
+        .headers()
+        .iter()
+        .map(|(name, value)| name.as_str().len() + value.len() + ": \r\n".len())
+        .sum();
+
+    line + headers + "\r\n".len()
+}
+
+fn payload_too_large() -> Response {
+    (StatusCode::PAYLOAD_TOO_LARGE, "Payload too large.").into_response()
 }
 
 /// Where the server reports what happens on its connections: to the application's log, to the
@@ -402,6 +451,11 @@ fn router(shared: Arc<Shared>, settings: &Reverb) -> Router {
 #[derive(Clone, Default)]
 struct Log {
     metrics: Option<Arc<Metrics>>,
+    /// The application whose connections and channels the log reports on, which its lines and
+    /// metrics name. `None` for what happens before a connection has an application.
+    app: Option<Arc<str>>,
+    /// The application's counters, when the server serves metrics.
+    counters: Option<Arc<metrics::Counters>>,
     console: Option<mpsc::Sender<Line>>,
 }
 
@@ -415,8 +469,8 @@ impl Log {
     fn new() -> (Self, mpsc::Receiver<Line>) {
         let (sender, receiver) = mpsc::channel(LOG_CAPACITY);
         let log = Self {
-            metrics: None,
             console: Some(sender),
+            ..Self::default()
         };
 
         (log, receiver)
@@ -429,11 +483,22 @@ impl Log {
         self
     }
 
+    /// The log of the application with the ID `id`.
+    fn of(mut self, id: &str) -> Self {
+        self.app = Some(id.into());
+        self.counters = self.metrics.as_ref().map(|metrics| metrics.app(id));
+
+        self
+    }
+
     fn record(&self, activity: Activity<'_>) {
-        if let Some(metrics) = &self.metrics {
-            metrics.count(&activity);
+        match (&self.counters, &self.metrics) {
+            (Some(counters), _) => counters.count(&activity),
+            // Only a connection whose key the server doesn't know is refused before it has an application...
+            (None, Some(metrics)) if matches!(activity, Activity::Refused { .. }) => metrics.unknown_application(),
+            _ => {}
         }
-        activity.log();
+        activity.log(self.app.as_deref());
         if let Some(console) = &self.console {
             let _ = console.try_send(Line {
                 text: activity.to_string(),
@@ -451,16 +516,16 @@ impl Log {
 
     /// Records a message from the connection `socket`, without its contents.
     fn received(&self, socket: &SocketId) {
-        if let Some(metrics) = &self.metrics {
-            metrics.received();
+        if let Some(counters) = &self.counters {
+            counters.received();
         }
-        tracing::trace!(target: TARGET, %socket, "Message received");
+        tracing::trace!(target: TARGET, app = self.app.as_deref(), %socket, "Message received");
     }
 
     /// Records `messages` the server wrote to a connection.
     fn sent(&self, messages: u64) {
-        if let Some(metrics) = &self.metrics {
-            metrics.sent(messages);
+        if let Some(counters) = &self.counters {
+            counters.sent(messages);
         }
     }
 }
@@ -583,41 +648,44 @@ impl Activity<'_> {
         matches!(self, Self::Refused { .. } | Self::Failed { .. })
     }
 
-    /// Writes the activity to the application's log. A line names connections, channels, and
-    /// events, and never carries an event's data, a member's details, or a signature.
-    fn log(&self) {
+    /// Writes the activity to the application's log, with the ID of the Reverb application `app`
+    /// it happened on, if it has one. A line names connections, channels, and events, and never
+    /// carries an event's data, a member's details, or a signature.
+    fn log(&self, app: Option<&str>) {
         match *self {
-            Self::Opened { socket } => tracing::debug!(target: TARGET, %socket, "Connection opened"),
+            Self::Opened { socket } => tracing::debug!(target: TARGET, app, %socket, "Connection opened"),
             Self::Closed { socket, reason } => {
-                tracing::debug!(target: TARGET, %socket, reason = reason.as_str(), "Connection closed");
+                tracing::debug!(target: TARGET, app, %socket, reason = reason.as_str(), "Connection closed");
             }
             Self::Refused { error: refused } => tracing::debug!(
                 target: TARGET,
+                app,
                 code = refused.code(),
                 reason = refused.message(),
                 "Connection refused"
             ),
-            Self::Created { channel, .. } => tracing::debug!(target: TARGET, channel, "Channel created"),
-            Self::Removed { channel, .. } => tracing::debug!(target: TARGET, channel, "Channel removed"),
+            Self::Created { channel, .. } => tracing::debug!(target: TARGET, app, channel, "Channel created"),
+            Self::Removed { channel, .. } => tracing::debug!(target: TARGET, app, channel, "Channel removed"),
             Self::Subscribed { socket, channel } => {
-                tracing::debug!(target: TARGET, %socket, channel, "Connection subscribed");
+                tracing::debug!(target: TARGET, app, %socket, channel, "Connection subscribed");
             }
             Self::Unsubscribed { socket, channel } => {
-                tracing::debug!(target: TARGET, %socket, channel, "Connection unsubscribed");
+                tracing::debug!(target: TARGET, app, %socket, channel, "Connection unsubscribed");
             }
             Self::Whispered {
                 socket,
                 event,
                 channel,
                 recipients,
-            } => tracing::debug!(target: TARGET, %socket, event, channel, recipients, "Client event sent"),
+            } => tracing::debug!(target: TARGET, app, %socket, event, channel, recipients, "Client event sent"),
             Self::Published {
                 event,
                 channel,
                 recipients,
-            } => tracing::debug!(target: TARGET, event, channel, recipients, "Event published"),
+            } => tracing::debug!(target: TARGET, app, event, channel, recipients, "Event published"),
             Self::Failed { socket, error: failed } => tracing::debug!(
                 target: TARGET,
+                app,
                 %socket,
                 code = failed.code(),
                 reason = failed.message(),

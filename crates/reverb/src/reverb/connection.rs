@@ -210,6 +210,12 @@ impl Drop for Connection {
 impl Connection {
     async fn open(socket: WebSocket, app: Arc<App>, origin: Option<&str>, shared: &Shared) {
         let drain = shared.drain.subscribe();
+        // PHP Reverb checks the connection limit before the origin. A page that isn't allowed to connect only...
+        // learns that the application is full, which its limit tells any visitor it does allow...
+        if app.is_full() {
+            refuse(socket, PusherError::OverConnectionQuota, &app.log).await;
+            return;
+        }
         if !allows(&app.settings.allowed_origins, origin) {
             refuse(socket, PusherError::OriginNotAllowed, &app.log).await;
             return;

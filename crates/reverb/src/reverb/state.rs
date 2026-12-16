@@ -415,8 +415,9 @@ mod redis {
     /// How long one change may take before the server stops sharing.
     const PATIENCE: Duration = Duration::from_secs(5);
 
-    /// How many members a presence channel lists for a new subscriber. A larger channel still
-    /// reports how many members it has.
+    /// How many members a presence channel lists for a new subscriber, unless the application
+    /// [says](crate::config::reverb::App::max_listed_members). A larger channel still reports how
+    /// many members it has.
     const MAX_LISTED: usize = 10_000;
 
     /// How many connections of a stopped server one script removes, so that cleaning up after a
@@ -577,7 +578,9 @@ if ARGV[8] ~= '1' then return { 0, false, {} } end
 local count = redis.call('HLEN', k.roster)
 local limit = tonumber(ARGV[6])
 local members
-if count <= limit then
+if limit == 0 then
+  members = {}
+elseif count <= limit then
   members = redis.call('HGETALL', k.roster)
 else
   members = redis.call('HSCAN', k.roster, 0, 'COUNT', limit)[2]
@@ -901,10 +904,11 @@ return receivers
 
         /// Makes `changes` to the presence channel `channel` in the order given. Returns what the
         /// cluster knows of the channel afterwards, when `listed`: its member count, its cached
-        /// event, and its members as [`roster`] reads them.
+        /// event, and up to `limit` of its members as [`roster`] reads them.
         async fn change(
             &self,
             app: &str,
+            limit: usize,
             channel: &str,
             changes: impl Iterator<Item = &Op>,
             listed: bool,
@@ -920,7 +924,7 @@ return receivers
                 .arg(channel)
                 .arg(&ident)
                 .arg(milliseconds(self.timing.key_ttl))
-                .arg(MAX_LISTED)
+                .arg(limit)
                 .arg(u8::from(Channel::is_cache(channel)))
                 .arg(u8::from(listed));
             for change in changes {
@@ -1155,7 +1159,8 @@ return receivers
             if !state.is_sharing() {
                 return None;
             }
-            let changing = self.change(&app.settings.id, channel, changes, listed);
+            let limit = app.settings.max_listed_members.unwrap_or(MAX_LISTED);
+            let changing = self.change(&app.settings.id, limit, channel, changes, listed);
             match tokio::time::timeout(PATIENCE, changing).await {
                 Ok(Ok((count, cached, members))) => Some((roster(count, &members), cached)),
                 Ok(Err(_)) | Err(_) => {

@@ -70,7 +70,6 @@ pub(super) struct App {
 impl App {
     pub(super) fn new(settings: Settings, node: Arc<Node>, log: Log) -> Self {
         Self {
-            settings,
             node,
             channels: Shards::new(),
             users: Shards::new(),
@@ -78,7 +77,8 @@ impl App {
             subscribed: AtomicUsize::new(0),
             elsewhere: AtomicUsize::new(0),
             relay: None,
-            log,
+            log: log.of(&settings.id),
+            settings,
         }
     }
 
@@ -95,6 +95,16 @@ impl App {
             .as_ref()
             .map(|relay| &*relay.state)
             .filter(|state| state.is_sharing())
+    }
+
+    /// Whether the application holds as many connections as it may, counting those the other
+    /// servers of a cluster last reported.
+    pub(super) fn is_full(&self) -> bool {
+        self.settings.max_connections.is_some_and(|max| {
+            let elsewhere = self.elsewhere.load(Ordering::Relaxed);
+
+            self.connections.load(Ordering::Relaxed).saturating_add(elsewhere) >= max
+        })
     }
 
     /// Admits a new connection, whose messages go to `outbox`, and queues its
@@ -245,7 +255,8 @@ impl App {
         outbox: &Outbox,
         member: Option<Joining>,
     ) -> Option<Refused> {
-        outbox.send(frame::subscription_succeeded(name, &channel.subscription_data()));
+        let data = channel.subscription_data(self.settings.max_listed_members);
+        outbox.send(frame::subscription_succeeded(name, &data));
         if let Some(replay) = channel.replay(name) {
             outbox.send(replay);
         }
@@ -451,7 +462,7 @@ impl App {
         };
         let frame = frame::client_event(message);
         if let Some(recipients) = self.with(channel, |subscribed| {
-            subscribed.remember(&frame);
+            subscribed.remember_client_event(&frame);
             subscribed.broadcast(&frame, Some(socket))
         }) {
             self.log.record(Activity::Whispered {
@@ -587,7 +598,9 @@ impl App {
     /// or the one this server keeps without one. Returns how many subscribers it sent the list.
     #[cfg(feature = "redis")]
     pub(super) fn refresh(&self, channel: &str, roster: Option<&str>) -> usize {
-        self.with(channel, |subscribed| subscribed.refresh(channel, roster))
+        let listed = self.settings.max_listed_members;
+
+        self.with(channel, |subscribed| subscribed.refresh(channel, roster, listed))
             .unwrap_or(0)
     }
 
@@ -842,8 +855,9 @@ impl Session {
         if self.app.settings.client_events == ClientEvents::None {
             return Err(PusherError::ClientEventsDisabled);
         }
-        // Anyone may subscribe to a public channel, so nobody may send its subscribers events, as on Pusher...
-        if Channel::kind_of(&name) == Kind::Public {
+        // Anyone may subscribe to a public channel, so nobody may send its subscribers events, as on Pusher,...
+        // unless the application accepts that...
+        if Channel::kind_of(&name) == Kind::Public && !self.app.settings.public_client_events {
             return Err(PusherError::PublicClientEvent);
         }
         let message = match self.app.settings.client_events {
@@ -874,7 +888,7 @@ impl Session {
 
         let frame = frame::client_event(&message);
         let relay = |channel: &mut Channel| {
-            channel.remember(&frame);
+            channel.remember_client_event(&frame);
             channel.broadcast(&frame, Some(self.id.as_str()))
         };
         let recipients = match membership {

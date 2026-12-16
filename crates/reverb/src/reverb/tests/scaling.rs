@@ -127,12 +127,13 @@ impl Server {
         (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
     }
 
-    /// The value of the server's metric `name`.
+    /// The value of the server's metric `name`, or of its application's.
     async fn metric(&self, name: &str) -> u64 {
         let (_, metrics) = self.metrics().await;
+        let labelled = format!("{name}{{app=\"app\"}}");
         let line = metrics
             .lines()
-            .find(|line| line.split(' ').next() == Some(name))
+            .find(|line| [Some(name), Some(labelled.as_str())].contains(&line.split(' ').next()))
             .unwrap_or_else(|| panic!("`{name}` isn't in {metrics}"));
 
         line.rsplit(' ').next().unwrap().parse().unwrap()

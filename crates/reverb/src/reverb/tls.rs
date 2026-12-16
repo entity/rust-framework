@@ -7,15 +7,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::serve::Listener;
-use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject as _;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::server::{ParsedCertificate, WebPkiClientVerifier};
+use rustls::{RootCertStore, ServerConfig};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
-use crate::config::reverb::Tls;
+use crate::config::reverb::{Tls, TlsVersion};
 
 /// How long a connection may take to finish its TLS handshake.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -23,9 +24,30 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How many connections that finished their handshake may wait for the server to accept them.
 const BACKLOG: usize = 1024;
 
-/// Reads the certificate chain and private key that `tls` names, resolving relative paths
-/// against `base`.
-pub(super) fn config(tls: &Tls, base: &Path) -> crate::Result<Arc<ServerConfig>> {
+/// The certificate the server serves, and how it serves it.
+#[derive(Debug)]
+pub(super) struct Certified {
+    pub(super) config: Arc<ServerConfig>,
+    /// The server's own certificate, which comes first in its file.
+    certificate: CertificateDer<'static>,
+}
+
+impl Certified {
+    /// Whether the certificate names `hostname`, so a browser that connects to that hostname
+    /// accepts it.
+    pub(super) fn covers(&self, hostname: &str) -> bool {
+        let Ok(name) = ServerName::try_from(hostname) else {
+            return false;
+        };
+
+        ParsedCertificate::try_from(&self.certificate)
+            .is_ok_and(|certificate| rustls::client::verify_server_name(&certificate, &name).is_ok())
+    }
+}
+
+/// Reads the certificate chain and private key that `tls` names, and the certificate authorities
+/// whose certificates it asks connections for, resolving relative paths against `base`.
+pub(super) fn config(tls: &Tls, base: &Path) -> crate::Result<Certified> {
     use crate::ErrorContext as _;
 
     crate::tls::install_crypto_provider();
@@ -33,12 +55,12 @@ pub(super) fn config(tls: &Tls, base: &Path) -> crate::Result<Arc<ServerConfig>>
     let chain = CertificateDer::pem_file_iter(&certificate)
         .and_then(Iterator::collect::<Result<Vec<_>, _>>)
         .with_context(|| format!("failed to read the TLS certificate `{}`", certificate.display()))?;
-    if chain.is_empty() {
+    let Some(own) = chain.first().cloned() else {
         return Err(crate::Error::msg(format!(
             "`{}` holds no TLS certificate",
             certificate.display()
         )));
-    }
+    };
     let key = match &tls.key {
         Some(key) => {
             let key = base.join(key);
@@ -53,14 +75,48 @@ pub(super) fn config(tls: &Tls, base: &Path) -> crate::Result<Arc<ServerConfig>>
         })?,
     };
 
-    let mut config = ServerConfig::builder()
-        .with_no_client_auth()
+    let builder = match tls.min_version {
+        TlsVersion::V1_2 => ServerConfig::builder(),
+        TlsVersion::V1_3 => ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13]),
+    };
+    let builder = match &tls.client_ca {
+        Some(authorities) => {
+            let authorities = base.join(authorities);
+            let read = CertificateDer::pem_file_iter(&authorities)
+                .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+                .with_context(|| {
+                    format!(
+                        "failed to read the TLS certificate authorities `{}`",
+                        authorities.display()
+                    )
+                })?;
+            let mut roots = RootCertStore::empty();
+            for authority in read {
+                roots.add(authority).with_context(|| {
+                    format!(
+                        "`{}` holds a certificate that isn't a certificate authority's",
+                        authorities.display()
+                    )
+                })?;
+            }
+            let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
+                .build()
+                .with_context(|| format!("`{}` holds no certificate authority", authorities.display()))?;
+
+            builder.with_client_cert_verifier(verifier)
+        }
+        None => builder.with_no_client_auth(),
+    };
+    let mut config = builder
         .with_single_cert(chain, key)
         .context("the TLS certificate and private key don't belong together")?;
     // Browsers open WebSockets over HTTP/1.1...
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
 
-    Ok(Arc::new(config))
+    Ok(Certified {
+        config: Arc::new(config),
+        certificate: own,
+    })
 }
 
 /// Accepts TCP connections and finishes each one's TLS handshake in its own task, so a slow
@@ -128,8 +184,8 @@ mod tests {
         std::fs::write(directory.join("localhost-key.pem"), KEY).unwrap();
         std::fs::write(directory.join("combined.pem"), format!("{CERTIFICATE}{KEY}")).unwrap();
         let tls = |certificate: &str, key: Option<&str>| Tls {
-            certificate: certificate.into(),
             key: key.map(Into::into),
+            ..Tls::new(certificate)
         };
 
         assert!(config(&tls("localhost.pem", Some("localhost-key.pem")), &directory).is_ok());
@@ -139,6 +195,38 @@ mod tests {
         let error = config(&tls("missing.pem", None), &directory).unwrap_err().to_string();
         assert!(error.contains("failed to read the TLS certificate"), "{error}");
 
+        // The file of certificate authorities has to hold at least one...
+        let asking = |authorities: &str| Tls {
+            client_ca: Some(authorities.into()),
+            ..tls("combined.pem", None)
+        };
+        std::fs::write(directory.join("ca.pem"), include_str!("testdata/ca.pem")).unwrap();
+        assert!(config(&asking("ca.pem"), &directory).is_ok());
+        let error = config(&asking("localhost-key.pem"), &directory)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("holds no certificate authority"), "{error}");
+        let error = config(&asking("missing.pem"), &directory).unwrap_err().to_string();
+        assert!(
+            error.contains("failed to read the TLS certificate authorities"),
+            "{error}"
+        );
+
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn knows_the_hostnames_its_certificate_covers() {
+        let tls = Tls {
+            key: Some("src/reverb/testdata/localhost-key.pem".into()),
+            ..Tls::new("src/reverb/testdata/localhost.pem")
+        };
+        let certified = config(&tls, Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+
+        assert!(certified.covers("localhost"));
+        assert!(certified.covers("127.0.0.1"));
+        assert!(!certified.covers("ws.example.com"));
+        assert!(!certified.covers("::1"));
+        assert!(!certified.covers("not a hostname"));
     }
 }

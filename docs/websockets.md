@@ -25,6 +25,7 @@
     - [Logs](#logs)
     - [Metrics](#metrics)
 - [Production](#production)
+    - [Differences from PHP Reverb](#differences-from-php-reverb)
 
 <a name="introduction"></a>
 ## Introduction
@@ -102,8 +103,12 @@ You may also configure three optional server settings in `.env` when your setup 
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `REVERB_SERVER_PATH` | Empty | Prefixes every Reverb route with a path, such as `/reverb`, when a reverse proxy forwards a subpath to Reverb. |
-| `REVERB_MAX_REQUEST_SIZE` | `10000` | Sets the largest HTTP API request body Reverb accepts, in bytes. Larger requests receive a `413` response. |
+| `REVERB_MAX_REQUEST_SIZE` | `10000` | Sets the largest HTTP request Reverb accepts, in bytes. Larger requests receive a `413` response. |
 | `REVERB_SERVER_SHUTDOWN_TIMEOUT` | `4` | How many seconds the server may take to [stop](#the-shutdown-timeout) once it's told to. |
+
+`REVERB_MAX_REQUEST_SIZE` counts a request's line and headers along with its body, for the HTTP API your application publishes through and for the request a browser opens its WebSocket with. A browser sends your site's cookies with that request when Reverb is on the same domain, so raise the limit if your cookies are large and browsers are answered `413` instead of connecting.
+
+Reverb also reads `REVERB_HOST`, the hostname your application and browsers connect to. `reverb:start` shows it when it starts, and warns you when the server's [TLS certificate](#tls) doesn't cover it. Pass `--hostname` to name another one for a single run.
 
 <a name="tls"></a>
 ### TLS
@@ -131,6 +136,15 @@ With `REVERB_SCHEME=https`, Echo connects over `wss://` and your application pub
 
 Relative paths resolve against your application's base path, and the certificate file may hold intermediate certificates after the server's certificate. You need `REVERB_SERVER_TLS_KEY` only when the private key is in a separate file. When `REVERB_SERVER_TLS_KEY` is unset, `reverb:start` reads the key from the certificate file. If the certificate file holds no key, `reverb:start` exits with an error that tells you to set `REVERB_SERVER_TLS_KEY`.
 
+Two more variables decide which connections the server accepts over TLS:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `REVERB_SERVER_TLS_MIN_VERSION` | `1.2` | The oldest TLS version the server accepts: `1.2` or `1.3`. |
+| `REVERB_SERVER_TLS_CLIENT_CA` | Unset | A PEM file of certificate authorities. When set, the server only accepts connections that present a certificate one of them signed, from browsers and from your application alike. |
+
+Reverb never serves TLS 1.1 or older, and can't read a private key that's protected by a passphrase. It doesn't look for a certificate that Laravel Herd or Valet generated for `REVERB_HOST`, as PHP Reverb does, so point `REVERB_SERVER_TLS_CERT` at the certificate you want it to serve.
+
 <a name="allowed-origins"></a>
 ### Allowed origins
 
@@ -154,6 +168,11 @@ Reverb checks that idle connections are still alive and caps message sizes and s
 | `REVERB_APP_MAX_MESSAGE_SIZE` | `10000` | Largest WebSocket message a browser may send, in bytes. |
 | `REVERB_APP_MAX_CONNECTIONS` | No limit | Maximum simultaneous open WebSocket connections for the application. With [scaling](#shared-state) on, the limit covers the application's connections on all servers. |
 | `REVERB_APP_MAX_CHANNELS_PER_CONNECTION` | `1000` | Maximum channels a single browser connection may subscribe to at once. |
+| `REVERB_APP_MAX_LISTED_MEMBERS` | Unset | How many members of a [presence channel](broadcasting.md#public-and-presence-channels) Reverb lists for a new subscriber. |
+
+A connection that would put its application over `REVERB_APP_MAX_CONNECTIONS` is refused with error `4004`, whatever its origin, and one from an origin that isn't allowed with error `4009`.
+
+Reverb doesn't limit how many members a presence channel has. `REVERB_APP_MAX_LISTED_MEMBERS` limits how many of them a new subscriber is sent, since a list of every member of a very large channel is a large message to build for each subscriber. A channel with more members still accepts subscribers, reports its full member `count`, and tells every subscriber of the members who join and leave. Echo's `here` callback then receives the listed members only. When the variable is unset, a server on its own lists every member, and servers that [scale](#shared-state) list 10,000. Pusher, by comparison, limits a presence channel to 100 members by default and refuses the subscribers beyond them.
 
 <a name="client-events"></a>
 ### Client events
@@ -164,7 +183,15 @@ When browsers send [client events](broadcasting.md#client-events) such as typing
 - `all`: Allows any open connection to send client events, even if it is not subscribed to the channel.
 - `none`: Disables client events and replies to each one with an error.
 
-Whatever the setting, Reverb only relays client events on private and presence channels, as Pusher does. Anyone may subscribe to a public channel without your application's approval, so a client event sent to one is answered with error `4301` and reaches nobody. Echo only offers `whisper` on private and presence channels. PHP Reverb relays client events on public channels too, so move such events to a private channel if you're switching from it.
+By default, Reverb only relays client events on private and presence channels, as Pusher does. Anyone may subscribe to a public channel without your application's approval, so a client event sent to one is answered with error `4301` and reaches nobody. Echo only offers `whisper` on private and presence channels.
+
+PHP Reverb relays client events on public channels too. If you're switching from it and your browsers rely on that, set `REVERB_APP_PUBLIC_CLIENT_EVENTS`:
+
+```ini
+REVERB_APP_PUBLIC_CLIENT_EVENTS=true
+```
+
+`REVERB_APP_ACCEPT_CLIENT_EVENTS_FROM` still decides who may send them, so with `members` a connection has to subscribe to the public channel first, which anyone can. A client event on a public [cache channel](#cache-channels-across-servers) reaches the channel's subscribers and is never replayed to later ones.
 
 For example, to turn off client events for your local application, set the variable to `none` in `.env`:
 
@@ -249,7 +276,7 @@ Every server gives its connections socket IDs that start with a random 64-bit nu
 With scaling on, Redis holds one member list for each presence channel. When a connection subscribes or leaves, its server runs a Lua script that updates the list and publishes `member_added` or `member_removed` on the scaling channel in the same step. As a result:
 
 - A user's first connection anywhere in the cluster adds them, and their last one removes them. Opening a second tab that lands on another server causes neither message.
-- The member list in `pusher_internal:subscription_succeeded` comes from Redis, and includes the members on every server. A channel with more than 10,000 members lists 10,000 of them and reports the full `count`.
+- The member list in `pusher_internal:subscription_succeeded` comes from Redis, and includes the members on every server. A channel with more than 10,000 members lists 10,000 of them, or as many as [`REVERB_APP_MAX_LISTED_MEMBERS`](#connection-timeouts-and-limits) says, and reports the full `count`.
 - Every server hears of the members who join and leave in the order Redis recorded them.
 
 A new subscriber of a presence or cache channel waits for Redis before it receives `subscription_succeeded`, which normally takes a millisecond or two. A server makes every change it has waiting for a channel in one step, and reads the member list once for all of that channel's new subscribers. Of a connection that subscribes and unsubscribes over and over, only its last change counts each time the server gets to the channel, so such a connection can't make Redis read the member list for every message it sends. Its server holds back the channel's messages in the meantime and sends them right after, so the subscriber misses nothing. It may hear of a change that its member list already reflects: a `member_added` for a member who is already in the list, or a `member_removed` for one who isn't. Pusher clients such as `pusher-js` keep the right members and count in both cases, but `pusher-js` fires `pusher:member_added` a second time for the member, so Echo's `joining` callback can run for a member who was also passed to `here`.
@@ -367,9 +394,28 @@ Replace `reverb` in `&reverb` and `~reverb:*` with your `REVERB_SCALING_CHANNEL`
 <a name="serving-multiple-applications"></a>
 ### Serving multiple applications
 
-Environment variables configure one application, and that covers most projects. When you develop two applications side by side on your machine, such as a storefront and an admin dashboard, one local Reverb server can serve both if you register the second application in a `src/config/reverb.rs` [configuration file](configuration.md#config-files).
+The `REVERB_APP_*` variables configure one application, and that covers most projects. One Reverb server can serve several, such as a storefront and an admin dashboard, each with its own credentials, allowed origins, limits, client event settings, and rate limit. Register the others in a `src/config/reverb.rs` [configuration file](configuration.md#config-files).
 
-Start from `Reverb::from_env(env)` to keep your primary application's environment settings, build each extra application with `App::new`, adjust any fields you need, and push it onto `reverb.apps`:
+Start from `Reverb::from_env(env)` to keep your primary application's environment settings. `App::from_env_prefixed` reads another application from the same variables under a prefix of your choosing, so `ADMIN_REVERB_APP` reads `ADMIN_REVERB_APP_ID`, `ADMIN_REVERB_APP_KEY`, `ADMIN_REVERB_APP_SECRET`, and any of the other [application variables](#connection-timeouts-and-limits), such as `ADMIN_REVERB_APP_ALLOWED_ORIGINS` and `ADMIN_REVERB_APP_MAX_CONNECTIONS`:
+
+```rust
+// src/config/reverb.rs
+use laravel::config::reverb::{App, Reverb};
+use laravel::config::{self, Env};
+
+#[config::section]
+fn reverb(env: &Env) -> Reverb {
+    let mut reverb = Reverb::from_env(env);
+
+    reverb.apps.push(App::from_env_prefixed(env, "ADMIN_REVERB_APP"));
+
+    reverb
+}
+```
+
+Declare `mod reverb;` in `src/config/mod.rs` so your application loads the file.
+
+You may also build an application in code with `App::new`, which starts from the default settings, and set the fields you need before you push it onto `reverb.apps`:
 
 ```rust
 // src/config/reverb.rs
@@ -395,7 +441,7 @@ fn reverb(env: &Env) -> Reverb {
 }
 ```
 
-Declare `mod reverb;` in `src/config/mod.rs` so your application loads the file.
+Each application needs an ID and a key of its own, since browsers name their application by its key and the HTTP API by its ID. `reverb:start` exits with an error when two applications share either. Channels, presence members, connection limits, and rate limits belong to one application, so two applications can use the same channel names. Reverb's [logs and metrics](#monitoring) name the application they concern, and servers that [scale](#scaling) keep each application's state under its ID.
 
 <a name="running-the-server"></a>
 ## Running the server
@@ -418,6 +464,12 @@ If your setup serves Reverb under a path prefix, pass `--path` to override `REVE
 
 ```shell
 laravel reverb:start --path=/reverb
+```
+
+Pass `--hostname` to override `REVERB_HOST`, the hostname Reverb shows when it starts and checks its [TLS certificate](#tls) against:
+
+```shell
+laravel reverb:start --hostname=ws.example.com
 ```
 
 Because Laravel delivers broadcast events through your queue by default, run your web server and [queue worker](queues.md#running-the-worker) in another terminal alongside `laravel reverb:start`. Running [`laravel dev`](development.md#running-your-application-locally) starts the web server, queue worker, and Vite together.
@@ -541,7 +593,7 @@ Whether or not you pass `--debug`, Reverb writes what happens on the server to y
 LOG_LEVEL=info,laravel::reverb=debug
 ```
 
-Each entry names the connection by its socket ID in `socket`, and the `channel` and `event` it concerns:
+Each entry names the connection by its socket ID in `socket`, and the `channel` and `event` it concerns. The entries about connections, channels, and events also carry the ID of their Reverb application in `app`, except for a connection that's refused because its key is unknown:
 
 | Message | Level | Fields |
 | --- | --- | --- |
@@ -552,17 +604,17 @@ Each entry names the connection by its socket ID in `socket`, and the `channel` 
 | `Reverb closed its connections` | `info` | `drained`, `remaining` |
 | `Reverb closed its connections and left its cluster` | `info` | `drained`, `remaining`, `flushed`, `deregistered` |
 | `Reverb couldn't read the restart signal from the cache, so it keeps trying` | `warn` | `error` |
-| `Connection opened` | `debug` | `socket` |
-| `Connection closed` | `debug` | `socket`, `reason` |
-| `Connection refused` | `debug` | `code`, `reason` |
-| `Connection received an error` | `debug` | `socket`, `code`, `reason` |
-| `Channel created` | `debug` | `channel` |
-| `Channel removed` | `debug` | `channel` |
-| `Connection subscribed` | `debug` | `socket`, `channel` |
-| `Connection unsubscribed` | `debug` | `socket`, `channel` |
-| `Event published` | `debug` | `event`, `channel`, `recipients` |
-| `Client event sent` | `debug` | `socket`, `event`, `channel`, `recipients` |
-| `Message received` | `trace` | `socket` |
+| `Connection opened` | `debug` | `app`, `socket` |
+| `Connection closed` | `debug` | `app`, `socket`, `reason` |
+| `Connection refused` | `debug` | `app`, `code`, `reason` |
+| `Connection received an error` | `debug` | `app`, `socket`, `code`, `reason` |
+| `Channel created` | `debug` | `app`, `channel` |
+| `Channel removed` | `debug` | `app`, `channel` |
+| `Connection subscribed` | `debug` | `app`, `socket`, `channel` |
+| `Connection unsubscribed` | `debug` | `app`, `socket`, `channel` |
+| `Event published` | `debug` | `app`, `event`, `channel`, `recipients` |
+| `Client event sent` | `debug` | `app`, `socket`, `event`, `channel`, `recipients` |
+| `Message received` | `trace` | `app`, `socket` |
 
 A server that [stops](#how-a-server-stops) logs how many `connections` it had and its shutdown `timeout` in seconds, and then how many connections it `drained` and how many `remaining` ones hadn't closed in time. A server that scales logs the second line with how many queued messages it `flushed` and whether it `deregistered` from the cluster. A server that's told to [restart](#restarting-servers) logs how long it waits first, in `delay_ms`.
 
@@ -612,7 +664,7 @@ Log entries never include an event's data, a presence member's details, a channe
 <a name="metrics"></a>
 ### Metrics
 
-Once you [turn metrics on](#metrics-address), Reverb serves them in the Prometheus text format at `/metrics` on the metrics address, which is `http://127.0.0.1:9464/metrics` by default. `reverb:start` prints the address when it starts. Reverb counts across all the applications it serves, starting from zero each time the server starts:
+Once you [turn metrics on](#metrics-address), Reverb serves them in the Prometheus text format at `/metrics` on the metrics address, which is `http://127.0.0.1:9464/metrics` by default. `reverb:start` prints the address when it starts. Reverb counts from zero each time the server starts. Every metric in this first table except the last two is reported once for each application the server serves, with the application's ID in its `app` label, as in `reverb_connections{app="my-app-id"}`:
 
 | Metric | Type | Description |
 | --- | --- | --- |
@@ -624,7 +676,7 @@ Once you [turn metrics on](#metrics-address), Reverb serves them in the Promethe
 | `reverb_messages_sent_total` | Counter | Pusher messages Reverb wrote to open connections. WebSocket ping and close frames and the error sent to a refused connection aren't counted. |
 | `reverb_events_published_total` | Counter | Events your application published, once for each channel with subscribers the event was published to, even when it reached none of them. Events published to channels without subscribers aren't counted. |
 | `reverb_client_events_total` | Counter | Client events Reverb relayed. |
-| `reverb_errors_total` | Counter | `pusher:error` messages sent to browsers, by their Pusher error `code`. |
+| `reverb_errors_total` | Counter | `pusher:error` messages sent to browsers, by their Pusher error `code`. Connections refused for an unknown application key are counted under code `4001` without an `app` label. |
 | `reverb_rate_limited_total` | Counter | Messages refused because their connection was over its rate limit. |
 | `reverb_draining` | Gauge | `1` once the server is [stopping](#how-a-server-stops) and telling its connections to connect again, and `0` before. |
 | `reverb_restart_signals_total` | Counter | Times the server was told to [restart](#restarting-servers), which is `1` from then until the server exits. |
@@ -667,3 +719,20 @@ Some things stay with each server, and are worth knowing before you rely on a cl
 - Reverb doesn't terminate TLS for a cluster or balance connections across it: put a load balancer that supports WebSockets in front of the servers.
 
 In production, use managed Reverb on [Laravel Cloud](https://laravel.com/cloud), which handles TLS and scaling for you. Point your production `REVERB_APP_ID`, `REVERB_APP_KEY`, `REVERB_APP_SECRET`, `REVERB_HOST`, `REVERB_PORT`, and `REVERB_SCHEME` variables at your Laravel Cloud Reverb cluster, and your application will publish to it without running `reverb:start`.
+
+<a name="differences-from-php-reverb"></a>
+### Differences from PHP Reverb
+
+Reverb reads the same environment variables as [PHP Reverb](https://laravel.com/docs/reverb) and answers browsers and the HTTP API the same way, so Echo, `pusher-js`, and the Pusher HTTP libraries work with either. It differs on purpose in a few places:
+
+- **Scaling.** The servers of a cluster exchange JSON messages on the scaling channel rather than PHP's serialized objects, so a Rust and a PHP Reverb server can't share a channel. They also keep presence members, cache channels, and the connection limit [together in Redis](#shared-state), where each PHP Reverb server keeps its own. Scaling uses one of your application's [Redis connections](#scaling), named by `REVERB_SCALING_CONNECTION`, rather than Redis settings of its own.
+- **Client events on public channels.** They're refused with error `4301` unless you set [`REVERB_APP_PUBLIC_CLIENT_EVENTS`](#client-events), and are never replayed on a public cache channel. PHP Reverb relays them.
+- **Presence member lists.** Servers that scale list up to 10,000 members for a new subscriber, or as many as [`REVERB_APP_MAX_LISTED_MEMBERS`](#connection-timeouts-and-limits) says. PHP Reverb lists every member.
+- **Malformed requests.** A request to the HTTP API whose body isn't a JSON object is answered `400`, where PHP Reverb answers `500`.
+- **Channel order.** `GET /apps/{id}/channels` lists the channels sorted by name. PHP Reverb lists them in the order they were created.
+- **Request size.** `REVERB_MAX_REQUEST_SIZE` counts a request's line, headers, and body as PHP Reverb does, measured from the request as Reverb parsed it rather than from the bytes received, so the two can differ by the spaces around a header's value.
+- **Several applications.** You add them to the `reverb` section in a [configuration file](#serving-multiple-applications), since there's no `config/reverb.php` to list them in, and there are no custom application providers.
+- **TLS.** `REVERB_SERVER_TLS_CERT` and the [variables beside it](#tls) take the place of PHP's `options.tls` stream context. Reverb doesn't find Herd's or Valet's certificate for `REVERB_HOST`, serves TLS 1.2 and 1.3 only, and can't read a private key with a passphrase.
+- **Stopping and restarting.** A server [tells its connections to reconnect](#how-a-server-stops) a few at a time instead of closing them all at once, and a cluster hears of `reverb:restart` over its scaling channel.
+- **Monitoring.** Reverb reports [logs and Prometheus metrics](#monitoring) rather than recording to Laravel Pulse or Telescope, so `REVERB_PULSE_INGEST_INTERVAL` and `REVERB_TELESCOPE_INGEST_INTERVAL` have no effect.
+- **Where your application connects.** `REVERB_PORT` and `REVERB_SCHEME` default to `8080` and `http` for the [`reverb` broadcaster](broadcasting.md#configuration), which suits a local server, where PHP Reverb's configuration defaults them to `443` and `https`. Set both when your server is behind TLS.

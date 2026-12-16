@@ -14,9 +14,11 @@ use crate::time::ExactDuration;
 ///
 /// [`Reverb::from_env`] reads one application from the same `REVERB_APP_ID`, `REVERB_APP_KEY`,
 /// and `REVERB_APP_SECRET` variables that the `reverb` [broadcast connection](super::broadcasting)
-/// publishes with, so the two agree without more configuration. The server listens on
-/// `REVERB_SERVER_HOST` and `REVERB_SERVER_PORT`, which are separate from `REVERB_HOST` and
-/// `REVERB_PORT`, the address the application and browsers connect to.
+/// publishes with, so the two agree without more configuration. A configuration file adds more
+/// applications to [`apps`](Self::apps), each read with [`App::from_env_prefixed`] or built with
+/// [`App::new`]. The server listens on `REVERB_SERVER_HOST` and `REVERB_SERVER_PORT`, which are
+/// separate from `REVERB_HOST` and `REVERB_PORT`, the address the application and browsers
+/// connect to.
 #[derive(Clone, Debug, Section)]
 pub struct Reverb {
     /// The address to listen on, read from `REVERB_SERVER_HOST`.
@@ -29,8 +31,14 @@ pub struct Reverb {
     /// default is no prefix.
     #[env("REVERB_SERVER_PATH")]
     pub path: String,
-    /// The largest HTTP request body the server accepts, in bytes, read from
-    /// `REVERB_MAX_REQUEST_SIZE`. A larger request fails with a `413` response.
+    /// The hostname browsers reach the server by, read from `REVERB_HOST`, which the `reverb`
+    /// [broadcast connection](super::broadcasting) also reads. `reverb:start` shows it, and warns
+    /// when the server's [certificate](Tls) doesn't cover it. `None`, the default, names none.
+    #[env("REVERB_HOST")]
+    pub hostname: Option<String>,
+    /// The largest HTTP request the server accepts, in bytes, read from `REVERB_MAX_REQUEST_SIZE`.
+    /// The request's line, headers, and body all count, for the HTTP API and for the request that
+    /// opens a WebSocket. A larger request fails with a `413` response.
     #[env("REVERB_MAX_REQUEST_SIZE", default = 10_000)]
     pub max_request_size: usize,
     /// How long the server may take to stop once it's told to, read from
@@ -41,8 +49,9 @@ pub struct Reverb {
     /// Kubernetes' 30-second grace period. `0` closes every connection at once.
     #[env("REVERB_SERVER_SHUTDOWN_TIMEOUT", seconds, default = 4)]
     pub shutdown_timeout: ExactDuration,
-    /// The certificate to serve `wss://` and `https://` with, read from `REVERB_SERVER_TLS_CERT`
-    /// and `REVERB_SERVER_TLS_KEY`. `None`, the default, serves plain `ws://` and `http://`.
+    /// The certificate to serve `wss://` and `https://` with, read from `REVERB_SERVER_TLS_CERT`,
+    /// `REVERB_SERVER_TLS_KEY`, `REVERB_SERVER_TLS_MIN_VERSION`, and `REVERB_SERVER_TLS_CLIENT_CA`.
+    /// `None`, the default, serves plain `ws://` and `http://`.
     #[env(with = tls_from_env)]
     pub tls: Option<Tls>,
     /// The address to report the server's metrics on, read from `REVERB_METRICS_ENABLED`,
@@ -54,8 +63,9 @@ pub struct Reverb {
     /// the default, runs one server on its own.
     #[env(with = scaling_from_env)]
     pub scaling: Option<Scaling>,
-    /// The applications the server accepts connections and events for. `from_env` reads one
-    /// application when `REVERB_APP_ID` is set, and none otherwise.
+    /// The applications the server accepts connections and events for, each with an ID and a key
+    /// of its own. `from_env` reads one application when `REVERB_APP_ID` is set, and none
+    /// otherwise.
     #[env(with = apps_from_env)]
     pub apps: Vec<App>,
 }
@@ -64,6 +74,8 @@ fn tls_from_env(env: &Env) -> Option<Tls> {
     Some(Tls {
         certificate: env.get("REVERB_SERVER_TLS_CERT")?,
         key: env.get("REVERB_SERVER_TLS_KEY"),
+        min_version: env.get("REVERB_SERVER_TLS_MIN_VERSION").unwrap_or_default(),
+        client_ca: env.get("REVERB_SERVER_TLS_CLIENT_CA"),
     })
 }
 
@@ -76,6 +88,48 @@ pub struct Tls {
     /// The PEM file holding the certificate's private key. `None` reads the key from the
     /// certificate's file.
     pub key: Option<PathBuf>,
+    /// The oldest TLS version the server accepts, read from `REVERB_SERVER_TLS_MIN_VERSION`. The
+    /// default is TLS 1.2.
+    pub min_version: TlsVersion,
+    /// A PEM file of certificate authorities, read from `REVERB_SERVER_TLS_CLIENT_CA`. When set,
+    /// the server only accepts connections that present a certificate one of them signed. `None`,
+    /// the default, asks connections for no certificate.
+    pub client_ca: Option<PathBuf>,
+}
+
+impl Tls {
+    /// Returns the settings that serve `certificate`, whose file also holds its private key,
+    /// to any connection over TLS 1.2 or later.
+    pub fn new(certificate: impl Into<PathBuf>) -> Self {
+        Self {
+            certificate: certificate.into(),
+            key: None,
+            min_version: TlsVersion::default(),
+            client_ca: None,
+        }
+    }
+}
+
+/// A version of TLS the Reverb server can require of its connections.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TlsVersion {
+    /// TLS 1.2, written `1.2`.
+    #[default]
+    V1_2,
+    /// TLS 1.3, written `1.3`.
+    V1_3,
+}
+
+impl FromStr for TlsVersion {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "1.2" => Ok(Self::V1_2),
+            "1.3" => Ok(Self::V1_3),
+            _ => Err("expected `1.2` or `1.3`".into()),
+        }
+    }
 }
 
 fn metrics_from_env(env: &Env) -> Option<Metrics> {
@@ -168,6 +222,15 @@ pub struct App {
     pub max_channels_per_connection: usize,
     /// Which browsers may send client events, such as whispers.
     pub client_events: ClientEvents,
+    /// Whether browsers may send client events on public channels, which anyone may subscribe to
+    /// without the application's approval. `false`, the default, answers them with an error, as
+    /// Pusher does. PHP Reverb relays them.
+    pub public_client_events: bool,
+    /// How many members of a presence channel the server lists for a new subscriber. A larger
+    /// channel still accepts subscribers, tells them of the members who join and leave, and
+    /// reports how many members it has. `None`, the default, lists every member on a server that
+    /// runs on its own, and 10,000 members on servers that [scale](Scaling).
+    pub max_listed_members: Option<usize>,
     /// How many messages each connection may send, if limited. The default is no limit.
     pub rate_limit: Option<RateLimit>,
 }
@@ -193,6 +256,8 @@ impl App {
             max_connections: None,
             max_channels_per_connection: 1000,
             client_events: ClientEvents::Members,
+            public_client_events: false,
+            max_listed_members: None,
             rate_limit: None,
         }
     }
@@ -208,43 +273,71 @@ impl App {
     /// | `REVERB_APP_MAX_MESSAGE_SIZE` | `max_message_size` | `10000` |
     /// | `REVERB_APP_MAX_CONNECTIONS` | `max_connections` | No limit |
     /// | `REVERB_APP_MAX_CHANNELS_PER_CONNECTION` | `max_channels_per_connection` | `1000` |
+    /// | `REVERB_APP_MAX_LISTED_MEMBERS` | `max_listed_members` | Unset |
     /// | `REVERB_APP_ACCEPT_CLIENT_EVENTS_FROM` | `client_events`: `all`, `members`, or `none` | `members` |
+    /// | `REVERB_APP_PUBLIC_CLIENT_EVENTS` | `public_client_events` | `false` |
     /// | `REVERB_APP_RATE_LIMITING_ENABLED` | Whether `rate_limit` is set | `false` |
     /// | `REVERB_APP_RATE_LIMIT_MAX_ATTEMPTS` | `rate_limit.max_attempts` | `60` |
     /// | `REVERB_APP_RATE_LIMIT_DECAY_SECONDS` | `rate_limit.decay`, in seconds | `60` |
     /// | `REVERB_APP_RATE_LIMIT_TERMINATE` | `rate_limit.terminate` | `false` |
     pub fn from_env(env: &Env) -> Self {
+        Self::from_env_prefixed(env, "REVERB_APP")
+    }
+
+    /// Reads another application from the variables [`from_env`](Self::from_env) reads, with
+    /// `prefix` in place of `REVERB_APP`. A server that serves several applications reads each
+    /// of them this way, in a `reverb` configuration file:
+    ///
+    /// ```
+    /// use laravel::config::Env;
+    /// use laravel::config::reverb::App;
+    ///
+    /// let env = Env::from_iter([
+    ///     ("ADMIN_REVERB_APP_ID", "admin"),
+    ///     ("ADMIN_REVERB_APP_KEY", "admin-key"),
+    ///     ("ADMIN_REVERB_APP_SECRET", "admin-secret"),
+    ///     ("ADMIN_REVERB_APP_MAX_CONNECTIONS", "100"),
+    /// ]);
+    /// let admin = App::from_env_prefixed(&env, "ADMIN_REVERB_APP");
+    ///
+    /// assert_eq!(admin.id, "admin");
+    /// assert_eq!(admin.max_connections, Some(100));
+    /// ```
+    pub fn from_env_prefixed(env: &Env, prefix: &str) -> Self {
+        let key = |name: &str| format!("{prefix}_{name}");
         let defaults = Self::new(
-            env.get::<String>("REVERB_APP_ID").unwrap_or_default(),
-            env.get::<String>("REVERB_APP_KEY").unwrap_or_default(),
-            env.get::<String>("REVERB_APP_SECRET").unwrap_or_default(),
+            env.get::<String>(&key("ID")).unwrap_or_default(),
+            env.get::<String>(&key("KEY")).unwrap_or_default(),
+            env.get::<String>(&key("SECRET")).unwrap_or_default(),
         );
-        let seconds = |key: &str| env.get::<super::__Seconds>(key).map(|seconds| seconds.0.into());
+        let seconds = |name: &str| env.get::<super::__Seconds>(&key(name)).map(|seconds| seconds.0.into());
         let rate_limit = env
-            .get::<bool>("REVERB_APP_RATE_LIMITING_ENABLED")
+            .get::<bool>(&key("RATE_LIMITING_ENABLED"))
             .unwrap_or(false)
             .then(|| RateLimit {
-                max_attempts: env.get("REVERB_APP_RATE_LIMIT_MAX_ATTEMPTS").unwrap_or(60),
-                decay: seconds("REVERB_APP_RATE_LIMIT_DECAY_SECONDS").unwrap_or_else(|| Duration::from_secs(60).into()),
-                terminate: env.get("REVERB_APP_RATE_LIMIT_TERMINATE").unwrap_or(false),
+                max_attempts: env.get(&key("RATE_LIMIT_MAX_ATTEMPTS")).unwrap_or(60),
+                decay: seconds("RATE_LIMIT_DECAY_SECONDS").unwrap_or_else(|| Duration::from_secs(60).into()),
+                terminate: env.get(&key("RATE_LIMIT_TERMINATE")).unwrap_or(false),
             });
 
         Self {
             allowed_origins: env
-                .get::<String>("REVERB_APP_ALLOWED_ORIGINS")
+                .get::<String>(&key("ALLOWED_ORIGINS"))
                 .map_or(defaults.allowed_origins, |origins| super::__split(&origins, ",")),
-            ping_interval: seconds("REVERB_APP_PING_INTERVAL").unwrap_or(defaults.ping_interval),
-            activity_timeout: seconds("REVERB_APP_ACTIVITY_TIMEOUT").unwrap_or(defaults.activity_timeout),
-            max_message_size: env
-                .get("REVERB_APP_MAX_MESSAGE_SIZE")
-                .unwrap_or(defaults.max_message_size),
-            max_connections: env.get("REVERB_APP_MAX_CONNECTIONS"),
+            ping_interval: seconds("PING_INTERVAL").unwrap_or(defaults.ping_interval),
+            activity_timeout: seconds("ACTIVITY_TIMEOUT").unwrap_or(defaults.activity_timeout),
+            max_message_size: env.get(&key("MAX_MESSAGE_SIZE")).unwrap_or(defaults.max_message_size),
+            max_connections: env.get(&key("MAX_CONNECTIONS")),
             max_channels_per_connection: env
-                .get("REVERB_APP_MAX_CHANNELS_PER_CONNECTION")
+                .get(&key("MAX_CHANNELS_PER_CONNECTION"))
                 .unwrap_or(defaults.max_channels_per_connection),
+            max_listed_members: env.get(&key("MAX_LISTED_MEMBERS")),
             client_events: env
-                .get("REVERB_APP_ACCEPT_CLIENT_EVENTS_FROM")
+                .get(&key("ACCEPT_CLIENT_EVENTS_FROM"))
                 .unwrap_or(defaults.client_events),
+            public_client_events: env
+                .get(&key("PUBLIC_CLIENT_EVENTS"))
+                .unwrap_or(defaults.public_client_events),
             rate_limit,
             ..defaults
         }
@@ -264,6 +357,8 @@ impl fmt::Debug for App {
             .field("max_connections", &self.max_connections)
             .field("max_channels_per_connection", &self.max_channels_per_connection)
             .field("client_events", &self.client_events)
+            .field("public_client_events", &self.public_client_events)
+            .field("max_listed_members", &self.max_listed_members)
             .field("rate_limit", &self.rate_limit)
             .finish()
     }
@@ -366,20 +461,85 @@ mod tests {
         );
         assert_eq!(
             Reverb::from_env(&Env::from_iter([("REVERB_SERVER_TLS_CERT", "localhost.pem")])).tls,
-            Some(Tls {
-                certificate: "localhost.pem".into(),
-                key: None,
-            })
+            Some(Tls::new("localhost.pem"))
         );
         assert_eq!(
             Reverb::from_env(&Env::from_iter([
                 ("REVERB_SERVER_TLS_CERT", "certs/localhost.pem"),
                 ("REVERB_SERVER_TLS_KEY", "certs/localhost-key.pem"),
+                ("REVERB_SERVER_TLS_MIN_VERSION", "1.3"),
+                ("REVERB_SERVER_TLS_CLIENT_CA", "certs/clients.pem"),
             ]))
             .tls,
             Some(Tls {
                 certificate: "certs/localhost.pem".into(),
                 key: Some("certs/localhost-key.pem".into()),
+                min_version: TlsVersion::V1_3,
+                client_ca: Some("certs/clients.pem".into()),
+            })
+        );
+
+        let env = Env::from_iter([
+            ("REVERB_SERVER_TLS_CERT", "localhost.pem"),
+            ("REVERB_SERVER_TLS_MIN_VERSION", "1.1"),
+        ]);
+        assert_eq!(Reverb::from_env(&env).tls, Some(Tls::new("localhost.pem")));
+        assert!(env.validate().is_err());
+    }
+
+    #[test]
+    fn reads_another_application_from_variables_with_its_own_prefix() {
+        let env = Env::from_iter([
+            ("REVERB_HOST", "ws.example.com"),
+            ("REVERB_APP_ID", "app-1"),
+            ("REVERB_APP_MAX_CONNECTIONS", "100"),
+            ("ADMIN_REVERB_APP_ID", "admin"),
+            ("ADMIN_REVERB_APP_KEY", "admin-key"),
+            ("ADMIN_REVERB_APP_SECRET", "admin-secret"),
+            ("ADMIN_REVERB_APP_ALLOWED_ORIGINS", "admin.example.com"),
+            ("ADMIN_REVERB_APP_ACTIVITY_TIMEOUT", "10"),
+            ("ADMIN_REVERB_APP_MAX_LISTED_MEMBERS", "100"),
+            ("ADMIN_REVERB_APP_ACCEPT_CLIENT_EVENTS_FROM", "none"),
+            ("ADMIN_REVERB_APP_PUBLIC_CLIENT_EVENTS", "true"),
+            ("ADMIN_REVERB_APP_RATE_LIMITING_ENABLED", "true"),
+            ("ADMIN_REVERB_APP_RATE_LIMIT_DECAY_SECONDS", "5"),
+            ("ADMIN_REVERB_APP_RATE_LIMIT_TERMINATE", "true"),
+        ]);
+        let mut reverb = Reverb::from_env(&env);
+        reverb.apps.push(App::from_env_prefixed(&env, "ADMIN_REVERB_APP"));
+        let [app, admin] = reverb.apps.as_slice() else {
+            panic!("two applications");
+        };
+
+        assert!(env.validate().is_ok());
+        assert_eq!(reverb.hostname.as_deref(), Some("ws.example.com"));
+        assert_eq!(Reverb::default().hostname, None);
+        assert_eq!(
+            (app.max_connections, app.max_listed_members, app.public_client_events),
+            (Some(100), None, false)
+        );
+        assert!(app.rate_limit.is_none());
+        assert_eq!(
+            (admin.id.as_str(), admin.key.as_str(), admin.secret.as_str()),
+            ("admin", "admin-key", "admin-secret")
+        );
+        assert_eq!(admin.allowed_origins, ["admin.example.com"]);
+        assert_eq!(*admin.activity_timeout, Duration::from_secs(10));
+        assert_eq!(
+            (
+                admin.max_connections,
+                admin.max_listed_members,
+                admin.public_client_events
+            ),
+            (None, Some(100), true)
+        );
+        assert_eq!(admin.client_events, ClientEvents::None);
+        assert_eq!(
+            admin.rate_limit,
+            Some(RateLimit {
+                max_attempts: 60,
+                decay: Duration::from_secs(5).into(),
+                terminate: true
             })
         );
     }

@@ -3,8 +3,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use axum::Router;
 use axum::extract::State;
@@ -18,9 +18,24 @@ use super::frame::PusherError;
 use super::scaling::Dropped;
 use super::{Activity, Reason};
 
-/// What has happened on the server since it started, across its applications.
+/// What has happened on the server since it started.
 #[derive(Default)]
 pub(super) struct Metrics {
+    /// What has happened on each application's connections and channels, by the application's ID.
+    apps: RwLock<Vec<(String, Arc<Counters>)>>,
+    /// The connections the server refused because it serves no application with their key.
+    unknown: AtomicU64,
+    /// Whether the server is stopping, and telling its connections to connect elsewhere.
+    draining: AtomicU64,
+    /// The times the server was told to restart.
+    restarts: AtomicU64,
+    pub(super) scaling: Scaling,
+}
+
+/// What has happened on one application's connections and channels, which the metrics report
+/// under the application's ID.
+#[derive(Default)]
+pub(super) struct Counters {
     received: Busy,
     sent: Busy,
     opened: AtomicU64,
@@ -32,11 +47,6 @@ pub(super) struct Metrics {
     whispered: AtomicU64,
     /// The errors reported to connections, for each [`PusherError`].
     errors: [AtomicU64; PusherError::ALL.len()],
-    /// Whether the server is stopping, and telling its connections to connect elsewhere.
-    draining: AtomicU64,
-    /// The times the server was told to restart.
-    restarts: AtomicU64,
-    pub(super) scaling: Scaling,
 }
 
 /// What a server that [scales](super::scaling) has shared with the other servers of its cluster.
@@ -167,7 +177,7 @@ impl Scaling {
 #[repr(align(128))]
 struct Busy(AtomicU64);
 
-impl Metrics {
+impl Counters {
     pub(super) fn count(&self, activity: &Activity<'_>) {
         let counter = match *activity {
             Activity::Opened { .. } => &self.opened,
@@ -185,6 +195,35 @@ impl Metrics {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Counts a message a browser sent.
+    pub(super) fn received(&self) {
+        self.received.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts `messages` the server wrote to a connection.
+    pub(super) fn sent(&self, messages: u64) {
+        self.sent.0.fetch_add(messages, Ordering::Relaxed);
+    }
+}
+
+impl Metrics {
+    /// The counters of the application with the ID `id`.
+    pub(super) fn app(&self, id: &str) -> Arc<Counters> {
+        let mut apps = self.apps.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, counters)) = apps.iter().find(|(app, _)| app == id) {
+            return Arc::clone(counters);
+        }
+        let counters = Arc::<Counters>::default();
+        apps.push((id.to_owned(), Arc::clone(&counters)));
+
+        counters
+    }
+
+    /// Counts a connection the server refused because it serves no application with its key.
+    pub(super) fn unknown_application(&self) {
+        self.unknown.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Records that the server is stopping, and telling its connections to connect elsewhere.
     pub(super) fn draining(&self) {
         self.draining.store(1, Ordering::Relaxed);
@@ -195,24 +234,20 @@ impl Metrics {
         self.restarts.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Counts a message a browser sent.
-    pub(super) fn received(&self) {
-        self.received.0.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Counts `messages` the server wrote to a connection.
-    pub(super) fn sent(&self, messages: u64) {
-        self.sent.0.fetch_add(messages, Ordering::Relaxed);
-    }
-
-    /// The metrics in the Prometheus text format.
+    /// The metrics in the Prometheus text format. What happens on an application's connections
+    /// and channels carries the application's ID as its `app` label.
     pub(super) fn render(&self) -> String {
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
-        let closed = || Reason::ALL.iter().zip(&self.closed);
-        let mut errors = BTreeMap::<u16, u64>::new();
-        for (error, count) in PusherError::ALL.iter().zip(&self.errors) {
-            *errors.entry(error.code()).or_default() += load(count);
-        }
+        let apps = self.apps.read().unwrap_or_else(PoisonError::into_inner);
+        let apps: Vec<(String, &Counters)> = apps
+            .iter()
+            .map(|(id, counters)| (format!("app=\"{}\"", escape(id)), &**counters))
+            .collect();
+        // One sample for each application, of the counter `of` picks...
+        let each = |of: fn(&Counters) -> &AtomicU64| {
+            apps.iter()
+                .map(move |(app, counters)| (format!("{{{app}}}"), load(of(counters))))
+        };
         let mut text = String::new();
 
         family(
@@ -220,78 +255,98 @@ impl Metrics {
             "reverb_connections",
             "gauge",
             "The connections that are open.",
-            [(
-                String::new(),
-                load(&self.opened).saturating_sub(closed().map(|(_, closed)| load(closed)).sum()),
-            )],
+            apps.iter().map(|(app, counters)| {
+                let closed: u64 = counters.closed.iter().map(load).sum();
+
+                (format!("{{{app}}}"), load(&counters.opened).saturating_sub(closed))
+            }),
         );
         family(
             &mut text,
             "reverb_channels",
             "gauge",
             "The channels that have subscribers.",
-            Kind::ALL
-                .iter()
-                .zip(&self.channels)
-                .map(|(kind, channels)| (format!("{{type=\"{}\"}}", kind.as_str()), load(channels))),
+            apps.iter().flat_map(|(app, counters)| {
+                Kind::ALL
+                    .iter()
+                    .zip(&counters.channels)
+                    .map(move |(kind, channels)| (format!("{{{app},type=\"{}\"}}", kind.as_str()), load(channels)))
+            }),
         );
         family(
             &mut text,
             "reverb_connections_opened_total",
             "counter",
             "The connections the server has opened.",
-            [(String::new(), load(&self.opened))],
+            each(|counters| &counters.opened),
         );
         family(
             &mut text,
             "reverb_connections_closed_total",
             "counter",
             "The connections that have closed, by the reason they closed.",
-            closed().map(|(reason, closed)| (format!("{{reason=\"{}\"}}", reason.as_str()), load(closed))),
+            apps.iter().flat_map(|(app, counters)| {
+                Reason::ALL
+                    .iter()
+                    .zip(&counters.closed)
+                    .map(move |(reason, closed)| (format!("{{{app},reason=\"{}\"}}", reason.as_str()), load(closed)))
+            }),
         );
         family(
             &mut text,
             "reverb_messages_received_total",
             "counter",
             "The messages connections have sent the server.",
-            [(String::new(), load(&self.received.0))],
+            each(|counters| &counters.received.0),
         );
         family(
             &mut text,
             "reverb_messages_sent_total",
             "counter",
             "The messages the server has written to connections.",
-            [(String::new(), load(&self.sent.0))],
+            each(|counters| &counters.sent.0),
         );
         family(
             &mut text,
             "reverb_events_published_total",
             "counter",
             "The events applications have published to channels that had subscribers.",
-            [(String::new(), load(&self.published))],
+            each(|counters| &counters.published),
         );
         family(
             &mut text,
             "reverb_client_events_total",
             "counter",
             "The client events the server has relayed.",
-            [(String::new(), load(&self.whispered))],
+            each(|counters| &counters.whispered),
         );
+        // A connection that names a key the server doesn't know has no application to count under...
+        let unknown = PusherError::UnknownApplication;
+        let refused = [(format!("{{code=\"{}\"}}", unknown.code()), load(&self.unknown))];
         family(
             &mut text,
             "reverb_errors_total",
             "counter",
             "The errors the server has reported to connections, by their Pusher code.",
-            errors
-                .into_iter()
-                .map(|(code, errors)| (format!("{{code=\"{code}\"}}"), errors)),
+            refused.into_iter().chain(apps.iter().flat_map(|(app, counters)| {
+                let mut errors = BTreeMap::<u16, u64>::new();
+                for (error, count) in PusherError::ALL.iter().zip(&counters.errors) {
+                    if *error != unknown {
+                        *errors.entry(error.code()).or_default() += load(count);
+                    }
+                }
+
+                errors
+                    .into_iter()
+                    .map(move |(code, errors)| (format!("{{{app},code=\"{code}\"}}"), errors))
+            })),
         );
         family(
             &mut text,
             "reverb_rate_limited_total",
             "counter",
             "The messages the server has refused from connections over their rate limit.",
-            [(String::new(), load(&self.errors[PusherError::RateLimited as usize]))],
+            each(|counters| &counters.errors[PusherError::RateLimited as usize]),
         );
         family(
             &mut text,
@@ -313,6 +368,11 @@ impl Metrics {
 
         text
     }
+}
+
+/// `value` as a label's value, which escapes the characters that would end it.
+fn escape(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
 }
 
 impl Scaling {
@@ -485,27 +545,39 @@ mod tests {
     #[test]
     fn counts_every_error_by_its_code() {
         let metrics = Metrics::default();
+        let app = metrics.app("app");
         let socket = Node::new().socket_id();
         for error in PusherError::ALL {
-            metrics.count(&Activity::Failed { socket: &socket, error });
-            metrics.count(&Activity::Refused { error });
+            app.count(&Activity::Failed { socket: &socket, error });
+            app.count(&Activity::Refused { error });
         }
+        metrics.unknown_application();
 
         let rendered = metrics.render();
-        for (code, errors) in [(4001, 2), (4004, 2), (4009, 6), (4200, 4), (4201, 2), (4301, 6)] {
-            let line = format!("reverb_errors_total{{code=\"{code}\"}} {errors}\n");
+        for (code, errors) in [(4004, 2), (4009, 6), (4200, 4), (4201, 2), (4301, 6)] {
+            let line = format!("reverb_errors_total{{app=\"app\",code=\"{code}\"}} {errors}\n");
             assert!(rendered.contains(&line), "{rendered}");
         }
-        assert!(rendered.contains("reverb_rate_limited_total 2\n"), "{rendered}");
+        // A connection is refused for its unknown key before it belongs to an application...
+        assert!(
+            rendered.contains("reverb_errors_total{code=\"4001\"} 1\n"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("app=\"app\",code=\"4001\""), "{rendered}");
+        assert!(
+            rendered.contains("reverb_rate_limited_total{app=\"app\"} 2\n"),
+            "{rendered}"
+        );
     }
 
     #[test]
     fn counts_every_close_by_its_reason() {
         let metrics = Metrics::default();
+        let app = metrics.app("app");
         let socket = Node::new().socket_id();
         for reason in Reason::ALL {
-            metrics.count(&Activity::Opened { socket: &socket });
-            metrics.count(&Activity::Closed {
+            app.count(&Activity::Opened { socket: &socket });
+            app.count(&Activity::Closed {
                 socket: &socket,
                 reason,
             });
@@ -513,9 +585,33 @@ mod tests {
 
         let rendered = metrics.render();
         for reason in Reason::ALL {
-            let line = format!("reverb_connections_closed_total{{reason=\"{}\"}} 1\n", reason.as_str());
+            let line = format!(
+                "reverb_connections_closed_total{{app=\"app\",reason=\"{}\"}} 1\n",
+                reason.as_str()
+            );
             assert!(rendered.contains(&line), "{rendered}");
         }
-        assert!(rendered.contains("reverb_connections 0\n"), "{rendered}");
+        assert!(rendered.contains("reverb_connections{app=\"app\"} 0\n"), "{rendered}");
+    }
+
+    #[test]
+    fn counts_each_application_under_its_own_id() {
+        let metrics = Metrics::default();
+        let socket = Node::new().socket_id();
+        metrics.app("storefront").count(&Activity::Opened { socket: &socket });
+        metrics.app("storefront").count(&Activity::Opened { socket: &socket });
+        metrics.app("ad\"min\\").count(&Activity::Opened { socket: &socket });
+        metrics.app("ad\"min\\").received();
+
+        let rendered = metrics.render();
+        for line in [
+            "reverb_connections{app=\"storefront\"} 2\n",
+            "reverb_connections{app=\"ad\\\"min\\\\\"} 1\n",
+            "reverb_messages_received_total{app=\"storefront\"} 0\n",
+            "reverb_messages_received_total{app=\"ad\\\"min\\\\\"} 1\n",
+            "reverb_channels{app=\"storefront\",type=\"presence\"} 0\n",
+        ] {
+            assert!(rendered.contains(line), "{line} in {rendered}");
+        }
     }
 }
