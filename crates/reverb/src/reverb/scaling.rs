@@ -30,6 +30,9 @@
 //! channels, whose `member_added` and `member_removed` Redis publishes on the channel itself, the
 //! latest event of cache channels, and how many connections each server holds.
 //!
+//! A server that stops publishes what it still has queued before it [leaves](Running::finish) its
+//! cluster, and [`reverb:restart`](Redis::restart) asks every server to do so.
+//!
 //! A message names its application by ID, and never carries the application's secret. A server
 //! ignores a message whose `type` it doesn't know, so a later release may add its own while
 //! servers of this one are still running.
@@ -91,9 +94,42 @@ pub(super) enum Envelope {
         key: String,
         payload: Answer,
     },
+    /// A request for every server to stop, for its process manager to start it again.
+    Restart { payload: Restart },
     /// A message from a later release, which this server ignores.
     #[serde(other)]
     Unsupported,
+}
+
+/// A request for a server to restart, as `reverb:restart` sends it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Restart {
+    /// When the restart was asked for, in milliseconds since the Unix epoch, which tells one
+    /// request from the next.
+    pub(super) at: u64,
+    /// At most how many seconds a server waits before it stops. Each server waits a time of its
+    /// own choosing up to that long, so the servers of a cluster don't all stop at once.
+    #[serde(default)]
+    pub(super) spread: u64,
+}
+
+impl Restart {
+    /// How long this server waits before it stops: a random time, up to the request's `spread`.
+    pub(super) fn delay(&self) -> Duration {
+        let spread = self.spread.saturating_mul(1000);
+        let random = getrandom::u64().unwrap_or(0);
+
+        Duration::from_millis(random % spread.saturating_add(1))
+    }
+}
+
+/// What a server did for its cluster as it stopped.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Finished {
+    /// How many queued messages the server published.
+    pub(super) flushed: usize,
+    /// Whether the server took itself out of the cluster.
+    pub(super) deregistered: bool,
 }
 
 /// A message as a server publishes it, such as
@@ -162,7 +198,7 @@ impl Envelope {
             | Self::Terminate { app_id, .. }
             | Self::Metrics { app_id, .. }
             | Self::MetricsRetrieved { app_id, .. } => Some(app_id),
-            Self::Unsupported => None,
+            Self::Restart { .. } | Self::Unsupported => None,
         }
     }
 
@@ -176,6 +212,8 @@ impl Envelope {
                 ..
             }
             | Self::Unsupported => Err(Dropped::Unsupported),
+            // A restart concerns the server, which handles it as it receives it...
+            Self::Restart { .. } => Ok(()),
             Self::Metrics { key, payload, .. } => {
                 // This server's own question comes back as every other message does, and its answer is already counted...
                 if let Some(relay) = app.relay()
@@ -222,7 +260,7 @@ impl Envelope {
                 app.close_user(&payload.user_id);
                 Ok(())
             }
-            Self::Metrics { .. } | Self::MetricsRetrieved { .. } | Self::Unsupported => Ok(()),
+            Self::Metrics { .. } | Self::MetricsRetrieved { .. } | Self::Restart { .. } | Self::Unsupported => Ok(()),
         }
     }
 }
@@ -453,7 +491,22 @@ impl Redis {
         match *self {}
     }
 
-    pub(super) fn start(self, _: &Arc<super::Shared>, _: Queued) {
+    pub(super) fn start(self, _: &Arc<super::Shared>, _: Queued) -> Running {
+        match self {}
+    }
+}
+
+/// The tasks of a server that scales. Without the `redis` feature there are never any.
+#[cfg(not(feature = "redis"))]
+pub(super) enum Running {}
+
+#[cfg(not(feature = "redis"))]
+impl Running {
+    pub(super) fn leave(&self) {
+        match *self {}
+    }
+
+    pub(super) async fn finish(self, _: &super::Shared, _: tokio::time::Instant) -> Finished {
         match self {}
     }
 }
@@ -461,13 +514,14 @@ impl Redis {
 #[cfg(all(test, feature = "redis"))]
 pub(super) use self::redis::Heartbeat;
 #[cfg(feature = "redis")]
-pub(super) use self::redis::Redis;
+pub(super) use self::redis::{Redis, Running};
 
 #[cfg(feature = "redis")]
 mod redis {
     use std::collections::VecDeque;
     use std::hash::{Hash as _, Hasher as _};
     use std::ops::RangeInclusive;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
     use std::time::Duration;
 
@@ -475,14 +529,16 @@ mod redis {
     use ::redis::{Client, RedisResult};
     use futures_util::StreamExt as _;
     use tokio::sync::mpsc;
+    use tokio::task::JoinHandle;
+    use tokio::time::{Instant, timeout_at};
 
-    use super::{Asked, Dropped, Envelope, Malformed, Queued, Stamped};
+    use super::{Asked, Dropped, Envelope, Finished, Malformed, Queued, Stamped};
     use crate::config::redis::{Redis as Connections, Source};
     use crate::config::reverb::Scaling;
     use crate::redis::{Connection, RedisManager};
     use crate::reverb::app::App;
     use crate::reverb::cluster::Inquiries;
-    use crate::reverb::state::{State, Store, Timing};
+    use crate::reverb::state::{State, Store, Timing, restart_key};
     use crate::reverb::{Shared, TARGET, frame, metrics};
 
     /// How many messages the server publishes in one round trip.
@@ -520,6 +576,23 @@ mod redis {
             }
         }
     }
+
+    /// How long Redis keeps the latest request to restart, for the servers that weren't subscribed
+    /// when it was published.
+    const RESTART_KEPT: Duration = Duration::from_secs(60 * 60);
+
+    /// Records a request to restart and publishes it, as one step. Returns how many subscribers
+    /// received it.
+    ///
+    /// `KEYS`: the latest request. `ARGV`: the scaling channel, the request's `spread`, how long
+    /// to keep the request in milliseconds.
+    const RESTART: &str = r#"
+local time = redis.call('TIME')
+local at = time[1] .. string.format('%03d', math.floor(time[2] / 1000))
+local restart = '{"at":' .. at .. ',"spread":' .. string.format('%d', ARGV[2]) .. '}'
+redis.call('SET', KEYS[1], restart, 'PX', ARGV[3])
+return redis.call('PUBLISH', ARGV[1], '{"type":"restart","payload":' .. restart .. '}')
+"#;
 
     /// How many failed publishes the server remembers, to recognise their messages if they come
     /// back from Redis after all.
@@ -653,9 +726,24 @@ mod redis {
             self.timeout
         }
 
+        /// Asks every server on the scaling channel to restart, each after a wait of its own of
+        /// up to `spread` seconds. The servers that are subscribed hear of it at once, and the
+        /// others read it from Redis with their next heartbeat. Returns how many subscribers
+        /// received it.
+        pub(in crate::reverb) async fn restart(&self, spread: u64) -> crate::Result<usize> {
+            self.connection
+                .eval::<usize>(RESTART)
+                .key(restart_key(&self.channel))
+                .arg(&self.channel)
+                .arg(spread)
+                .arg(u64::try_from(RESTART_KEPT.as_millis()).unwrap_or(u64::MAX))
+                .await
+        }
+
         /// Publishes the messages `queued` for the cluster, and delivers the cluster's messages to
-        /// `shared`'s connections, until the server stops.
-        pub(in crate::reverb) fn start(self, shared: &Arc<Shared>, queued: Queued) {
+        /// `shared`'s connections, until the server stops. Returns the tasks that finish their
+        /// work as it does.
+        pub(in crate::reverb) fn start(self, shared: &Arc<Shared>, queued: Queued) -> Running {
             connected(shared, false);
             let echoes = Arc::new(Echoes::new(shared.node.id()));
             let store = Arc::new(Store::new(
@@ -664,14 +752,16 @@ mod redis {
                 shared.node.id(),
                 self.timing,
             ));
-            queued.state.start(shared, Arc::clone(&store), queued.ops);
-            tokio::spawn(publish(
+            let (changes, keeper) = queued.state.start(shared, Arc::clone(&store), queued.ops);
+            let flushed = Arc::new(AtomicUsize::new(0));
+            let publisher = tokio::spawn(publish(
                 Arc::clone(shared),
                 self.connection.clone(),
                 self.channel.clone(),
                 queued.messages,
                 Arc::clone(&echoes),
                 Arc::clone(&store),
+                Arc::clone(&flushed),
             ));
             tokio::spawn(ask(
                 Arc::clone(shared),
@@ -690,6 +780,68 @@ mod redis {
                 workers,
                 echoes,
             ));
+
+            Running {
+                publisher,
+                workers: changes,
+                keeper,
+                flushed,
+                state: queued.state,
+                store,
+            }
+        }
+    }
+
+    /// The tasks of a server that scales which finish their work as the server stops.
+    pub(in crate::reverb) struct Running {
+        /// Publishes the server's messages.
+        publisher: JoinHandle<()>,
+        /// Make the server's changes to the cluster's state.
+        workers: Vec<JoinHandle<()>>,
+        /// Keeps the server's place in the cluster.
+        keeper: JoinHandle<()>,
+        /// How many messages the server published from its queue since it began to stop.
+        flushed: Arc<AtomicUsize>,
+        state: Arc<State>,
+        store: Arc<Store>,
+    }
+
+    impl Running {
+        /// Has the server, which begins to stop, keep its presence members in Redis until it
+        /// [finishes](Self::finish), rather than remove each as its connection closes.
+        pub(in crate::reverb) fn leave(&self) {
+            self.state.leave();
+        }
+
+        /// Finishes what a server that has stopped its tasks still owes its cluster, by
+        /// `deadline`: publishes the messages it has queued, makes the changes that wait, and
+        /// then takes the server out of the cluster, so the other servers neither wait for its
+        /// deadline to pass nor count its connections any longer.
+        pub(in crate::reverb) async fn finish(self, shared: &Shared, deadline: Instant) -> Finished {
+            let flushing = async {
+                let _ = self.publisher.await;
+                futures_util::future::join_all(self.workers).await;
+            };
+            let flushed = timeout_at(deadline, flushing).await.is_ok();
+            let mut finished = Finished {
+                flushed: self.flushed.load(Ordering::Relaxed),
+                deregistered: false,
+            };
+            shared.log.scaling(|scaling| scaling.flushed(finished.flushed));
+            // A change or a heartbeat that reached Redis after the server left would bring it back...
+            if !flushed || timeout_at(deadline, self.keeper).await.is_err() {
+                return finished;
+            }
+            // A server that never reached Redis has no place there to give up...
+            if !self.state.is_registered() {
+                return finished;
+            }
+            if let Ok(Ok(true)) = timeout_at(deadline, self.store.retire(shared)).await {
+                finished.deregistered = true;
+                shared.log.scaling(metrics::Scaling::deregistered);
+            }
+
+            finished
         }
     }
 
@@ -706,6 +858,9 @@ mod redis {
     ///
     /// An event for a cache channel is also remembered in `store`, in the same transaction as it's
     /// published, so the event Redis remembers is the last one the servers received.
+    ///
+    /// Once the server stops, the task publishes what's still queued, counts it in `flushed`, and
+    /// ends. The server's connections have closed by then, so nothing more is queued.
     async fn publish(
         shared: Arc<Shared>,
         connection: Connection,
@@ -713,21 +868,37 @@ mod redis {
         mut queued: mpsc::Receiver<Envelope>,
         echoes: Arc<Echoes>,
         store: Arc<Store>,
+        flushed: Arc<AtomicUsize>,
     ) {
         let mut shutdown = shared.shutdown.subscribe();
         let mut subscription = shared.subscribed.subscribe();
         let mut batch = Vec::with_capacity(BATCH);
         let mut failing = false;
+        let mut stopping = false;
         let node = shared.node.id();
         // The sequence number of the next message the server publishes...
         let mut next = 1_u64;
 
         loop {
-            tokio::select! {
-                _ = shutdown.wait_for(|stopped| *stopped) => return,
-                received = queued.recv_many(&mut batch, BATCH) => if received == 0 {
+            if stopping {
+                while batch.len() < BATCH
+                    && let Ok(envelope) = queued.try_recv()
+                {
+                    batch.push(envelope);
+                }
+                if batch.is_empty() {
                     return;
-                },
+                }
+            } else {
+                tokio::select! {
+                    _ = shutdown.wait_for(|stopped| *stopped) => {
+                        stopping = true;
+                        continue;
+                    }
+                    received = queued.recv_many(&mut batch, BATCH) => if received == 0 {
+                        return;
+                    },
+                }
             }
 
             // A new subscription follows a lost connection, which the publishing connection has likely lost
@@ -768,6 +939,9 @@ mod redis {
                 (false, false) => 0,
             };
             shared.log.scaling(|scaling| scaling.published(returned));
+            if stopping {
+                flushed.fetch_add(returned, Ordering::Relaxed);
+            }
             if returned == batch.len() {
                 batch.clear();
                 if published && std::mem::take(&mut failing) {
@@ -854,7 +1028,7 @@ mod redis {
                         Envelope::Message { channels, .. } => channels.first().map(String::as_str),
                         Envelope::Whisper { channel, .. } => Some(channel.as_str()),
                         Envelope::Metrics { key, .. } | Envelope::MetricsRetrieved { key, .. } => Some(key.as_str()),
-                        Envelope::Terminate { .. } | Envelope::Unsupported => None,
+                        Envelope::Terminate { .. } | Envelope::Restart { .. } | Envelope::Unsupported => None,
                     };
 
                     (envelope, place)
@@ -1130,7 +1304,7 @@ mod redis {
     /// users, so the server reads no more of one than its key, unless it's waiting for it.
     ///
     /// A request to close a user's connections is carried out here, where no full queue can drop
-    /// it.
+    /// it, and so is a request to restart.
     fn receive(shared: &Shared, workers: &mut Workers, echoes: &Echoes, message: &[u8]) {
         /// How every answer the servers publish starts.
         const ANSWER: &[u8] = br#"{"type":"metrics_retrieved","#;
@@ -1155,6 +1329,7 @@ mod redis {
         }
         match serde_json::from_slice::<Envelope>(message) {
             Err(_) => dropped(shared, Dropped::Invalid),
+            Ok(Envelope::Restart { payload }) => shared.restart(payload),
             Ok(envelope) => match envelope.app_id() {
                 None => dropped(shared, Dropped::Unsupported),
                 Some(id) => match shared.app_by_id(id) {
@@ -1175,8 +1350,6 @@ mod redis {
 
     #[cfg(test)]
     mod tests {
-        use tokio::sync::watch;
-
         use super::*;
         use crate::config::reverb::App as Settings;
         use crate::reverb::Log;
@@ -1192,18 +1365,16 @@ mod redis {
         async fn drops_the_messages_it_has_no_room_for_until_it_catches_up() {
             let log = Log::default().measured();
             log.scaling(|scaling| scaling.connected(true));
-            let shared = Shared {
-                apps: vec![Arc::new(App::new(
+            let shared = Shared::new(
+                vec![Arc::new(App::new(
                     Settings::new("app", "key", "secret"),
                     Arc::new(Node::new()),
                     log.clone(),
                 ))],
-                shutdown: watch::Sender::new(false),
-                writers: Arc::new(Writers::new(1, 0)),
+                Writers::new(1, 0),
                 log,
-                subscribed: watch::Sender::new(None),
-                node: Arc::new(Node::new()),
-            };
+                Arc::new(Node::new()),
+            );
             let echoes = Echoes::new(shared.node.id());
             let metrics = || shared.log.metrics.as_ref().unwrap().render();
             // One task that delivers nothing yet, with room for four messages...
@@ -1290,18 +1461,16 @@ mod redis {
         #[tokio::test]
         async fn an_event_for_several_channels_goes_to_each_channels_task_on_its_own() {
             let log = Log::default();
-            let shared = Shared {
-                apps: vec![Arc::new(App::new(
+            let shared = Shared::new(
+                vec![Arc::new(App::new(
                     Settings::new("app", "key", "secret"),
                     Arc::new(Node::new()),
                     log.clone(),
                 ))],
-                shutdown: watch::Sender::new(false),
-                writers: Arc::new(Writers::new(1, 0)),
+                Writers::new(1, 0),
                 log,
-                subscribed: watch::Sender::new(None),
-                node: Arc::new(Node::new()),
-            };
+                Arc::new(Node::new()),
+            );
             let echoes = Echoes::new(shared.node.id());
             let (queue, mut waiting) = mpsc::channel(4);
             let mut workers = Workers {
@@ -1355,14 +1524,12 @@ mod redis {
                 )
                 .relayed(Some(relay)),
             );
-            let shared = Shared {
-                apps: vec![Arc::clone(&app)],
-                shutdown: watch::Sender::new(false),
-                writers: Arc::new(Writers::new(1, 0)),
-                log: Log::default(),
-                subscribed: watch::Sender::new(None),
-                node: Arc::new(Node::new()),
-            };
+            let shared = Shared::new(
+                vec![Arc::clone(&app)],
+                Writers::new(1, 0),
+                Log::default(),
+                Arc::new(Node::new()),
+            );
             let echoes = Echoes::new(shared.node.id());
             // The one task has no room, as when the server has fallen behind...
             let (queue, mut waiting) = mpsc::channel(1);

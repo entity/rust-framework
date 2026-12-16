@@ -174,12 +174,16 @@ impl App {
         // While the server shares its members, Redis says whether the member has left the cluster...
         let shared = member
             && self.sharing().is_some_and(|state| {
-                // A leave the queue has no room for is found when the server sends its channels again...
-                let _ = state.queue(Op::Leave {
-                    app: self.settings.id.clone(),
-                    channel: name.to_owned(),
-                    socket: socket.clone(),
-                });
+                // A server that's stopping removes its members as it leaves the cluster, once their browsers...
+                // have had time to connect to another server. A leave the queue has no room for is found...
+                // when the server sends its channels again...
+                if !state.is_leaving() {
+                    let _ = state.queue(Op::Leave {
+                        app: self.settings.id.clone(),
+                        channel: name.to_owned(),
+                        socket: socket.clone(),
+                    });
+                }
 
                 true
             });
@@ -324,7 +328,6 @@ impl App {
     }
 
     /// How many connections are open on this server.
-    #[cfg(feature = "redis")]
     pub(super) fn open_connections(&self) -> usize {
         self.connections.load(Ordering::Relaxed)
     }

@@ -1,6 +1,7 @@
 //! The server end to end: browsers on real WebSocket connections, and the application through
 //! the signed HTTP API.
 
+mod drain;
 #[cfg(feature = "redis")]
 mod scaling;
 
@@ -22,8 +23,8 @@ use tower::ServiceExt;
 use super::app::App;
 use super::channel::Node;
 use super::connection::{OUTBOX_CAPACITY, WRITE_TIMEOUT, Writers};
-use super::scaling::{Redis, Relay};
-use super::{Log, Shared, TARGET, metrics, router};
+use super::scaling::Redis;
+use super::{Log, Stop, TARGET, metrics};
 use crate::config::reverb::{App as Settings, RateLimit, Reverb};
 use crate::crypt::hmac;
 
@@ -62,8 +63,12 @@ struct Server {
     address: std::net::SocketAddr,
     router: Router,
     log: Log,
-    /// Stops the server's tasks and closes its connections, when it's sent `true`.
+    /// Stops the server's tasks at once when it's sent `true`, as a crash does. Its connections stay open.
     stop: tokio::sync::watch::Sender<bool>,
+    /// Tells the server to stop when it's sent `true`, as `SIGTERM` does.
+    terminate: tokio::sync::watch::Sender<bool>,
+    /// The server, which ends once it has stopped.
+    running: tokio::task::JoinHandle<std::io::Result<()>>,
 }
 
 impl Server {
@@ -73,46 +78,55 @@ impl Server {
 
     /// A server that shares its events with the other servers on `scaling`'s channel.
     async fn scaled(configure: impl FnOnce(&mut Settings), scaling: Option<Redis>) -> Self {
+        Self::stopping_within(Duration::from_secs(4), configure, scaling).await
+    }
+
+    /// A server that takes at most `window` to stop once it's told to.
+    async fn stopping_within(window: Duration, configure: impl FnOnce(&mut Settings), scaling: Option<Redis>) -> Self {
         let mut settings = Settings::new("app", "key", SECRET);
         configure(&mut settings);
         let reverb = Reverb {
-            apps: vec![settings.clone()],
+            apps: vec![settings],
             ..Reverb::default()
         };
         let log = Log::default().measured();
-        let scaling = scaling.map(|redis| {
-            let relay = Relay::new(redis.timeout());
-            (redis, relay)
-        });
-        let relay = scaling.as_ref().map(|(_, (relay, _))| relay.clone());
-        let node = Arc::new(Node::new());
-        let shared = Arc::new(Shared {
-            apps: vec![Arc::new(
-                App::new(settings, Arc::clone(&node), log.clone()).relayed(relay),
-            )],
-            shutdown: tokio::sync::watch::Sender::new(false),
-            writers: Arc::new(Writers::new(1, 0)),
-            log: log.clone(),
-            #[cfg(feature = "redis")]
-            subscribed: tokio::sync::watch::Sender::new(None),
-            #[cfg(feature = "redis")]
-            node,
-        });
-        if let Some((redis, (_, queued))) = scaling {
-            redis.start(&shared, queued);
-        }
-        let stop = shared.shutdown.clone();
-        let router = router(shared, &reverb);
+        let mut server = super::Server::new(&reverb, scaling, log.clone(), Writers::new(1, 0));
+        server.window = window;
+        let stop = server.shared.shutdown.clone();
+        let router = server.router.clone();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        tokio::spawn(axum::serve(listener, router.clone()).into_future());
+        let (terminate, mut terminated) = tokio::sync::watch::channel(false);
+        // A test that drops its server leaves it running, as the tests that came first expect...
+        let signal = async move {
+            if terminated.wait_for(|terminated| *terminated).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        let running = tokio::spawn(server.run(listener, None, None, Stop::on(signal)));
 
         Self {
             address,
             router,
             log,
             stop,
+            terminate,
+            running,
         }
+    }
+
+    /// Tells the server to stop, as `SIGTERM` does.
+    fn terminate(&self) {
+        self.terminate.send_replace(true);
+    }
+
+    /// Waits until the server has stopped, which it has to within `window`.
+    async fn stopped(&mut self, window: Duration) {
+        tokio::time::timeout(window, &mut self.running)
+            .await
+            .expect("the server stops within its window")
+            .unwrap()
+            .unwrap();
     }
 
     async fn connect(&self, key: &str) -> Browser {
@@ -234,6 +248,26 @@ impl Browser {
 
     async fn send(&mut self, message: Value) {
         self.socket.send(WsMessage::text(message.to_string())).await.unwrap();
+    }
+
+    /// The messages up to the error that tells the browser to connect again, which the server sends as it stops,
+    /// after which it closes the connection.
+    async fn drained(&mut self) -> Vec<Value> {
+        let mut received = Vec::new();
+        loop {
+            let message = self.receive().await;
+            if message["event"] == "pusher:error" {
+                assert_eq!(
+                    message["data"],
+                    json!({ "code": 4200, "message": "Server is stopping" })
+                );
+                break;
+            }
+            received.push(message);
+        }
+        self.closed().await;
+
+        received
     }
 
     fn auth(&self, channel: &str, channel_data: Option<&str>) -> String {
@@ -712,7 +746,7 @@ async fn serves_secure_websockets_with_the_configured_certificate() {
             None,
             None,
             Log::default(),
-            std::future::pending(),
+            Stop::on(std::future::pending()),
         )
         .await
     });
@@ -883,6 +917,7 @@ reverb_connections_opened_total 2
 # TYPE reverb_connections_closed_total counter
 reverb_connections_closed_total{reason=\"client\"} 1
 reverb_connections_closed_total{reason=\"stopped\"} 0
+reverb_connections_closed_total{reason=\"drained\"} 0
 reverb_connections_closed_total{reason=\"terminated\"} 0
 reverb_connections_closed_total{reason=\"slow\"} 0
 reverb_connections_closed_total{reason=\"rate_limited\"} 0
@@ -912,6 +947,12 @@ reverb_errors_total{code=\"4301\"} 0
 # HELP reverb_rate_limited_total The messages the server has refused from connections over their rate limit.
 # TYPE reverb_rate_limited_total counter
 reverb_rate_limited_total 0
+# HELP reverb_draining Whether the server is stopping, and telling its connections to connect elsewhere.
+# TYPE reverb_draining gauge
+reverb_draining 0
+# HELP reverb_restart_signals_total The times the server was told to restart.
+# TYPE reverb_restart_signals_total counter
+reverb_restart_signals_total 0
 "
     );
 }
@@ -1082,7 +1123,16 @@ async fn serves_metrics_on_their_own_address_until_the_server_stops() {
             let _ = stopped.await;
         };
 
-        super::serve(listener, &settings, None, Some(metrics), None, Log::default(), stopped).await
+        super::serve(
+            listener,
+            &settings,
+            None,
+            Some(metrics),
+            None,
+            Log::default(),
+            Stop::on(stopped),
+        )
+        .await
     });
     let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}/app/key?protocol=7"))
         .await
@@ -1119,6 +1169,6 @@ async fn serves_metrics_on_their_own_address_until_the_server_stops() {
         (&started["level"], &started["fields"]["address"]),
         (&json!("DEBUG"), &json!(address.to_string()))
     );
-    assert_eq!(lines.logged("Connection closed")[0]["fields"]["reason"], "stopped");
+    assert_eq!(lines.logged("Connection closed")[0]["fields"]["reason"], "drained");
     assert_eq!(lines.logged("Reverb server stopped").len(), 1);
 }

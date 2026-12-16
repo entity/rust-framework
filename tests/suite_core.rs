@@ -40,6 +40,8 @@ mod module_layers;
 mod once_attribute;
 #[cfg(feature = "redis")]
 mod redis;
+#[cfg(feature = "reverb")]
+mod reverb;
 mod testing;
 mod time;
 mod vendor;

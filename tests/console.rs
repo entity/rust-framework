@@ -483,6 +483,7 @@ async fn listings_sort_commands_under_their_first_namespace_and_hide_private_com
         "reports:build",
         "reports:cache:refresh",
         "reverb",
+        "reverb:restart",
         "reverb:start",
         "route",
         "route:list",

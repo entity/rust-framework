@@ -22,6 +22,12 @@
 //! lists. A script removes each connection and publishes the `member_removed` it causes as one
 //! step, so however many servers clean up, each member leaves once.
 //!
+//! A server that stops removes its own connections, deadline, and connection counts the same way,
+//! so the others don't wait for its deadline to pass. It does so once its connections have closed
+//! and their browsers have had a moment to connect to another server, rather than as each
+//! connection closes, so a member who connects again in time never leaves. The heartbeat also reads the latest request
+//! to restart, for a server that wasn't subscribed when the request was published.
+//!
 //! While a server can't reach Redis, or isn't subscribed to the scaling channel, it keeps its own
 //! member lists, cached events, and connection count, as a server that doesn't scale does.
 
@@ -109,6 +115,13 @@ pub(super) struct State {
     sharing: AtomicBool,
     /// Whether Redis may have missed a change, so the server has to send its channels again.
     stale: AtomicBool,
+    /// Whether the server has written its deadline to Redis, so it has a place in the cluster to
+    /// give up when it stops.
+    #[cfg(feature = "redis")]
+    registered: AtomicBool,
+    /// Whether the server is stopping, so it leaves its members in Redis until it leaves the
+    /// cluster. A member who connects to another server meanwhile then never leaves.
+    leaving: AtomicBool,
     tickets: AtomicU64,
     /// Each channel's changes go to one task, which keeps their order.
     queues: Vec<mpsc::Sender<Op>>,
@@ -126,6 +139,9 @@ impl State {
         let state = Self {
             sharing: AtomicBool::new(false),
             stale: AtomicBool::new(false),
+            #[cfg(feature = "redis")]
+            registered: AtomicBool::new(false),
+            leaving: AtomicBool::new(false),
             tickets: AtomicU64::new(1),
             queues,
             #[cfg(feature = "redis")]
@@ -137,6 +153,23 @@ impl State {
 
     pub(super) fn is_sharing(&self) -> bool {
         self.sharing.load(Ordering::Relaxed)
+    }
+
+    /// Whether the server is stopping, and keeps its members in Redis until it leaves the cluster.
+    pub(super) fn is_leaving(&self) -> bool {
+        self.leaving.load(Ordering::Relaxed)
+    }
+
+    /// Has the server keep its members in Redis from now on, until it leaves the cluster.
+    #[cfg(feature = "redis")]
+    pub(super) fn leave(&self) {
+        self.leaving.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the server has a place in the cluster, which it took with its first heartbeat.
+    #[cfg(feature = "redis")]
+    pub(super) fn is_registered(&self) -> bool {
+        self.registered.load(Ordering::Relaxed)
     }
 
     /// A number for a subscriber that waits, which no other subscriber of this server has.
@@ -173,7 +206,7 @@ impl State {
 }
 
 #[cfg(feature = "redis")]
-pub(super) use self::redis::{Store, Timing};
+pub(super) use self::redis::{Store, Timing, restart_key};
 
 #[cfg(feature = "redis")]
 mod redis {
@@ -186,13 +219,14 @@ mod redis {
     use indexmap::IndexMap;
     use serde_json::{Map, Value, json};
     use tokio::sync::mpsc;
+    use tokio::task::JoinHandle;
     use tokio::time::Instant;
 
     use super::{Member, Op, State, Welcome};
     use crate::redis::Connection;
     use crate::reverb::channel::{Channel, Kind, SocketId};
     use crate::reverb::cluster::Answer;
-    use crate::reverb::scaling::Envelope;
+    use crate::reverb::scaling::{Envelope, Restart};
     use crate::reverb::{Log, Shared, TARGET, frame};
 
     /// How many changes a task takes from its queue at a time. It makes the changes of different
@@ -252,7 +286,9 @@ mod redis {
 
     /// Adds a connection to a member's connections, and removes one. The first connection adds the
     /// member to the list, and the last one removes them, which the script publishes for every
-    /// server in the same step. `k` holds the channel's keys:
+    /// server in the same step. `sweep` removes up to `budget` connections of the server `node`
+    /// from the member lists of its `channels`, and returns how many of those channels are left.
+    /// `k` holds the channel's keys:
     ///
     /// - `roster`, a hash of each member's `channel_data` by user ID.
     /// - `users`, a hash of each member's connection count and user ID as JSON, as `2:"7"`.
@@ -299,6 +335,26 @@ local function join(k, env, socket, user, id, data)
     redis.call('HSET', k.roster, user, data)
     announce(env, 'pusher_internal:member_added', data, socket)
   end
+end
+
+local function sweep(channels, node, prefix, pub, budget)
+  while budget > 0 do
+    local ident = redis.call('SRANDMEMBER', channels)
+    if not ident then break end
+    local at = string.find(ident, ':', 1, true)
+    local length = tonumber(string.sub(ident, 1, at - 1))
+    local env = { pub = pub, app = string.sub(ident, at + 1, at + length), channel = string.sub(ident, at + length + 2) }
+    local k = {
+      roster = prefix .. 'presence:roster:' .. ident,
+      users = prefix .. 'presence:users:' .. ident,
+      conns = prefix .. 'presence:node:' .. node .. ':' .. ident,
+    }
+    local sockets = redis.call('HSCAN', k.conns, 0, 'COUNT', budget)[2]
+    for i = 1, #sockets, 2 do leave(k, env, sockets[i]) end
+    budget = budget - #sockets / 2 - 1
+    if redis.call('EXISTS', k.conns) == 0 then redis.call('SREM', channels, ident) end
+  end
+  return redis.call('SCARD', channels)
 end
 "#;
 
@@ -375,9 +431,11 @@ return 1
 
     /// Pushes the server's deadline back and reports its connections. Returns whether the
     /// deadline hadn't passed yet, each application's connections on the other servers that
-    /// haven't stopped, and some of the servers whose deadline has passed.
+    /// haven't stopped, some of the servers whose deadline has passed, and the latest request to
+    /// restart.
     ///
-    /// `KEYS`: the servers' deadlines, then each application's connections by server.
+    /// `KEYS`: the servers' deadlines, the latest request to restart, then each application's
+    /// connections by server.
     /// `ARGV`: the server, how long until its deadline, the keys' lifetime, then the server's
     /// connections to each application.
     const HEARTBEAT: &str = r"
@@ -387,8 +445,8 @@ local deadline = redis.call('ZSCORE', KEYS[1], ARGV[1])
 redis.call('ZADD', KEYS[1], now + ARGV[2], ARGV[1])
 redis.call('PEXPIRE', KEYS[1], ARGV[3])
 local elsewhere = {}
-for i = 2, #KEYS do
-  redis.call('HSET', KEYS[i], ARGV[1], ARGV[i + 2])
+for i = 3, #KEYS do
+  redis.call('HSET', KEYS[i], ARGV[1], ARGV[i + 1])
   redis.call('PEXPIRE', KEYS[i], ARGV[3])
   local total = 0
   local counts = redis.call('HGETALL', KEYS[i])
@@ -406,7 +464,7 @@ for i = 2, #KEYS do
 end
 local alive = 0
 if deadline and tonumber(deadline) > now then alive = 1 end
-return { alive, elsewhere, redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now, 'LIMIT', 0, 16) }
+return { alive, elsewhere, redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now, 'LIMIT', 0, 16), redis.call('GET', KEYS[2]) }
 ";
 
     /// Removes up to `budget` connections of a server whose deadline has passed from the member
@@ -420,26 +478,24 @@ local time = redis.call('TIME')
 local now = time[1] * 1000 + math.floor(time[2] / 1000)
 local deadline = redis.call('ZSCORE', KEYS[1], ARGV[1])
 if not deadline or tonumber(deadline) > now then return -1 end
-local budget = tonumber(ARGV[4])
-while budget > 0 do
-  local ident = redis.call('SRANDMEMBER', KEYS[2])
-  if not ident then break end
-  local at = string.find(ident, ':', 1, true)
-  local length = tonumber(string.sub(ident, 1, at - 1))
-  local env = { pub = ARGV[3], app = string.sub(ident, at + 1, at + length), channel = string.sub(ident, at + length + 2) }
-  local k = {
-    roster = ARGV[2] .. 'presence:roster:' .. ident,
-    users = ARGV[2] .. 'presence:users:' .. ident,
-    conns = ARGV[2] .. 'presence:node:' .. ARGV[1] .. ':' .. ident,
-  }
-  local sockets = redis.call('HSCAN', k.conns, 0, 'COUNT', budget)[2]
-  for i = 1, #sockets, 2 do leave(k, env, sockets[i]) end
-  budget = budget - #sockets / 2 - 1
-  if redis.call('EXISTS', k.conns) == 0 then redis.call('SREM', KEYS[2], ident) end
-end
-local left = redis.call('SCARD', KEYS[2])
+local left = sweep(KEYS[2], ARGV[1], ARGV[2], ARGV[3], tonumber(ARGV[4]))
 if left > 0 then return left end
 if redis.call('ZREM', KEYS[1], ARGV[1]) == 0 then return -1 end
+return 0
+";
+
+    /// Removes up to `budget` connections of this server, which is stopping, from the member
+    /// lists, and then its deadline and its connection counts. Returns how many of its channels
+    /// are left, `0` once the server has left the cluster.
+    ///
+    /// `KEYS`: the servers' deadlines, the server's channels, then each application's connections
+    /// by server.
+    /// `ARGV`: the server, the prefix of every key, the scaling channel, `budget`.
+    const RETIRE: &str = r"
+local left = sweep(KEYS[2], ARGV[1], ARGV[2], ARGV[3], tonumber(ARGV[4]))
+if left > 0 then return left end
+redis.call('ZREM', KEYS[1], ARGV[1])
+for i = 3, #KEYS do redis.call('HDEL', KEYS[i], ARGV[1]) end
 return 0
 ";
 
@@ -469,6 +525,13 @@ return receivers
         elsewhere: Vec<usize>,
         /// Servers whose deadline has passed.
         stopped: Vec<String>,
+        /// The latest request to restart, if Redis still has one.
+        restart: Option<Restart>,
+    }
+
+    /// The key of the latest request to restart the servers on the scaling channel `channel`.
+    pub(in crate::reverb) fn restart_key(channel: &str) -> String {
+        format!("{channel}:restart")
     }
 
     /// The cluster's state in Redis, under keys that start with the scaling channel's name, so
@@ -727,8 +790,9 @@ return receivers
         async fn heartbeat(&self, shared: &Shared) -> crate::Result<Beat> {
             let mut script = self
                 .connection
-                .eval::<(u8, Vec<usize>, Vec<String>)>(HEARTBEAT)
+                .eval::<(u8, Vec<usize>, Vec<String>, Option<String>)>(HEARTBEAT)
                 .key(self.nodes())
+                .key(restart_key(&self.channel))
                 .arg(&self.node)
                 .arg(milliseconds(self.timing.node_ttl))
                 .arg(milliseconds(self.timing.key_ttl));
@@ -737,13 +801,41 @@ return receivers
                     .key(self.key("connections", &app.settings.id))
                     .arg(app.open_connections());
             }
-            let (alive, elsewhere, stopped) = script.await?;
+            let (alive, elsewhere, stopped, restart) = script.await?;
 
             Ok(Beat {
                 lapsed: alive == 0,
                 elsewhere,
                 stopped,
+                restart: restart.and_then(|restart| serde_json::from_str(&restart).ok()),
             })
+        }
+
+        /// Takes this server, which has stopped, out of the cluster: removes its connections
+        /// from the member lists, then its deadline and its connection counts. Returns whether
+        /// it left nothing behind.
+        pub(in crate::reverb) async fn retire(&self, shared: &Shared) -> crate::Result<bool> {
+            for _ in 0..MAX_REAPS {
+                let mut script = self
+                    .connection
+                    .eval::<i64>(&script(RETIRE))
+                    .key(self.nodes())
+                    .key(self.channels(&self.node));
+                for app in &shared.apps {
+                    script = script.key(self.key("connections", &app.settings.id));
+                }
+                let left = script
+                    .arg(&self.node)
+                    .arg(&self.prefix)
+                    .arg(&self.channel)
+                    .arg(REAP_BUDGET)
+                    .await?;
+                if left <= 0 {
+                    return Ok(true);
+                }
+            }
+
+            Ok(false)
         }
 
         /// Removes the members of the stopped server `node`. Returns whether this server was the
@@ -799,6 +891,8 @@ return receivers
                 Op::Leave { app, channel, socket } => {
                     self.change(shared, state, self.leave(&app, &channel, &socket)).await;
                 }
+                // A server that's stopping keeps its members in Redis until it leaves the cluster...
+                Op::Sync { .. } if state.is_leaving() => {}
                 Op::Sync { app, channel } => {
                     // The members as they are now, which the changes still waiting leave as they are...
                     let members = shared.app_by_id(&app).map(|app| app.members_of(&channel));
@@ -843,20 +937,23 @@ return receivers
 
     impl State {
         /// Makes the server's changes in `store`, and keeps the server's place in the cluster,
-        /// until the server stops.
+        /// until the server stops. Returns the tasks that make the changes, and the one that keeps
+        /// the server's place.
         pub(in crate::reverb) fn start(
             self: &Arc<Self>,
             shared: &Arc<Shared>,
             store: Arc<Store>,
             waiting: Vec<mpsc::Receiver<Op>>,
-        ) {
+        ) -> (Vec<JoinHandle<()>>, JoinHandle<()>) {
             shared.log.scaling(|scaling| scaling.sharing(false));
             // The HTTP API reads cached events through the handle every application holds...
             let _ = self.store.set(Arc::clone(&store));
-            for ops in waiting {
-                tokio::spawn(work(Arc::clone(shared), Arc::clone(self), Arc::clone(&store), ops));
-            }
-            tokio::spawn(keep(Arc::clone(shared), Arc::clone(self), store));
+            let workers = waiting
+                .into_iter()
+                .map(|ops| tokio::spawn(work(Arc::clone(shared), Arc::clone(self), Arc::clone(&store), ops)))
+                .collect();
+
+            (workers, tokio::spawn(keep(Arc::clone(shared), Arc::clone(self), store)))
         }
 
         /// Stops sharing, since Redis failed or the server isn't subscribed, until the server has
@@ -889,19 +986,34 @@ return receivers
         }
     }
 
-    /// Makes the changes `ops` in Redis until the server stops, which leaves the ones still
-    /// waiting for the other servers to clean up.
+    /// Makes the changes `ops` in Redis until the server stops, and then the ones that still
+    /// wait. The server's connections have closed by then, so no more changes follow.
     async fn work(shared: Arc<Shared>, state: Arc<State>, store: Arc<Store>, mut ops: mpsc::Receiver<Op>) {
         let mut shutdown = shared.shutdown.subscribe();
         let mut batch = Vec::with_capacity(BATCH);
+        let mut stopping = false;
 
         loop {
-            tokio::select! {
-                biased;
-                _ = shutdown.wait_for(|stopped| *stopped) => return,
-                received = ops.recv_many(&mut batch, BATCH) => if received == 0 {
+            if stopping {
+                while batch.len() < BATCH
+                    && let Ok(op) = ops.try_recv()
+                {
+                    batch.push(op);
+                }
+                if batch.is_empty() {
                     return;
-                },
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.wait_for(|stopped| *stopped) => {
+                        stopping = true;
+                        continue;
+                    }
+                    received = ops.recv_many(&mut batch, BATCH) => if received == 0 {
+                        return;
+                    },
+                }
             }
 
             let mut channels = IndexMap::<(String, String), Vec<Op>>::new();
@@ -925,6 +1037,10 @@ return receivers
     /// Keeps the server's place in the cluster until the server stops: pushes its deadline back,
     /// shares its connection count, sends its channels again when Redis may have missed a change,
     /// and cleans up after the servers that stopped.
+    ///
+    /// It also asks the server to restart when Redis has a request to that the server hasn't seen.
+    /// The request Redis had when the server first read it came before the server started, or
+    /// reached the server over the scaling channel already.
     async fn keep(shared: Arc<Shared>, state: Arc<State>, store: Arc<Store>) {
         let mut shutdown = shared.shutdown.subscribe();
         let mut subscription = shared.subscribed.subscribe();
@@ -932,6 +1048,8 @@ return receivers
         let mut explained = false;
         let mut sharing_since = Instant::now();
         let mut synced = Instant::now();
+        // When the latest request to restart that the server has read was made, `0` when Redis had none...
+        let mut restarted: Option<u64> = None;
 
         loop {
             let subscribed = *subscription.borrow_and_update() == Some(true);
@@ -939,10 +1057,27 @@ return receivers
             if !subscribed {
                 state.lost(&shared.log);
             }
-            let beat = match tokio::time::timeout(PATIENCE, store.heartbeat(&shared)).await {
+            // A server that stops doesn't wait for a heartbeat that Redis is slow to answer...
+            let beat = tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stopped| *stopped) => return,
+                beat = tokio::time::timeout(PATIENCE, store.heartbeat(&shared)) => beat,
+            };
+            let beat = match beat {
                 Ok(beat) => beat,
                 Err(_) => Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()),
             };
+            if let Ok(beat) = &beat {
+                state.registered.store(true, Ordering::Relaxed);
+                match (restarted, beat.restart) {
+                    (None, restart) => restarted = Some(restart.map_or(0, |restart| restart.at)),
+                    (Some(seen), Some(restart)) if restart.at != seen => {
+                        restarted = Some(restart.at);
+                        shared.restart(restart);
+                    }
+                    _ => {}
+                }
+            }
             match beat {
                 Ok(beat) if subscribed => {
                     explained = false;

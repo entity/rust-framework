@@ -32,6 +32,10 @@ pub(super) struct Metrics {
     whispered: AtomicU64,
     /// The errors reported to connections, for each [`PusherError`].
     errors: [AtomicU64; PusherError::ALL.len()],
+    /// Whether the server is stopping, and telling its connections to connect elsewhere.
+    draining: AtomicU64,
+    /// The times the server was told to restart.
+    restarts: AtomicU64,
     pub(super) scaling: Scaling,
 }
 
@@ -62,6 +66,10 @@ pub(super) struct Scaling {
     elsewhere: AtomicU64,
     /// The stopped servers whose presence members this server removed.
     reaped: AtomicU64,
+    /// The messages the server published from its queue as it stopped.
+    flushed: AtomicU64,
+    /// Whether the server took itself out of the cluster as it stopped.
+    deregistered: AtomicU64,
 }
 
 impl Scaling {
@@ -134,6 +142,16 @@ impl Scaling {
     pub(super) fn reaped(&self) {
         self.reaped.fetch_add(1, Ordering::Relaxed);
     }
+
+    /// Counts `messages` the server published from its queue as it stopped.
+    pub(super) fn flushed(&self, messages: usize) {
+        self.flushed.fetch_add(messages as u64, Ordering::Relaxed);
+    }
+
+    /// Records that the server took itself out of the cluster as it stopped.
+    pub(super) fn deregistered(&self) {
+        self.deregistered.store(1, Ordering::Relaxed);
+    }
 }
 
 /// A counter that every connection's task adds to, on a cache line of its own so the CPUs adding
@@ -158,6 +176,16 @@ impl Metrics {
             Activity::Subscribed { .. } | Activity::Unsubscribed { .. } => return,
         };
         counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records that the server is stopping, and telling its connections to connect elsewhere.
+    pub(super) fn draining(&self) {
+        self.draining.store(1, Ordering::Relaxed);
+    }
+
+    /// Counts a request for the server to restart.
+    pub(super) fn restarted(&self) {
+        self.restarts.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Counts a message a browser sent.
@@ -257,6 +285,20 @@ impl Metrics {
             "counter",
             "The messages the server has refused from connections over their rate limit.",
             [(String::new(), load(&self.errors[PusherError::RateLimited as usize]))],
+        );
+        family(
+            &mut text,
+            "reverb_draining",
+            "gauge",
+            "Whether the server is stopping, and telling its connections to connect elsewhere.",
+            [(String::new(), load(&self.draining))],
+        );
+        family(
+            &mut text,
+            "reverb_restart_signals_total",
+            "counter",
+            "The times the server was told to restart.",
+            [(String::new(), load(&self.restarts))],
         );
         if let Some(connected) = *self.scaling.connected.borrow() {
             self.scaling.render(&mut text, connected);
@@ -371,6 +413,20 @@ impl Scaling {
             "The stopped servers whose presence members this server removed.",
             [(String::new(), load(&self.reaped))],
         );
+        family(
+            text,
+            "reverb_scaling_flushed_total",
+            "counter",
+            "The messages the server published from its queue as it stopped.",
+            [(String::new(), load(&self.flushed))],
+        );
+        family(
+            text,
+            "reverb_scaling_deregistered",
+            "gauge",
+            "Whether the server took itself out of the cluster as it stopped.",
+            [(String::new(), load(&self.deregistered))],
+        );
     }
 }
 
@@ -422,7 +478,7 @@ mod tests {
         }
 
         let rendered = metrics.render();
-        for (code, errors) in [(4001, 2), (4004, 2), (4009, 6), (4200, 4), (4201, 2), (4301, 4)] {
+        for (code, errors) in [(4001, 2), (4004, 2), (4009, 6), (4200, 6), (4201, 2), (4301, 4)] {
             let line = format!("reverb_errors_total{{code=\"{code}\"}} {errors}\n");
             assert!(rendered.contains(&line), "{rendered}");
         }

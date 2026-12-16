@@ -2973,6 +2973,7 @@ dependencies = [
  "hex",
  "indexmap",
  "laravel-rust",
+ "laravel-rust-cache",
  "laravel-rust-console",
  "laravel-rust-core",
  "laravel-rust-redis",

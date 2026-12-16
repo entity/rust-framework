@@ -1,11 +1,29 @@
+use std::future::Future;
+use std::pin::Pin;
+use std::time::Duration;
+
+use tracing::Instrument as _;
+
 use crate::console::ConsoleInternals as _;
 
-use super::{Log, serve};
-use crate::console::{Commands, Console, clap, trap_stop};
+use super::scaling::Restart as Request;
+use super::{Log, Stop, TARGET, serve};
+use crate::cache::Repository;
+use crate::config::cache::StoreConfig;
+use crate::console::{Commands, Console, Signal, clap};
 
 pub fn register(commands: &mut Commands) {
-    commands.add::<Start>();
+    commands.add::<Start>().add::<Restart>();
 }
+
+/// The cache key that holds the latest request to restart, for the servers that don't scale. PHP
+/// Reverb uses the same key.
+const RESTART: &str = "laravel:reverb:restart";
+
+/// How often a server that doesn't scale reads the cache for a request to restart.
+const RESTART_POLL: Duration = Duration::from_secs(5);
+
+const KEPT_FOR: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
 
 /// Start the Reverb server.
 #[derive(clap::Parser)]
@@ -78,6 +96,13 @@ impl Start {
         #[cfg(unix)]
         raise_open_file_limit();
         let mut stop = trap_stop(console)?;
+        // The servers of a cluster hear of a restart from each other, and a server on its own reads the cache...
+        let restart: Pin<Box<dyn Future<Output = Request> + Send>> = if scaling.is_some() {
+            Box::pin(std::future::pending())
+        } else {
+            let read = async || crate::cache::get::<Request>(RESTART).await;
+            Box::pin(restarted(read, RESTART_POLL).instrument(crate::foundation::telemetry::untraced()))
+        };
         let address = (settings.host.as_str(), settings.port);
         let listener = tokio::net::TcpListener::bind(address)
             .await
@@ -117,9 +142,13 @@ impl Start {
             ));
         }
 
-        let server = serve(listener, &settings, tls, metrics, scaling, log, async move {
-            let _ = stop.wait_for(|stopped| *stopped).await;
-        });
+        let stop = Stop {
+            signal: async move {
+                let _ = stop.wait_for(|stopped| *stopped).await;
+            },
+            restart,
+        };
+        let server = serve(listener, &settings, tls, metrics, scaling, log, stop);
         let mut server = std::pin::pin!(server);
         loop {
             tokio::select! {
@@ -139,6 +168,118 @@ impl Start {
 
         Ok(0)
     }
+}
+
+/// Traps the signals that stop the server: Ctrl+C and, on Unix, `SIGTERM` and `SIGTSTP`. A
+/// suspended server would keep its connections open without serving them, so the server stops on
+/// Ctrl+Z as well, as PHP Reverb does.
+fn trap_stop(console: &Console) -> std::io::Result<tokio::sync::watch::Receiver<bool>> {
+    let mut signals = vec![Signal::Interrupt];
+    #[cfg(unix)]
+    signals.extend([Signal::Terminate, Signal::Unix(libc::SIGTSTP)]);
+
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    console.trap(signals, move |_| {
+        stop.send_replace(true);
+    })?;
+
+    Ok(stopping)
+}
+
+/// Completes with the first request to restart that `read` returns and the server hasn't seen
+/// before, reading `every` so often. The request it reads first was made before the server
+/// started. A request that can't be read is one the server hasn't seen yet.
+async fn restarted(read: impl AsyncFn() -> crate::Result<Option<Request>>, every: Duration) -> Request {
+    let mut seen: Option<u64> = None;
+    // Whether the outage that's going on has logged why the server can't read the cache...
+    let mut explained = false;
+
+    loop {
+        match read().await {
+            Ok(request) => {
+                explained = false;
+                match (seen, request) {
+                    (None, request) => seen = Some(request.map_or(0, |request| request.at)),
+                    (Some(seen), Some(request)) if request.at != seen => return request,
+                    _ => {}
+                }
+            }
+            Err(error) => {
+                if !std::mem::replace(&mut explained, true) {
+                    crate::foundation::telemetry::logging(&error, || {
+                        tracing::warn!(
+                            target: TARGET,
+                            %error,
+                            "Reverb couldn't read the restart signal from the cache, so it keeps trying"
+                        );
+                    });
+                }
+            }
+        }
+        tokio::time::sleep(every).await;
+    }
+}
+
+/// Restart the Reverb servers.
+#[derive(clap::Parser)]
+#[command(name = "reverb:restart")]
+struct Restart {
+    /// Have each server wait a random time of up to this many seconds first, so they don't all restart at once.
+    #[arg(long, value_name = "SECONDS", default_value_t = 0, value_parser = clap::value_parser!(u64).range(..=3600))]
+    spread: u64,
+}
+
+#[crate::console::command]
+impl Restart {
+    async fn handle(self, console: &mut Console) -> crate::Result<u8> {
+        match &crate::config().reverb.scaling {
+            #[cfg(feature = "redis")]
+            Some(scaling) => {
+                super::scaling::Redis::new(&crate::redis::manager(), &crate::config().redis, scaling)?
+                    .restart(self.spread)
+                    .await?;
+            }
+            #[cfg(not(feature = "redis"))]
+            Some(_) => {
+                console.error("scaling the Reverb server needs the `redis` feature");
+                return Ok(1);
+            }
+            None => {
+                let at = std::time::SystemTime::UNIX_EPOCH
+                    .elapsed()
+                    .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
+                let request = Request {
+                    at,
+                    spread: self.spread,
+                };
+                shared_store(console)?.put(RESTART, request, KEPT_FOR).await?;
+            }
+        }
+
+        console.success("Restart signal sent.");
+        Ok(0)
+    }
+}
+
+/// The default cache store, which carries the restart signal to the servers that don't scale.
+fn shared_store(console: &mut Console) -> crate::Result<Repository> {
+    let cache = &crate::config().cache;
+    match cache.stores.get(&cache.default) {
+        Some(StoreConfig::Discard) => {
+            return Err(crate::error::fail(format!(
+                "the default cache store `{}` keeps nothing, so no server would see this; set `CACHE_STORE` to a \
+                 shared store, such as `database` or `redis`",
+                cache.default
+            )));
+        }
+        Some(StoreConfig::Memory) => console.warn(format!(
+            "Cache store `{}` only reaches this process. Set `CACHE_STORE` to a shared store, such as `database`.",
+            cache.default
+        )),
+        _ => {}
+    }
+
+    crate::cache::manager().default_store()
 }
 
 /// Raises the process's limit on open files as far as the system allows, since every connection
@@ -161,5 +302,49 @@ fn raise_open_file_limit() {
             limit.rlim_cur = most;
             libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn restarts_on_the_first_request_made_since_the_server_started() {
+        let request = |at| Request { at, spread: 0 };
+        let every = Duration::from_secs(5);
+        let watch = async |reads: Vec<crate::Result<Option<Request>>>| {
+            let reads = RefCell::new(VecDeque::from(reads));
+            let started = tokio::time::Instant::now();
+            let read = async || {
+                reads
+                    .borrow_mut()
+                    .pop_front()
+                    .expect("a request before the reads run out")
+            };
+
+            (restarted(read, every).await, started.elapsed())
+        };
+
+        // The request the cache held when the server started isn't for this server, and one that has expired or
+        // can't be read is no request...
+        let unreadable = || Err(crate::error::fail("the cache is down"));
+        let reads = vec![
+            Ok(Some(request(5))),
+            Ok(Some(request(5))),
+            Ok(None),
+            unreadable(),
+            Ok(Some(request(5))),
+            Ok(Some(request(9))),
+        ];
+        assert_eq!(watch(reads).await, (request(9), every * 5));
+
+        // A cache that held none, or that couldn't be read at first, has the server restart on the first one...
+        assert_eq!(watch(vec![Ok(None), Ok(Some(request(3)))]).await, (request(3), every));
+        let reads = vec![unreadable(), Ok(Some(request(3))), Ok(Some(request(4)))];
+        assert_eq!(watch(reads).await, (request(4), every * 2));
     }
 }

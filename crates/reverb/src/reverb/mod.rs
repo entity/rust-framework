@@ -14,6 +14,7 @@ mod channel;
 mod cluster;
 mod commands;
 mod connection;
+mod drain;
 mod frame;
 mod message;
 mod metrics;
@@ -33,18 +34,18 @@ use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
 use axum::serve::ListenerExt as _;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::{Instant, timeout_at};
 
 use self::app::App;
 use self::channel::{Kind, Node, SocketId};
 pub use self::commands::register;
 use self::connection::Writers;
+use self::drain::Drain;
 use self::frame::PusherError;
 use self::metrics::Metrics;
+use self::scaling::{Finished, Restart};
 use crate::config::reverb::Reverb;
-
-/// How long connections may take to close once the server stops.
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 const TARGET: &str = crate::foundation::telemetry::REVERB_TARGET;
 
@@ -54,7 +55,11 @@ const LOG_CAPACITY: usize = 1024;
 /// State that every request and connection shares.
 struct Shared {
     apps: Vec<Arc<App>>,
-    /// Becomes `true` when the server stops, which closes every connection.
+    /// Set once the server begins to stop, which tells each connection when to close. Only
+    /// connections subscribe to it, so it's closed once every connection has closed.
+    drain: watch::Sender<Option<Drain>>,
+    /// Becomes `true` once the server's connections have closed, or have run out of time to,
+    /// which stops the server's tasks.
     shutdown: watch::Sender<bool>,
     /// The turns connections take to write while a broadcast reaches many of them.
     writers: Arc<Writers>,
@@ -65,6 +70,9 @@ struct Shared {
     /// The server's number, which marks the messages it publishes for its cluster.
     #[cfg(feature = "redis")]
     node: Arc<Node>,
+    /// The request to restart that the server's cluster sent it, if it has.
+    #[cfg(feature = "redis")]
+    restart: watch::Sender<Option<Restart>>,
 }
 
 /// The server's [`Writers`]. Connections take turns once nearly every CPU is busy writing, which
@@ -76,6 +84,26 @@ fn writers() -> Writers {
 }
 
 impl Shared {
+    #[cfg_attr(
+        not(feature = "redis"),
+        expect(unused_variables, reason = "only a server that scales marks its messages")
+    )]
+    fn new(apps: Vec<Arc<App>>, writers: Writers, log: Log, node: Arc<Node>) -> Self {
+        Self {
+            apps,
+            drain: watch::Sender::new(None),
+            shutdown: watch::Sender::new(false),
+            writers: Arc::new(writers),
+            log,
+            #[cfg(feature = "redis")]
+            subscribed: watch::Sender::new(None),
+            #[cfg(feature = "redis")]
+            node,
+            #[cfg(feature = "redis")]
+            restart: watch::Sender::new(None),
+        }
+    }
+
     fn app_by_key(&self, key: &str) -> Option<Arc<App>> {
         self.apps.iter().find(|app| app.settings.key == key).cloned()
     }
@@ -83,86 +111,267 @@ impl Shared {
     fn app_by_id(&self, id: &str) -> Option<Arc<App>> {
         self.apps.iter().find(|app| app.settings.id == id).cloned()
     }
+
+    /// How many connections are open, across the server's applications.
+    fn open_connections(&self) -> usize {
+        self.apps.iter().map(|app| app.open_connections()).sum()
+    }
+
+    /// Asks the server to restart, unless it has been asked already.
+    #[cfg(feature = "redis")]
+    fn restart(&self, restart: Restart) {
+        self.restart.send_if_modified(|asked| {
+            let first = asked.is_none();
+            if first {
+                *asked = Some(restart);
+            }
+
+            first
+        });
+    }
+
+    /// Waits until the server's cluster asks it to restart, which a server that doesn't scale is
+    /// never asked.
+    async fn restart_asked(&self) -> Restart {
+        #[cfg(feature = "redis")]
+        if let Ok(asked) = self.restart.subscribe().wait_for(Option::is_some).await
+            && let Some(restart) = *asked
+        {
+            return restart;
+        }
+
+        std::future::pending().await
+    }
+
+    /// Begins to stop the server: tells each connection when to close, within `window`.
+    fn drain(&self, window: Duration) -> Drain {
+        let drain = Drain::new(window, self.open_connections());
+        self.drain.send_replace(Some(drain.clone()));
+        if let Some(metrics) = &self.log.metrics {
+            metrics.draining();
+        }
+        tracing::info!(
+            target: TARGET,
+            connections = drain.connections(),
+            timeout = window.as_secs(),
+            "Reverb is stopping, and telling its connections to connect again"
+        );
+
+        drain
+    }
+}
+
+/// What stops the server.
+struct Stop<S, R> {
+    /// Completes when the server is told to stop.
+    signal: S,
+    /// Completes when the server is told to restart other than by its cluster, which
+    /// [asks](Shared::restart) a server that scales.
+    restart: R,
+}
+
+impl<S> Stop<S, std::future::Pending<Restart>> {
+    /// A server that only `signal` stops.
+    #[cfg_attr(not(test), expect(dead_code, reason = "`reverb:start` also watches the cache"))]
+    fn on(signal: S) -> Self {
+        Self {
+            signal,
+            restart: std::future::pending(),
+        }
+    }
+}
+
+impl<S: Future<Output = ()>, R: Future<Output = Restart>> Stop<S, R> {
+    /// Waits until the server has to stop. A server that's told to restart first waits for as
+    /// long as the request has it wait, unless it's told to stop meanwhile.
+    async fn wait(self, shared: &Shared) {
+        let mut signal = std::pin::pin!(self.signal);
+        let restart = tokio::select! {
+            () = &mut signal => return,
+            restart = self.restart => restart,
+            restart = shared.restart_asked() => restart,
+        };
+
+        let delay = restart.delay();
+        if let Some(metrics) = &shared.log.metrics {
+            metrics.restarted();
+        }
+        tracing::info!(
+            target: TARGET,
+            delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+            "Reverb was told to restart"
+        );
+        tokio::select! {
+            () = &mut signal => {}
+            () = tokio::time::sleep(delay) => {}
+        }
+    }
 }
 
 /// Serves `settings`' applications on `listener`, over TLS when `tls` is set, and the server's
-/// metrics on `metrics`, until `stop` completes, then closes every connection. With `scaling`, the
-/// server shares its events with the other servers of its cluster.
-async fn serve(
+/// metrics on `metrics`, until `stop` says to stop, then [stops](Server::run) within the
+/// settings' shutdown timeout. With `scaling`, the server shares its events with the other servers
+/// of its cluster.
+async fn serve<S, R>(
     listener: TcpListener,
     settings: &Reverb,
     tls: Option<Arc<rustls::ServerConfig>>,
     metrics: Option<TcpListener>,
     scaling: Option<scaling::Redis>,
     log: Log,
-    stop: impl Future<Output = ()> + Send + 'static,
-) -> std::io::Result<()> {
-    let address = listener.local_addr()?;
+    stop: Stop<S, R>,
+) -> std::io::Result<()>
+where
+    S: Future<Output = ()> + Send + 'static,
+    R: Future<Output = Restart> + Send + 'static,
+{
     let log = if metrics.is_some() { log.measured() } else { log };
-    let scaling = scaling.map(|redis| {
-        let relay = scaling::Relay::new(redis.timeout());
-        (redis, relay)
-    });
-    let relay = scaling.as_ref().map(|(_, (relay, _))| relay.clone());
-    let node = Arc::new(Node::new());
-    let shared = Arc::new(Shared {
-        apps: settings
+
+    Server::new(settings, scaling, log, writers())
+        .run(listener, tls, metrics, stop)
+        .await
+}
+
+/// A server that's ready to serve.
+struct Server {
+    shared: Arc<Shared>,
+    router: Router,
+    /// The tasks that share the server's events and state with its cluster, when it scales.
+    cluster: Option<scaling::Running>,
+    /// How long the server may take to stop.
+    window: Duration,
+}
+
+impl Server {
+    fn new(settings: &Reverb, scaling: Option<scaling::Redis>, log: Log, writers: Writers) -> Self {
+        let scaling = scaling.map(|redis| {
+            let relay = scaling::Relay::new(redis.timeout());
+            (redis, relay)
+        });
+        let relay = scaling.as_ref().map(|(_, (relay, _))| relay.clone());
+        let node = Arc::new(Node::new());
+        let apps = settings
             .apps
             .iter()
             .map(|app| Arc::new(App::new(app.clone(), Arc::clone(&node), log.clone()).relayed(relay.clone())))
-            .collect(),
-        shutdown: watch::Sender::new(false),
-        writers: Arc::new(writers()),
-        log,
-        #[cfg(feature = "redis")]
-        subscribed: watch::Sender::new(None),
-        #[cfg(feature = "redis")]
-        node,
-    });
-    if let Some((redis, (_, queued))) = scaling {
-        redis.start(&shared, queued);
-    }
-    let closing = Arc::clone(&shared);
-    let router = router(Arc::clone(&shared), settings);
-    let stopped = async move {
-        stop.await;
-        closing.shutdown.send_replace(true);
-    };
+            .collect();
+        let shared = Arc::new(Shared::new(apps, writers, log, node));
+        let cluster = scaling.map(|(redis, (_, queued))| redis.start(&shared, queued));
 
-    // The metrics are served for as long as the server takes to stop, and never stop it themselves...
-    let metrics = async {
-        if let (Some(listener), Some(metrics)) = (metrics, &shared.log.metrics) {
-            let _ = axum::serve(listener, metrics::router(Arc::clone(metrics))).await;
+        Self {
+            router: router(Arc::clone(&shared), settings),
+            shared,
+            cluster,
+            window: *settings.shutdown_timeout,
         }
-        std::future::pending::<()>().await;
-    };
-    let server = async {
-        match tls {
-            None => {
-                // Send each message as soon as it's written, rather than wait to fill a packet...
-                let listener = listener.tap_io(|stream| {
-                    let _ = stream.set_nodelay(true);
-                });
-                axum::serve(listener, router).with_graceful_shutdown(stopped).await
-            }
-            Some(config) => {
-                let listener = tls::TlsListener::new(listener, config)?;
-                axum::serve(listener, router).with_graceful_shutdown(stopped).await
-            }
-        }
-    };
-
-    tracing::debug!(target: TARGET, %address, "Reverb server started");
-    tokio::select! {
-        served = server => served?,
-        () = metrics => {}
     }
 
-    // Upgraded connections outlive the HTTP server, so wait for them to send their close frames...
-    let _ = tokio::time::timeout(CLOSE_TIMEOUT, shared.shutdown.closed()).await;
-    tracing::debug!(target: TARGET, "Reverb server stopped");
+    /// Serves on `listener` until `stop` says to stop, then stops within the server's window:
+    ///
+    /// 1. The server stops accepting connections and requests, and finishes the requests in
+    ///    progress.
+    /// 2. It tells its connections to connect again, [one after another](Drain), and waits for
+    ///    them to close.
+    /// 3. A server that scales gives the browsers a moment to reach another server, publishes
+    ///    what it still has queued, and takes itself out of its cluster.
+    ///
+    /// The metrics are served until the server has stopped.
+    async fn run<S, R>(
+        self,
+        listener: TcpListener,
+        tls: Option<Arc<rustls::ServerConfig>>,
+        metrics: Option<TcpListener>,
+        stop: Stop<S, R>,
+    ) -> std::io::Result<()>
+    where
+        S: Future<Output = ()> + Send + 'static,
+        R: Future<Output = Restart> + Send + 'static,
+    {
+        let Self {
+            shared,
+            router,
+            cluster,
+            window,
+        } = self;
+        let address = listener.local_addr()?;
+        let (close, closed) = oneshot::channel::<()>();
+        let closed = async move {
+            let _ = closed.await;
+        };
 
-    Ok(())
+        // The metrics are served for as long as the server takes to stop, and never stop it themselves...
+        let metrics = async {
+            if let (Some(listener), Some(metrics)) = (metrics, &shared.log.metrics) {
+                let _ = axum::serve(listener, metrics::router(Arc::clone(metrics))).await;
+            }
+            std::future::pending::<()>().await;
+        };
+        // Once `closed`, the listener closes, and the server finishes the requests in progress...
+        let server = async {
+            match tls {
+                None => {
+                    // Send each message as soon as it's written, rather than wait to fill a packet...
+                    let listener = listener.tap_io(|stream| {
+                        let _ = stream.set_nodelay(true);
+                    });
+                    axum::serve(listener, router).with_graceful_shutdown(closed).await
+                }
+                Some(config) => {
+                    let listener = tls::TlsListener::new(listener, config)?;
+                    axum::serve(listener, router).with_graceful_shutdown(closed).await
+                }
+            }
+        };
+        let serving = async {
+            let mut server = std::pin::pin!(server);
+            tokio::select! {
+                served = &mut server => return served,
+                () = stop.wait(&shared) => {}
+            }
+
+            // A member who connects to another server while this one stops shouldn't leave in between...
+            if let Some(cluster) = &cluster {
+                cluster.leave();
+            }
+            let drain = shared.drain(window);
+            let _ = close.send(());
+            // Upgraded connections outlive the HTTP server, so wait for them to send their close frames...
+            let closing = async { tokio::join!(&mut server, shared.drain.closed()).0 };
+            let served = timeout_at(drain.closed_by(cluster.is_some()), closing).await;
+            let remaining = shared.open_connections();
+            let drained = drain.connections().saturating_sub(remaining);
+            if cluster.is_some() && drained > 0 {
+                let reconnected = (Instant::now() + drain::RECONNECT).min(drain.closed_by(true));
+                tokio::time::sleep_until(reconnected).await;
+            }
+            shared.shutdown.send_replace(true);
+            match cluster {
+                Some(cluster) => {
+                    let Finished { flushed, deregistered } = cluster.finish(&shared, drain.deadline()).await;
+                    tracing::info!(
+                        target: TARGET,
+                        drained,
+                        remaining,
+                        flushed,
+                        deregistered,
+                        "Reverb closed its connections and left its cluster"
+                    );
+                }
+                None => tracing::info!(target: TARGET, drained, remaining, "Reverb closed its connections"),
+            }
+
+            served.unwrap_or(Ok(()))
+        };
+
+        tracing::debug!(target: TARGET, %address, "Reverb server started");
+        tokio::select! {
+            served = serving => served?,
+            () = metrics => {}
+        }
+        tracing::debug!(target: TARGET, "Reverb server stopped");
+
+        Ok(())
+    }
 }
 
 fn router(shared: Arc<Shared>, settings: &Reverb) -> Router {
@@ -261,8 +470,10 @@ impl Log {
 enum Reason {
     /// The browser closed the connection, or its socket failed.
     Client,
-    /// The server stopped.
+    /// The server stopped before the connection had closed.
     Stopped,
+    /// The server was stopping, and told the connection to connect again.
+    Drained,
     /// The application terminated the user's connections.
     Terminated,
     /// The connection wasn't reading its messages, so too many were waiting for it.
@@ -278,9 +489,10 @@ enum Reason {
 }
 
 impl Reason {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Client,
         Self::Stopped,
+        Self::Drained,
         Self::Terminated,
         Self::Slow,
         Self::RateLimited,
@@ -293,6 +505,7 @@ impl Reason {
         match self {
             Self::Client => "client",
             Self::Stopped => "stopped",
+            Self::Drained => "drained",
             Self::Terminated => "terminated",
             Self::Slow => "slow",
             Self::RateLimited => "rate_limited",

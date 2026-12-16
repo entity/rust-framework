@@ -19,10 +19,11 @@ name = "laravel"
 doc = false
 
 [features]
-redis = ["dep:redis", "laravel_redis/redis"]
+redis = ["dep:redis", "laravel_redis/redis", "laravel_cache/redis"]
 
 [dependencies]
 laravel_core.workspace = true
+laravel_cache.workspace = true
 laravel_console.workspace = true
 laravel_redis.workspace = true
 axum = { workspace = true, features = ["ws"] }

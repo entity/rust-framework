@@ -13,6 +13,7 @@ use tokio::sync::{Notify, Semaphore, SemaphorePermit, mpsc, watch};
 use tokio::time::{Instant, sleep_until, timeout};
 
 use super::app::{App, Session};
+use super::drain::Drain;
 use super::frame::{self, Frame, PusherError};
 use super::message::Message;
 use super::{Activity, Log, Reason, Shared};
@@ -189,15 +190,15 @@ struct Connection {
     session: Session,
     liveness: Liveness,
     rate: Option<Window>,
-    /// Becomes `true` when the server stops.
-    shutdown: watch::Receiver<bool>,
+    /// Set when the server begins to stop, which tells the connection when to close.
+    drain: watch::Receiver<Option<Drain>>,
 }
 
 impl Drop for Connection {
     /// A connection the server drops as it stops, before the connection got to close itself,
     /// closed because the server stopped.
     fn drop(&mut self) {
-        if *self.shutdown.borrow() {
+        if self.drain.borrow().is_some() {
             self.session.close(Reason::Stopped);
         }
     }
@@ -205,9 +206,14 @@ impl Drop for Connection {
 
 impl Connection {
     async fn open(socket: WebSocket, app: Arc<App>, origin: Option<&str>, shared: &Shared) {
-        let shutdown = shared.shutdown.subscribe();
+        let drain = shared.drain.subscribe();
         if !allows(&app.settings.allowed_origins, origin) {
             refuse(socket, PusherError::OriginNotAllowed, &app.log).await;
+            return;
+        }
+        // A request that was in progress when the server began to stop...
+        if drain.borrow().is_some() {
+            refuse(socket, PusherError::Stopping, &app.log).await;
             return;
         }
 
@@ -226,7 +232,7 @@ impl Connection {
             liveness: Liveness::new(*app.settings.ping_interval),
             rate: app.settings.rate_limit.clone().map(Window::new),
             session,
-            shutdown,
+            drain,
         };
 
         connection.run(inbox, &closer).await;
@@ -234,17 +240,28 @@ impl Connection {
 
     async fn run(&mut self, mut inbox: mpsc::Receiver<Frame>, closer: &Closer) {
         // Each wait outlives the loop's iterations, so a message doesn't register new ones...
-        let mut shutdown = self.shutdown.clone();
-        let stopped = async move {
-            let _ = shutdown.wait_for(|stopped| *stopped).await;
+        let mut drain = self.drain.clone();
+        let drained = async move {
+            // A server that stops gives each connection a turn to close, so they don't all connect again at once...
+            let turn = match drain.wait_for(Option::is_some).await {
+                Ok(drain) => drain.as_ref().map(Drain::turn),
+                Err(_) => None,
+            };
+            match turn {
+                Some(turn) => sleep_until(turn).await,
+                None => std::future::pending().await,
+            }
         };
         let closed = closer.asked.notified();
         let check = sleep_until(self.liveness.deadline);
-        tokio::pin!(stopped, closed, check);
+        tokio::pin!(drained, closed, check);
 
         let reason = loop {
             tokio::select! {
-                () = &mut stopped => break Reason::Stopped,
+                () = &mut drained => {
+                    self.fail(PusherError::Stopping);
+                    break Reason::Drained;
+                }
                 () = &mut closed => {
                     break if closer.slow.load(Ordering::Relaxed) {
                         Reason::Slow

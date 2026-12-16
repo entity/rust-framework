@@ -13,7 +13,7 @@ use crate::reverb::scaling::Redis;
 use crate::reverb::tests::{Browser, Server};
 
 /// A connection whose server reaches Redis every 50 milliseconds, so the servers of a test hear of each other soon.
-fn prompt(url: &str, channel: &str) -> Redis {
+pub(super) fn prompt(url: &str, channel: &str) -> Redis {
     let mut redis = scaling(url, channel);
     redis.timing.heartbeat = Duration::from_millis(50);
 
@@ -22,7 +22,7 @@ fn prompt(url: &str, channel: &str) -> Redis {
 
 impl Server {
     /// A server that shares its state through `redis`.
-    async fn sharing_through(redis: Redis, configure: impl FnOnce(&mut Settings)) -> Self {
+    pub(super) async fn sharing_through(redis: Redis, configure: impl FnOnce(&mut Settings)) -> Self {
         let server = Self::scaled(configure, Some(redis)).await;
         server.sharing(true).await;
 
@@ -31,7 +31,7 @@ impl Server {
 }
 
 /// The reply to a command, from the Redis server itself.
-async fn stored<T: FromRedisValue>(command: &str, key: &str, arguments: &[&str]) -> T {
+pub(super) async fn stored<T: FromRedisValue>(command: &str, key: &str, arguments: &[&str]) -> T {
     let client = ::redis::Client::open(redis()).unwrap();
     let mut connection = client.get_multiplexed_async_connection().await.unwrap();
 
@@ -45,7 +45,7 @@ async fn stored<T: FromRedisValue>(command: &str, key: &str, arguments: &[&str])
 
 /// Waits until the Redis server replies `expected` to a command, which a task of a server may still be about to
 /// cause.
-async fn stores<T: FromRedisValue + PartialEq + std::fmt::Debug>(
+pub(super) async fn stores<T: FromRedisValue + PartialEq + std::fmt::Debug>(
     command: &str,
     key: &str,
     arguments: &[&str],
@@ -64,12 +64,12 @@ async fn stores<T: FromRedisValue + PartialEq + std::fmt::Debug>(
     }
 }
 
-fn member(id: u64) -> Value {
+pub(super) fn member(id: u64) -> Value {
     json!({ "user_id": id })
 }
 
 /// The member list in the answer to a presence subscription, with its IDs in order.
-fn members(subscribed: &Value) -> Value {
+pub(super) fn members(subscribed: &Value) -> Value {
     assert_eq!(subscribed["event"], "pusher_internal:subscription_succeeded");
     let mut presence = subscribed["data"]["presence"].clone();
     presence["ids"].as_array_mut().unwrap().sort_by_key(|id| id.to_string());
@@ -79,7 +79,7 @@ fn members(subscribed: &Value) -> Value {
 
 impl Browser {
     /// The `(event, data)` of each message up to the event `last`, which the test published to mark this point.
-    async fn until(&mut self, last: &str) -> Vec<(String, Value)> {
+    pub(super) async fn until(&mut self, last: &str) -> Vec<(String, Value)> {
         let mut received = Vec::new();
         loop {
             let message = self.receive().await;
@@ -91,11 +91,11 @@ impl Browser {
     }
 }
 
-fn added(member: Value) -> (String, Value) {
+pub(super) fn added(member: Value) -> (String, Value) {
     ("pusher_internal:member_added".to_owned(), member)
 }
 
-fn removed(id: u64) -> (String, Value) {
+pub(super) fn removed(id: u64) -> (String, Value) {
     ("pusher_internal:member_removed".to_owned(), json!({ "user_id": id }))
 }
 

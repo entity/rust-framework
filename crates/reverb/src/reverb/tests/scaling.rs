@@ -1,5 +1,6 @@
 //! Servers that share their events over Redis, each with its own connections.
 
+mod drain;
 mod state;
 
 use std::collections::BTreeMap;
@@ -697,6 +698,12 @@ reverb_scaling_connections_elsewhere 0
 # HELP reverb_scaling_servers_reaped_total The stopped servers whose presence members this server removed.
 # TYPE reverb_scaling_servers_reaped_total counter
 reverb_scaling_servers_reaped_total 0
+# HELP reverb_scaling_flushed_total The messages the server published from its queue as it stopped.
+# TYPE reverb_scaling_flushed_total counter
+reverb_scaling_flushed_total 0
+# HELP reverb_scaling_deregistered Whether the server took itself out of the cluster as it stopped.
+# TYPE reverb_scaling_deregistered gauge
+reverb_scaling_deregistered 0
 "
         ),
         "{metrics}"
@@ -760,7 +767,16 @@ async fn a_server_that_cant_reach_redis_still_stops_without_waiting() {
         };
         let scaling = Some(scaling("redis://127.0.0.1:1", "reverb"));
 
-        crate::reverb::serve(listener, &settings, None, None, scaling, Log::default(), stopped).await
+        crate::reverb::serve(
+            listener,
+            &settings,
+            None,
+            None,
+            scaling,
+            Log::default(),
+            crate::reverb::Stop::on(stopped),
+        )
+        .await
     });
 
     stop.send(()).unwrap();

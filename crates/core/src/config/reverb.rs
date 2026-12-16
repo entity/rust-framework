@@ -33,6 +33,14 @@ pub struct Reverb {
     /// `REVERB_MAX_REQUEST_SIZE`. A larger request fails with a `413` response.
     #[env("REVERB_MAX_REQUEST_SIZE", default = 10_000)]
     pub max_request_size: usize,
+    /// How long the server may take to stop once it's told to, read from
+    /// `REVERB_SERVER_SHUTDOWN_TIMEOUT` in seconds. The default is 4 seconds. In that time the
+    /// server tells its connections to connect again elsewhere, a few at a time, and a server that
+    /// [scales](Scaling) publishes what it still has queued and leaves its cluster. Keep it under
+    /// the time your platform gives a process to stop, such as Fly.io's 5-second `kill_timeout` or
+    /// Kubernetes' 30-second grace period. `0` closes every connection at once.
+    #[env("REVERB_SERVER_SHUTDOWN_TIMEOUT", seconds, default = 4)]
+    pub shutdown_timeout: ExactDuration,
     /// The certificate to serve `wss://` and `https://` with, read from `REVERB_SERVER_TLS_CERT`
     /// and `REVERB_SERVER_TLS_KEY`. `None`, the default, serves plain `ws://` and `http://`.
     #[env(with = tls_from_env)]
@@ -310,6 +318,7 @@ mod tests {
             ("REVERB_SERVER_HOST", "127.0.0.1"),
             ("REVERB_SERVER_PORT", "9090"),
             ("REVERB_SERVER_PATH", "/ws"),
+            ("REVERB_SERVER_SHUTDOWN_TIMEOUT", "25"),
             ("REVERB_APP_ID", "app-1"),
             ("REVERB_APP_KEY", "key"),
             ("REVERB_APP_SECRET", "secret"),
@@ -328,6 +337,8 @@ mod tests {
             (reverb.host.as_str(), reverb.port, reverb.path.as_str()),
             ("127.0.0.1", 9090, "/ws")
         );
+        assert_eq!(*reverb.shutdown_timeout, Duration::from_secs(25));
+        assert_eq!(*Reverb::default().shutdown_timeout, Duration::from_secs(4));
         assert_eq!(
             (app.id.as_str(), app.key.as_str(), app.secret.as_str()),
             ("app-1", "key", "secret")
