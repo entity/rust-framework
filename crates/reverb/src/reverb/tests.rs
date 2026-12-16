@@ -549,12 +549,13 @@ async fn members_churning_on_a_channel_keep_one_consistent_member_list() {
     const MEMBERS: u64 = 8;
     const ROUNDS: usize = 200;
     let server = Server::start(|_| {}).await;
-    let mut tasks = Vec::new();
-    let barrier = Arc::new(tokio::sync::Barrier::new(usize::try_from(MEMBERS).unwrap()));
+    // Dropping the set stops every member as soon as one of them fails...
+    let mut tasks = tokio::task::JoinSet::new();
+    let (settled, mut settling) = tokio::sync::mpsc::channel::<()>(usize::try_from(MEMBERS).unwrap());
     for user in 0..MEMBERS {
-        let mut browser = server.browser().await;
-        let barrier = Arc::clone(&barrier);
-        tasks.push(tokio::spawn(async move {
+        let browser = server.browser().await;
+        let settled = settled.clone();
+        tasks.spawn(async move {
             let data = json!({ "user_id": user }).to_string();
             let subscribe = json!({
                 "event": "pusher:subscribe",
@@ -564,56 +565,92 @@ async fn members_churning_on_a_channel_keep_one_consistent_member_list() {
                     "channel_data": data,
                 },
             });
+            let id = browser.id;
+            let (mut sending, mut receiving) = browser.socket.split();
             // Empty and refill the channel while the other members do the same...
-            for _ in 0..ROUNDS {
-                browser.send(subscribe.clone()).await;
-                browser
-                    .send(json!({ "event": "pusher:unsubscribe", "data": { "channel": "presence-churn" } }))
-                    .await;
-            }
-            browser.send(subscribe).await;
-
-            // The member list this subscription received, then each join and leave after it, must...
+            let churn = async {
+                let unsubscribe = json!({ "event": "pusher:unsubscribe", "data": { "channel": "presence-churn" } });
+                for _ in 0..ROUNDS {
+                    for message in [&subscribe, &unsubscribe] {
+                        sending.send(WsMessage::text(message.to_string())).await.unwrap();
+                    }
+                }
+                sending.send(WsMessage::text(subscribe.to_string())).await.unwrap();
+            };
+            // The member list the last subscription received, then each join and leave after it, must...
             // add up without a member arriving twice or leaving without having arrived...
-            let mut subscriptions = 0;
-            let mut members: std::collections::BTreeSet<u64> = loop {
-                let message = browser.receive().await;
-                if message["event"] == "pusher_internal:subscription_succeeded" {
-                    subscriptions += 1;
-                    if subscriptions == ROUNDS + 1 {
-                        break message["data"]["presence"]["ids"]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .map(|id| id.as_u64().unwrap())
-                            .collect();
+            let listen = async {
+                let mut subscriptions = 0;
+                let mut members = std::collections::BTreeSet::<u64>::new();
+                loop {
+                    let message = tokio::time::timeout(Duration::from_secs(30), receiving.next())
+                        .await
+                        .expect("a message within thirty seconds")
+                        .expect("an open connection")
+                        .unwrap();
+                    let message: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                    let data: Value = serde_json::from_str(message["data"].as_str().unwrap_or("null")).unwrap();
+                    match message["event"].as_str().unwrap() {
+                        "pusher_internal:subscription_succeeded" => {
+                            subscriptions += 1;
+                            if subscriptions == ROUNDS + 1 {
+                                let ids = data["presence"]["ids"].as_array().unwrap();
+                                members = ids.iter().map(|id| id.as_u64().unwrap()).collect();
+                                settled.send(()).await.unwrap();
+                            }
+                        }
+                        // The application publishes this once every member has subscribed for the last time...
+                        "Settled" => return members,
+                        _ if subscriptions <= ROUNDS => {}
+                        "pusher_internal:member_added" => {
+                            assert!(members.insert(data["user_id"].as_u64().unwrap()), "{message}");
+                        }
+                        "pusher_internal:member_removed" => {
+                            assert!(members.remove(&data["user_id"].as_u64().unwrap()), "{message}");
+                        }
+                        event => panic!("unexpected {event}"),
                     }
                 }
             };
-            barrier.wait().await;
-            while let Ok(Some(Ok(message))) =
-                tokio::time::timeout(Duration::from_millis(500), browser.socket.next()).await
-            {
-                let message: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
-                let data: Value = serde_json::from_str(message["data"].as_str().unwrap_or("null")).unwrap();
-                match message["event"].as_str().unwrap() {
-                    "pusher_internal:member_added" => {
-                        assert!(members.insert(data["user_id"].as_u64().unwrap()), "{message}");
-                    }
-                    "pusher_internal:member_removed" => {
-                        assert!(members.remove(&data["user_id"].as_u64().unwrap()), "{message}");
-                    }
-                    event => panic!("unexpected {event}"),
-                }
-            }
+            let ((), members) = tokio::join!(churn, listen);
             assert_eq!(members, (0..MEMBERS).collect(), "user {user}'s member list");
 
-            browser
-        }));
+            Browser {
+                socket: sending.reunite(receiving).unwrap(),
+                id,
+            }
+        });
     }
+    drop(settled);
+
+    // A member that fails says how many connections the server closed for not reading...
+    let failed = async |failure: String| -> ! {
+        let (_, metrics) = server.metrics().await;
+        let slow = metrics
+            .lines()
+            .find(|line| line.starts_with("reverb_connections_closed_total{reason=\"slow\"}"))
+            .unwrap_or_default()
+            .to_owned();
+
+        panic!("{failure}; {slow}")
+    };
+    for _ in 0..MEMBERS {
+        tokio::select! {
+            Some(()) = settling.recv() => {}
+            Some(ended) = tasks.join_next() => failed(format!("a member ended early: {:?}", ended.err())).await,
+        }
+    }
+    // Every join and leave is queued for every member by now, so this event is the last each of them receives...
+    let (status, _) = server
+        .publish(json!({ "name": "Settled", "channel": "presence-churn", "data": "{}" }))
+        .await;
+    assert_eq!(status, StatusCode::OK);
     let mut browsers = Vec::new();
-    for task in tasks {
-        browsers.push(task.await.unwrap());
+    while let Some(ended) = tasks.join_next().await {
+        match ended {
+            Ok(browser) => browsers.push(browser),
+            Err(failure) => failed(failure.to_string()).await,
+        }
     }
 
     let (_, users) = server
