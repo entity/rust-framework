@@ -23,6 +23,10 @@
 //! the messages to its own connections itself, and recognises the ones that come back from Redis
 //! all the same, before or after, so its connections receive each of them once.
 //!
+//! The servers also keep [state](super::state) together in Redis: the members of presence
+//! channels, whose `member_added` and `member_removed` Redis publishes on the channel itself, the
+//! latest event of cache channels, and how many connections each server holds.
+//!
 //! A message names its application by ID, and never carries the application's secret. A server
 //! ignores a message whose `type` it doesn't know, so a later release may add its own while
 //! servers of this one are still running.
@@ -36,6 +40,7 @@ use tokio::sync::mpsc;
 
 use super::app::App;
 use super::cluster::{Answer, Inquiries, Question, Resolved};
+use super::state::{Op, State};
 use super::{TARGET, frame};
 
 /// How many messages may wait to be published. A server that can't publish for a while delivers
@@ -275,6 +280,8 @@ pub(super) struct Relay {
     inquiries: Arc<Inquiries>,
     /// How long the server waits for the cluster's answers to a question.
     timeout: Duration,
+    /// What the server keeps in Redis with its cluster.
+    pub(super) state: Arc<State>,
 }
 
 /// What waits to be published, for the server's Redis connection to publish.
@@ -287,12 +294,19 @@ pub(super) struct Queued {
     messages: mpsc::Receiver<Envelope>,
     questions: mpsc::Receiver<Asked>,
     inquiries: Arc<Inquiries>,
+    state: Arc<State>,
+    /// The changes to the cluster's state that wait to be made, for each task that makes them.
+    ops: Vec<mpsc::Receiver<Op>>,
 }
 
 #[cfg(test)]
 impl Queued {
     pub(super) fn into_messages(self) -> mpsc::Receiver<Envelope> {
         self.messages
+    }
+
+    pub(super) fn into_ops(self) -> Vec<mpsc::Receiver<Op>> {
+        self.ops
     }
 }
 
@@ -302,11 +316,13 @@ impl Relay {
         let (messages, queued) = mpsc::channel(QUEUE_CAPACITY);
         let (questions, asked) = mpsc::channel(QUESTION_CAPACITY);
         let inquiries = Arc::new(Inquiries::new());
+        let (state, ops) = State::new();
         let relay = Self {
             messages,
             questions,
             inquiries: Arc::clone(&inquiries),
             timeout,
+            state: Arc::clone(&state),
         };
 
         (
@@ -315,6 +331,8 @@ impl Relay {
                 messages: queued,
                 questions: asked,
                 inquiries,
+                state,
+                ops,
             },
         )
     }
@@ -434,6 +452,7 @@ mod redis {
     use crate::redis::{Connection, RedisManager};
     use crate::reverb::app::App;
     use crate::reverb::cluster::Inquiries;
+    use crate::reverb::state::{Store, Timing};
     use crate::reverb::{Shared, TARGET, frame, metrics};
 
     /// How many messages the server publishes in one round trip.
@@ -559,6 +578,8 @@ mod redis {
         channel: String,
         timeout: Duration,
         pub(in crate::reverb) heartbeat: Heartbeat,
+        /// When the server does what keeps the cluster's state in Redis right.
+        pub(in crate::reverb) timing: Timing,
     }
 
     impl Redis {
@@ -593,6 +614,7 @@ mod redis {
                 channel: scaling.channel.clone(),
                 timeout: *scaling.timeout,
                 heartbeat: Heartbeat::default(),
+                timing: Timing::default(),
             })
         }
 
@@ -606,12 +628,20 @@ mod redis {
         pub(in crate::reverb) fn start(self, shared: &Arc<Shared>, queued: Queued) {
             connected(shared, false);
             let echoes = Arc::new(Echoes::new(shared.node.id()));
+            let store = Arc::new(Store::new(
+                self.connection.clone(),
+                &self.channel,
+                shared.node.id(),
+                self.timing,
+            ));
+            queued.state.start(shared, Arc::clone(&store), queued.ops);
             tokio::spawn(publish(
                 Arc::clone(shared),
                 self.connection.clone(),
                 self.channel.clone(),
                 queued.messages,
                 Arc::clone(&echoes),
+                store,
             ));
             tokio::spawn(ask(
                 Arc::clone(shared),
@@ -643,12 +673,16 @@ mod redis {
     /// publish, it wouldn't receive its own messages, so it delivers them to its own connections
     /// only. A publish that fails may have reached Redis, so the server tells `echoes` which
     /// messages it delivered itself, and delivers none that came back already.
+    ///
+    /// An event for a cache channel is also remembered in `store`, in the same transaction as it's
+    /// published, so the event Redis remembers is the last one the servers received.
     async fn publish(
         shared: Arc<Shared>,
         connection: Connection,
         channel: String,
         mut queued: mpsc::Receiver<Envelope>,
         echoes: Arc<Echoes>,
+        store: Arc<Store>,
     ) {
         let mut shutdown = shared.shutdown.subscribe();
         let mut subscription = shared.subscribed.subscribe();
@@ -674,20 +708,25 @@ mod redis {
                 let _ = connection.command::<String>("PING").await;
             }
             let sequences = next..=next + batch.len() as u64 - 1;
-            let published = subscribed
-                && connection
-                    .pipeline::<()>(|pipe| {
-                        for (envelope, sequence) in batch.iter().zip(sequences.clone()) {
-                            let message = Stamped {
-                                envelope,
-                                node,
-                                sequence: Some(sequence),
-                            };
-                            pipe.cmd("PUBLISH").arg(&channel).arg(frame::json(&message)).ignore();
-                        }
-                    })
-                    .await
-                    .is_ok();
+            let mut pipeline = ::redis::pipe();
+            let mut remembers = false;
+            for (envelope, sequence) in batch.iter().zip(sequences.clone()) {
+                let message = Stamped {
+                    envelope,
+                    node,
+                    sequence: Some(sequence),
+                };
+                remembers |= store.remember(&mut pipeline, envelope);
+                pipeline
+                    .cmd("PUBLISH")
+                    .arg(&channel)
+                    .arg(frame::json(&message))
+                    .ignore();
+            }
+            if remembers {
+                pipeline.atomic();
+            }
+            let published = subscribed && pipeline.query_async::<()>(&mut connection.clone()).await.is_ok();
             // A message keeps its sequence number once it may have reached Redis...
             if subscribed {
                 next = sequences.end() + 1;

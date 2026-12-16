@@ -10,6 +10,10 @@
 //! instead. It queues a presence channel's `member_added` and `member_removed` while it holds the
 //! channel's lock, so they keep the order in which the members joined and left, but a new
 //! subscriber may then receive the `member_added` of a member its list already has.
+//!
+//! While the server [shares](super::state) its presence members and cached events with its
+//! cluster, Redis decides who joins and leaves a presence channel, and a new subscriber of a
+//! presence or cache channel waits for what Redis knows of it.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,8 +26,9 @@ use super::cluster::{Answer, Question};
 use super::connection::Outbox;
 use super::frame::{self, Frame, PusherError};
 use super::message::{ClientEvent, Subscription};
-use super::scaling::{Envelope, Malformed, Relay};
+use super::scaling::{Envelope, Malformed, Refused, Relay};
 use super::shards::Shards;
+use super::state::{Op, State, Welcome};
 use super::{Activity, Log, Reason};
 use crate::config::reverb::{App as Settings, ClientEvents};
 use crate::crypt::hmac;
@@ -48,6 +53,8 @@ pub(super) struct App {
     connections: AtomicUsize,
     /// How many connections are subscribed to at least one channel.
     subscribed: AtomicUsize,
+    /// How many connections the other servers of the cluster had open when they last said.
+    elsewhere: AtomicUsize,
     /// Where the application's messages go for every server of a cluster to deliver, rather than
     /// straight to this server's connections. `None` unless the server scales.
     relay: Option<Relay>,
@@ -64,6 +71,7 @@ impl App {
             channels: Shards::new(),
             connections: AtomicUsize::new(0),
             subscribed: AtomicUsize::new(0),
+            elsewhere: AtomicUsize::new(0),
             relay: None,
             log,
         }
@@ -76,16 +84,27 @@ impl App {
         self
     }
 
+    /// The cluster's state, while the server shares it.
+    fn sharing(&self) -> Option<&State> {
+        self.relay
+            .as_ref()
+            .map(|relay| &*relay.state)
+            .filter(|state| state.is_sharing())
+    }
+
     /// Admits a new connection, whose messages go to `outbox`, and queues its
-    /// `pusher:connection_established` message.
+    /// `pusher:connection_established` message. The application's connections on the other
+    /// servers of a cluster count towards its limit, as many as those servers last reported.
     pub(super) fn open(self: &Arc<Self>, outbox: Outbox) -> Result<Session, PusherError> {
         let admitted = match self.settings.max_connections {
-            Some(max) => self
-                .connections
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |open| {
-                    (open < max).then_some(open + 1)
-                })
-                .is_ok(),
+            Some(max) => {
+                let elsewhere = self.elsewhere.load(Ordering::Relaxed);
+                self.connections
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |open| {
+                        (open.saturating_add(elsewhere) < max).then_some(open + 1)
+                    })
+                    .is_ok()
+            }
             None => {
                 self.connections.fetch_add(1, Ordering::Relaxed);
                 true
@@ -150,9 +169,22 @@ impl App {
     /// member's last connection leaves, and forgets the channel once it's empty.
     fn leave(&self, socket: &SocketId, name: &str, channel: &SharedChannel) {
         let mut locked = lock(channel);
+        let member = locked.has_member(socket);
         let left = locked.unsubscribe(socket).flatten();
+        // While the server shares its members, Redis says whether the member has left the cluster...
+        let shared = member
+            && self.sharing().is_some_and(|state| {
+                // A leave the queue has no room for is found when the server sends its channels again...
+                let _ = state.queue(Op::Leave {
+                    app: self.settings.id.clone(),
+                    channel: name.to_owned(),
+                    socket: socket.clone(),
+                });
+
+                true
+            });
         let mut refused = None;
-        if let Some(user_id) = &left {
+        if let Some(user_id) = left.as_ref().filter(|_| !shared) {
             match &self.relay {
                 // Queued before the lock lets the member join again, so the two stay in order...
                 Some(relay) => {
@@ -183,6 +215,117 @@ impl App {
             drop(shard);
             self.log.record(Activity::Removed { channel: name, kind });
         }
+    }
+
+    /// Answers the subscription of `socket`, which just joined `channel`, with what this server
+    /// knows of the channel, and tells the other members when it `joins` as a new one. Returns the
+    /// message that tells them, when the cluster's queue had no room for it.
+    fn welcome(
+        &self,
+        channel: &mut Channel,
+        name: &str,
+        socket: &SocketId,
+        outbox: &Outbox,
+        joins: bool,
+    ) -> Option<Refused> {
+        outbox.send(frame::subscription_succeeded(name, &channel.subscription_data()));
+        if let Some(replay) = channel.replay(name) {
+            outbox.send(replay);
+        }
+        if !joins {
+            return None;
+        }
+
+        let data = channel.data_of(socket)?;
+        match &self.relay {
+            // Queued before the lock lets the member leave again, so the two stay in order...
+            Some(relay) => {
+                let member = Envelope::event(
+                    self,
+                    "pusher_internal:member_added",
+                    &data,
+                    &[name.to_owned()],
+                    Some(socket.as_str()),
+                );
+
+                relay.queue(self, member)
+            }
+            None => {
+                let member = frame::event("pusher_internal:member_added", &data, name);
+                channel.broadcast(&member, Some(socket.as_str()));
+
+                None
+            }
+        }
+    }
+
+    /// Answers the subscription of `socket` that waits under `ticket`: with what the cluster
+    /// knows of the channel, or with what this server knows when the cluster couldn't say. The
+    /// channel's messages since the subscription follow the answer.
+    pub(super) fn settle(&self, name: &str, socket: &SocketId, ticket: u64, welcome: Option<Welcome>) {
+        let Some(channel) = self.channels.lock(name).get(name).cloned() else {
+            return;
+        };
+        let mut locked = lock(&channel);
+        let Some((outbox, mut waiting)) = locked.release(socket, ticket) else {
+            return;
+        };
+        let mut refused = None;
+        match welcome {
+            Some(welcome) => {
+                outbox.send(frame::subscription_succeeded(
+                    name,
+                    welcome.roster.as_deref().unwrap_or("{}"),
+                ));
+                if Channel::is_cache(name) {
+                    let replay = welcome.cached.map_or_else(|| frame::cache_miss(name), Frame::from);
+                    // The cached event may have arrived since as well, behind the events it replaced...
+                    if let Some(at) = waiting.frames.iter().position(|frame| *frame == replay) {
+                        waiting.frames.drain(..=at);
+                    }
+                    outbox.send(replay);
+                }
+            }
+            None => refused = self.welcome(&mut locked, name, socket, &outbox, waiting.joins),
+        }
+        for frame in waiting.frames {
+            outbox.send(frame);
+        }
+        drop(locked);
+        if let Some(refused) = refused {
+            refused.deliver(self);
+        }
+    }
+
+    /// The connections subscribed to the presence channel `name` as members.
+    #[cfg(feature = "redis")]
+    pub(super) fn members_of(&self, name: &str) -> Vec<(SocketId, super::state::Member)> {
+        self.with(name, |channel| channel.connections()).unwrap_or_default()
+    }
+
+    /// The presence channels with subscribers.
+    #[cfg(feature = "redis")]
+    pub(super) fn presence_channels(&self) -> Vec<String> {
+        let mut channels = Vec::new();
+        self.channels.for_each(|name, channel| {
+            if lock(channel).kind == Kind::Presence {
+                channels.push(name.clone());
+            }
+        });
+
+        channels
+    }
+
+    /// How many connections are open on this server.
+    #[cfg(feature = "redis")]
+    pub(super) fn open_connections(&self) -> usize {
+        self.connections.load(Ordering::Relaxed)
+    }
+
+    /// Records how many connections the other servers of the cluster have open.
+    #[cfg(feature = "redis")]
+    pub(super) fn set_elsewhere(&self, connections: usize) {
+        self.elsewhere.store(connections, Ordering::Relaxed);
     }
 
     /// Checks a private or presence subscription's signature, which the application's channel
@@ -378,7 +521,18 @@ impl App {
     /// What the servers of the cluster know together of what `question` asks. `None` unless the
     /// server scales, since it then knows everything itself.
     pub(super) async fn ask(&self, question: Question) -> Option<Answer> {
-        Some(self.relay.as_ref()?.ask(self, question).await)
+        let relay = self.relay.as_ref()?;
+        #[cfg(feature = "redis")]
+        let cached = question.wants_cache();
+        #[cfg_attr(not(feature = "redis"), expect(unused_mut, reason = "only Redis adds to the answer"))]
+        let mut answer = relay.ask(self, question).await;
+        // Every server reads a cache channel's latest event from the same place...
+        #[cfg(feature = "redis")]
+        if cached {
+            relay.state.cached(&self.settings.id, &mut answer).await;
+        }
+
+        Some(answer)
     }
 
     /// Closes every connection subscribed as the user `user_id`, on every server of a cluster.
@@ -411,14 +565,6 @@ pub(super) struct Session {
     channels: HashMap<String, Membership>,
     /// Why the connection closes, which is the browser's doing unless the server says otherwise.
     closing: Option<Reason>,
-}
-
-/// What tells a presence channel's other members that a member joined.
-enum Member {
-    /// A message for this server's connections.
-    Local(Frame),
-    /// A message for every server of a cluster to deliver.
-    Relayed(Envelope),
 }
 
 /// A connection's subscription to a channel, which keeps the channel open.
@@ -488,41 +634,44 @@ impl Session {
             }
         };
 
-        // Encode what the other members receive before taking the channel's lock...
-        let member = (kind == Kind::Presence).then(|| match &self.app.relay {
-            Some(_) => Member::Relayed(Envelope::event(
-                &self.app,
-                "pusher_internal:member_added",
-                &frame::json(&data),
-                std::slice::from_ref(&name),
-                Some(self.id.as_str()),
-            )),
-            None => Member::Local(frame::member_added(&name, &data)),
-        });
         let subscriber = Subscriber::new(self.outbox.clone(), data);
         let user_id = subscriber.user_id().cloned();
-        let mut refused = None;
-        let channel = self.app.enter(&name, |channel| {
-            let joins = channel.subscribe(self.id.clone(), subscriber);
-            self.outbox
-                .send(frame::subscription_succeeded(&name, &channel.subscription_data()));
-            if let Some(replay) = channel.replay(&name) {
-                self.outbox.send(replay);
-            }
-            match member {
-                Some(Member::Local(member)) if joins => {
-                    channel.broadcast(&member, Some(self.id.as_str()));
+        let shared = (kind == Kind::Presence || Channel::is_cache(&name))
+            .then(|| self.app.sharing())
+            .flatten();
+        let channel = match shared {
+            // The cluster knows the channel's members and its latest event, so the answer waits for it...
+            Some(state) => {
+                let ticket = state.ticket();
+                let join = Op::Join {
+                    app: self.app.settings.id.clone(),
+                    channel: name.clone(),
+                    socket: self.id.clone(),
+                    ticket,
+                    member: subscriber.member().filter(|_| kind == Kind::Presence),
+                };
+                let channel = self
+                    .app
+                    .enter(&name, |channel| channel.hold(&self.id, subscriber, ticket));
+                if !state.queue(join) {
+                    self.app.settle(&name, &self.id, ticket, None);
                 }
-                // Queued before the lock lets the member leave again, so the two stay in order...
-                Some(Member::Relayed(member)) if joins => {
-                    refused = self.app.relay.as_ref().and_then(|relay| relay.queue(&self.app, member));
-                }
-                _ => {}
+
+                channel
             }
-        });
-        if let Some(refused) = refused {
-            refused.deliver(&self.app);
-        }
+            None => {
+                let mut refused = None;
+                let channel = self.app.enter(&name, |channel| {
+                    let joins = channel.subscribe(self.id.clone(), subscriber);
+                    refused = self.app.welcome(channel, &name, &self.id, &self.outbox, joins);
+                });
+                if let Some(refused) = refused {
+                    refused.deliver(&self.app);
+                }
+
+                channel
+            }
+        };
 
         if self.channels.is_empty() {
             self.app.subscribed.fetch_add(1, Ordering::Relaxed);
@@ -757,6 +906,132 @@ mod tests {
             drop(joining);
             assert_eq!(membership(), ["pusher_internal:member_removed"]);
         }
+    }
+
+    /// An application that shares its state, a connection to it, and the changes it queues for Redis.
+    fn sharing() -> (
+        Arc<App>,
+        Session,
+        tokio::sync::mpsc::Receiver<Frame>,
+        impl FnMut() -> Vec<Op>,
+    ) {
+        let (relay, queued) = Relay::new(std::time::Duration::ZERO);
+        relay.state.share();
+        let mut queues = queued.into_ops();
+        let app = Arc::new(
+            App::new(
+                Settings::new("app", "key", "secret"),
+                Arc::new(Node::new()),
+                Log::default(),
+            )
+            .relayed(Some(relay)),
+        );
+        let (outbox, mut inbox) = Outbox::new();
+        let session = app.open(outbox).unwrap();
+        inbox.try_recv().unwrap();
+        let queued = move || {
+            queues
+                .iter_mut()
+                .flat_map(|queue| std::iter::from_fn(|| queue.try_recv().ok()))
+                .collect()
+        };
+
+        (app, session, inbox, queued)
+    }
+
+    fn published(name: &str) -> Map<String, Value> {
+        let mut event = Map::new();
+        event.insert("event".into(), name.into());
+        event.insert("data".into(), "{}".into());
+
+        event
+    }
+
+    #[test]
+    fn a_subscriber_that_waits_for_the_cluster_receives_the_channels_events_after_its_answer() {
+        let (app, mut session, mut inbox, mut queued) = sharing();
+        let channels = ["cache-prices".to_owned()];
+        session.subscribe(subscription("cache-prices")).unwrap();
+        let [
+            Op::Join {
+                ticket, member: None, ..
+            },
+        ] = queued()[..]
+        else {
+            panic!("expected the subscription to wait");
+        };
+
+        for name in ["Old", "Priced", "Next"] {
+            app.deliver(&channels, published(name), None).unwrap();
+        }
+        assert!(inbox.try_recv().is_err());
+        // An answer for an earlier subscription of the connection isn't this one's...
+        app.settle("cache-prices", session.id(), ticket + 1, None);
+        assert!(inbox.try_recv().is_err());
+
+        // The cluster's latest event arrived while the subscriber waited, after the event it replaced...
+        let mut priced = published("Priced");
+        priced.insert("channel".into(), "cache-prices".into());
+        let welcome = Welcome {
+            roster: None,
+            cached: Some(frame::json(&priced)),
+        };
+        app.settle("cache-prices", session.id(), ticket, Some(welcome));
+        app.deliver(&channels, published("Last"), None).unwrap();
+
+        let received: Vec<Value> = std::iter::from_fn(|| inbox.try_recv().ok())
+            .map(|frame| serde_json::from_str::<Value>(frame.as_str()).unwrap()["event"].clone())
+            .collect();
+        assert_eq!(
+            received,
+            ["pusher_internal:subscription_succeeded", "Priced", "Next", "Last"]
+        );
+    }
+
+    #[test]
+    fn a_subscriber_the_cluster_cant_answer_is_let_in_with_what_the_server_knows() {
+        let (app, mut session, mut inbox, mut queued) = sharing();
+        let member = r#"{"user_id":7}"#;
+        let signature = hmac::sign(b"secret", [session.id().as_str(), ":presence-cache-room:", member]);
+        session
+            .subscribe(Subscription {
+                channel: "presence-cache-room".to_owned(),
+                auth: Some(format!("key:{signature}")),
+                channel_data: Some(member.to_owned()),
+            })
+            .unwrap();
+        let [
+            Op::Join {
+                ticket,
+                member: Some(_),
+                ..
+            },
+        ] = queued()[..]
+        else {
+            panic!("expected the subscription to wait");
+        };
+        app.deliver(&["presence-cache-room".to_owned()], published("Priced"), None)
+            .unwrap();
+
+        app.settle("presence-cache-room", session.id(), ticket, None);
+
+        let received: Vec<Value> = std::iter::from_fn(|| inbox.try_recv().ok())
+            .map(|frame| serde_json::from_str(frame.as_str()).unwrap())
+            .collect();
+        assert_eq!(received.len(), 3, "{received:?}");
+        assert_eq!(
+            serde_json::from_str::<Value>(received[0]["data"].as_str().unwrap()).unwrap(),
+            json!({ "presence": { "count": 1, "ids": [7], "hash": { "7": {} } } })
+        );
+        // The server remembered the event itself, and the subscriber receives it once more as it arrived...
+        assert_eq!(
+            (&received[1]["event"], &received[2]["event"]),
+            (&json!("Priced"), &json!("Priced"))
+        );
+
+        // The cluster hears that the member's connection left, since it may have heard that it joined...
+        session.unsubscribe("presence-cache-room");
+        assert!(matches!(queued()[..], [Op::Leave { .. }]));
     }
 
     #[test]

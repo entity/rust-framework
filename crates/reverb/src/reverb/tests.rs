@@ -62,6 +62,8 @@ struct Server {
     address: std::net::SocketAddr,
     router: Router,
     log: Log,
+    /// Stops the server's tasks and closes its connections, when it's sent `true`.
+    stop: tokio::sync::watch::Sender<bool>,
 }
 
 impl Server {
@@ -99,12 +101,18 @@ impl Server {
         if let Some((redis, (_, queued))) = scaling {
             redis.start(&shared, queued);
         }
+        let stop = shared.shutdown.clone();
         let router = router(shared, &reverb);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(axum::serve(listener, router.clone()).into_future());
 
-        Self { address, router, log }
+        Self {
+            address,
+            router,
+            log,
+            stop,
+        }
     }
 
     async fn connect(&self, key: &str) -> Browser {

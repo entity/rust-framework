@@ -10,8 +10,9 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 
-use super::connection::Outbox;
+use super::connection::{OUTBOX_CAPACITY, Outbox};
 use super::frame::{self, Frame};
+use super::state::Member;
 
 /// One server's socket IDs, which no other server of its cluster hands out.
 ///
@@ -121,6 +122,19 @@ pub(super) struct Subscriber {
     pub(super) data: Map<String, Value>,
     /// The `user_id` in `data`, as [`user_key`] compares it.
     user: Option<String>,
+    /// What the subscriber waits for, while the server asks its cluster about the channel.
+    waiting: Option<Waiting>,
+}
+
+/// A subscription whose answer waits for what the cluster knows of the channel.
+#[derive(Debug)]
+pub(super) struct Waiting {
+    /// The number that tells this wait from the connection's earlier ones.
+    ticket: u64,
+    /// Whether the subscriber joined this server's channel as a new member.
+    pub(super) joins: bool,
+    /// The channel's messages since, which follow the subscription's answer.
+    pub(super) frames: Vec<Frame>,
 }
 
 impl Subscriber {
@@ -129,10 +143,31 @@ impl Subscriber {
             outbox,
             data,
             user: None,
+            waiting: None,
         };
         subscriber.user = subscriber.user_id().map(user_key);
 
         subscriber
+    }
+
+    /// The subscriber as a presence channel's member list keeps them. `None` without a user ID.
+    pub(super) fn member(&self) -> Option<Member> {
+        Some(Member {
+            user: self.user.clone()?,
+            id: frame::json(self.user_id()?),
+            data: frame::json(&self.data),
+        })
+    }
+
+    /// Queues `frame` for the subscriber, behind its subscription's answer. A subscriber that
+    /// waits for the answer while more messages arrive than a connection may have waiting isn't
+    /// let in any more than a connection that doesn't read is.
+    fn send(&mut self, frame: Frame) {
+        match &mut self.waiting {
+            None => self.outbox.send(frame),
+            Some(waiting) if waiting.frames.len() < OUTBOX_CAPACITY => waiting.frames.push(frame),
+            Some(_) => self.outbox.overflow(),
+        }
     }
 
     pub(super) fn user_id(&self) -> Option<&Value> {
@@ -164,19 +199,9 @@ pub(super) struct Channel {
 
 impl Channel {
     pub(super) fn new(name: &str) -> Self {
-        let (kind, cache) = if name.starts_with("private-cache-") {
-            (Kind::Private, true)
-        } else if name.starts_with("presence-cache-") {
-            (Kind::Presence, true)
-        } else if name.starts_with("cache") {
-            (Kind::Public, true)
-        } else {
-            (Self::kind_of(name), false)
-        };
-
         Self {
-            kind,
-            cache: if cache { Cache::Empty } else { Cache::Off },
+            kind: Self::kind_of(name),
+            cache: if Self::is_cache(name) { Cache::Empty } else { Cache::Off },
             subscribers: IndexMap::new(),
             members: IndexMap::new(),
             anonymous: 0,
@@ -191,6 +216,11 @@ impl Channel {
         } else {
             Kind::Public
         }
+    }
+
+    /// Whether the channel called `name` replays its latest event to new subscribers.
+    pub(super) fn is_cache(name: &str) -> bool {
+        name.starts_with("private-cache-") || name.starts_with("presence-cache-") || name.starts_with("cache")
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -218,6 +248,51 @@ impl Channel {
         joins
     }
 
+    /// Adds `socket`'s subscription as [`subscribe`](Self::subscribe) does, and holds the
+    /// channel's messages back for it until it's [released](Self::release) under `ticket`.
+    pub(super) fn hold(&mut self, socket: &SocketId, mut subscriber: Subscriber, ticket: u64) {
+        subscriber.waiting = Some(Waiting {
+            ticket,
+            joins: false,
+            frames: Vec::new(),
+        });
+        let joins = self.subscribe(socket.clone(), subscriber);
+        if let Some(waiting) = self.subscribers.get_mut(socket).and_then(|held| held.waiting.as_mut()) {
+            waiting.joins = joins;
+        }
+    }
+
+    /// Stops holding messages back for `socket`'s subscription, and returns where its messages
+    /// go and what it waited with. `None` unless the subscription still waits under `ticket`.
+    pub(super) fn release(&mut self, socket: &SocketId, ticket: u64) -> Option<(Outbox, Waiting)> {
+        let subscriber = self.subscribers.get_mut(socket)?;
+        let waiting = subscriber.waiting.take_if(|waiting| waiting.ticket == ticket)?;
+
+        Some((subscriber.outbox.clone(), waiting))
+    }
+
+    /// Whether `socket` is subscribed as a presence member.
+    pub(super) fn has_member(&self, socket: &SocketId) -> bool {
+        self.kind == Kind::Presence && self.subscribers.get(socket).is_some_and(|held| held.user.is_some())
+    }
+
+    /// Each connection that's subscribed as a presence member.
+    #[cfg_attr(
+        not(feature = "redis"),
+        expect(dead_code, reason = "only a Redis connection keeps the cluster's member list")
+    )]
+    pub(super) fn connections(&self) -> Vec<(SocketId, Member)> {
+        self.subscribers
+            .iter()
+            .filter_map(|(socket, subscriber)| Some((socket.clone(), subscriber.member()?)))
+            .collect()
+    }
+
+    /// The `channel_data` of `socket`'s subscription, as JSON.
+    pub(super) fn data_of(&self, socket: &SocketId) -> Option<String> {
+        Some(frame::json(&self.subscribers.get(socket)?.data))
+    }
+
     /// Removes `socket`'s subscription. Returns the subscriber's user ID when it was a presence
     /// member's last connection, so the member has left.
     pub(super) fn unsubscribe(&mut self, socket: &SocketId) -> Option<Option<Value>> {
@@ -241,11 +316,11 @@ impl Channel {
     }
 
     /// Queues `frame` for each subscriber other than `except`, and returns how many it reached.
-    pub(super) fn broadcast(&self, frame: &Frame, except: Option<&str>) -> usize {
+    pub(super) fn broadcast(&mut self, frame: &Frame, except: Option<&str>) -> usize {
         let skipped = except.and_then(|socket| self.subscribers.get_index_of(socket));
-        for (index, subscriber) in self.subscribers.values().enumerate() {
+        for (index, subscriber) in self.subscribers.values_mut().enumerate() {
             if Some(index) != skipped {
-                subscriber.outbox.send(frame.clone());
+                subscriber.send(frame.clone());
             }
         }
 
@@ -418,9 +493,8 @@ pub(super) struct Details {
 
 impl Details {
     /// Adds what another server knows of the channel. A user who is a member on both servers is
-    /// one member. The cached event is the first server's that has one: the servers with
-    /// subscribers usually remember the same event, and when they don't, no server knows which
-    /// event is the latest, since each keeps its own and none is dated.
+    /// one member. The cached event is the first server's that has one, which only stands while
+    /// the servers can't read the event the cluster [shares](super::state).
     #[cfg_attr(
         not(any(feature = "redis", test)),
         expect(dead_code, reason = "only a server with a Redis connection hears the others")
@@ -439,6 +513,12 @@ impl Details {
 
     pub(super) fn user_ids(&self) -> &[Value] {
         &self.users
+    }
+
+    /// Sets the cached event to the one the cluster shares.
+    #[cfg(feature = "redis")]
+    pub(super) fn remember(&mut self, event: Option<Value>) {
+        self.cache = event;
     }
 
     /// The details of the channel `name` that `info` asks for, as [`Channel::info`] reports them
@@ -487,7 +567,7 @@ impl Info {
         Self(asked.iter().flat_map(|info| info.0.iter().cloned()).collect())
     }
 
-    fn wants(&self, attribute: &str) -> bool {
+    pub(super) fn wants(&self, attribute: &str) -> bool {
         self.0.iter().any(|wanted| wanted == attribute)
     }
 }

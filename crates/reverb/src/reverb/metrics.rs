@@ -53,6 +53,15 @@ pub(super) struct Scaling {
     partial: AtomicU64,
     /// Whether the server is subscribed to the scaling channel. `None` when scaling is off.
     pub(super) connected: watch::Sender<Option<bool>>,
+    /// Whether the server shares its presence members, cached events, and connection count with
+    /// its cluster. `None` when scaling is off.
+    pub(super) sharing: watch::Sender<Option<bool>>,
+    /// The times the server stopped sharing and kept its own state.
+    fallbacks: AtomicU64,
+    /// The connections the other servers of the cluster had open when they last said.
+    elsewhere: AtomicU64,
+    /// The stopped servers whose presence members this server removed.
+    reaped: AtomicU64,
 }
 
 impl Scaling {
@@ -108,6 +117,22 @@ impl Scaling {
 
     pub(super) fn connected(&self, connected: bool) {
         self.connected.send_replace(Some(connected));
+    }
+
+    /// Records whether the server shares its state, and counts each time it stops.
+    pub(super) fn sharing(&self, sharing: bool) {
+        if self.sharing.send_replace(Some(sharing)) == Some(true) && !sharing {
+            self.fallbacks.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn elsewhere(&self, connections: usize) {
+        self.elsewhere.store(connections as u64, Ordering::Relaxed);
+    }
+
+    /// Counts a stopped server whose presence members this server removed.
+    pub(super) fn reaped(&self) {
+        self.reaped.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -317,6 +342,34 @@ impl Scaling {
             "counter",
             "The questions answered without every server of the cluster.",
             [(String::new(), load(&self.partial))],
+        );
+        family(
+            text,
+            "reverb_scaling_state_shared",
+            "gauge",
+            "Whether the server shares its presence members, cache channels, and connection count with the cluster.",
+            [(String::new(), u64::from(*self.sharing.borrow() == Some(true)))],
+        );
+        family(
+            text,
+            "reverb_scaling_state_fallbacks_total",
+            "counter",
+            "The times the server stopped sharing its state with the cluster and kept its own.",
+            [(String::new(), load(&self.fallbacks))],
+        );
+        family(
+            text,
+            "reverb_scaling_connections_elsewhere",
+            "gauge",
+            "The connections the other servers of the cluster had open when they last reported them.",
+            [(String::new(), load(&self.elsewhere))],
+        );
+        family(
+            text,
+            "reverb_scaling_servers_reaped_total",
+            "counter",
+            "The stopped servers whose presence members this server removed.",
+            [(String::new(), load(&self.reaped))],
         );
     }
 }

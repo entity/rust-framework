@@ -5,7 +5,8 @@
 //! `/app/{key}`, and applications publish events through the signed HTTP API under
 //! `/apps/{id}`, as they do with any Reverb server. Several servers may share their events
 //! over Redis, so an event reaches the connections of each of them, and the HTTP API describes
-//! the channels and connections of all of them.
+//! the channels and connections of all of them. They then keep their presence members, cached
+//! events, and connection counts together in Redis too.
 
 mod api;
 mod app;
@@ -18,6 +19,7 @@ mod message;
 mod metrics;
 mod scaling;
 mod shards;
+mod state;
 #[cfg(test)]
 mod tests;
 mod tls;

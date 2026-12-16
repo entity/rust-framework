@@ -1,5 +1,7 @@
 //! Servers that share their events over Redis, each with its own connections.
 
+mod state;
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -60,9 +62,22 @@ impl Server {
     /// A server that's subscribed to `channel` on the Redis server at `url`.
     async fn node(url: &str, channel: &str) -> Self {
         let server = Self::scaled(|_| {}, Some(scaling(url, channel))).await;
-        server.subscribed(true).await;
+        server.sharing(true).await;
 
         server
+    }
+
+    /// Waits until the server shares its state with the cluster, which it does once it's subscribed and has
+    /// reached Redis, or until it doesn't.
+    async fn sharing(&self, sharing: bool) {
+        let mut shared = self.log.metrics.as_ref().unwrap().scaling.sharing.subscribe();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            shared.wait_for(|shared| *shared == Some(sharing)),
+        )
+        .await
+        .expect("the server starts or stops sharing within five seconds")
+        .unwrap();
     }
 
     /// Waits until the server is subscribed to its scaling channel, or until it isn't.
@@ -669,6 +684,18 @@ reverb_scaling_questions_total 0
 # HELP reverb_scaling_partial_answers_total The questions answered without every server of the cluster.
 # TYPE reverb_scaling_partial_answers_total counter
 reverb_scaling_partial_answers_total 0
+# HELP reverb_scaling_state_shared Whether the server shares its presence members, cache channels, and connection count with the cluster.
+# TYPE reverb_scaling_state_shared gauge
+reverb_scaling_state_shared 1
+# HELP reverb_scaling_state_fallbacks_total The times the server stopped sharing its state with the cluster and kept its own.
+# TYPE reverb_scaling_state_fallbacks_total counter
+reverb_scaling_state_fallbacks_total 0
+# HELP reverb_scaling_connections_elsewhere The connections the other servers of the cluster had open when they last reported them.
+# TYPE reverb_scaling_connections_elsewhere gauge
+reverb_scaling_connections_elsewhere 0
+# HELP reverb_scaling_servers_reaped_total The stopped servers whose presence members this server removed.
+# TYPE reverb_scaling_servers_reaped_total counter
+reverb_scaling_servers_reaped_total 0
 "
         ),
         "{metrics}"
@@ -944,7 +971,7 @@ async fn the_http_api_reports_the_connections_and_channels_of_every_server() {
         );
     }
 
-    // Publishing reports the channels of every server too, and a cache channel's event from the server that has it...
+    // Publishing reports the channels of every server too, and a cache channel's event as Redis remembers it...
     let mut priced = event("Priced", "cache-prices");
     priced["info"] = json!("subscription_count");
     assert_eq!(
@@ -1048,9 +1075,9 @@ async fn asks_in_plain_json_and_reports_what_arrived_when_a_subscriber_never_ans
                 "orders": { "subscriptions": 1 },
                 "presence-room": { "subscriptions": 1, "users": [1] },
             } },
-            // The answer follows the `member_added` of the server's presence member...
+            // Redis published the `member_added` of the server's presence member, so the answer is the server's first...
             "node": node(&_far[0]),
-            "sequence": 2,
+            "sequence": 1,
         })
     );
 

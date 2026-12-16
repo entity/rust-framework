@@ -102,8 +102,9 @@ fn scaling_from_env(env: &Env) -> Option<Scaling> {
 }
 
 /// How the Reverb servers of a cluster share events: each server publishes its events on one Redis
-/// channel, and delivers the events it receives there to its own connections. Scaling needs the
-/// `redis` feature.
+/// channel, and delivers the events it receives there to its own connections. The servers also
+/// keep their presence members, the latest event of each cache channel, and their connection
+/// counts in Redis. Scaling needs the `redis` feature.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Scaling {
     /// The name of the [Redis connection](super::redis) to publish and subscribe on, read from
@@ -111,7 +112,8 @@ pub struct Scaling {
     /// so it can't be used.
     pub connection: String,
     /// The Redis channel the servers share, read from `REVERB_SCALING_CHANNEL`. The default is
-    /// `reverb`. Servers that share a channel must serve the same applications.
+    /// `reverb`. Servers that share a channel must serve the same applications. The keys the
+    /// servers keep in Redis start with this name.
     pub channel: String,
     /// How long a server waits for the others to answer what the HTTP API asks about the cluster's
     /// channels and connections, read from `REVERB_SCALING_TIMEOUT` in seconds. The default is 2
@@ -151,7 +153,8 @@ pub struct App {
     /// The largest message a browser may send, in bytes. The default is 10,000.
     pub max_message_size: usize,
     /// How many connections the application may hold open at once. `None`, the default, sets no
-    /// limit.
+    /// limit. Servers that [scale](Scaling) count the connections of all of them, as each last
+    /// reported them.
     pub max_connections: Option<usize>,
     /// How many channels one connection may subscribe to. The default is 1,000.
     pub max_channels_per_connection: usize,

@@ -146,7 +146,7 @@ Reverb checks that idle connections are still alive and caps message sizes and s
 | `REVERB_APP_PING_INTERVAL` | `60` | Seconds a connection may stay silent before Reverb pings it. If the connection stays silent for that long again, Reverb closes it. |
 | `REVERB_APP_ACTIVITY_TIMEOUT` | `30` | Seconds browsers wait without hearing from Reverb before sending a ping. |
 | `REVERB_APP_MAX_MESSAGE_SIZE` | `10000` | Largest WebSocket message a browser may send, in bytes. |
-| `REVERB_APP_MAX_CONNECTIONS` | No limit | Maximum simultaneous open WebSocket connections for the application. |
+| `REVERB_APP_MAX_CONNECTIONS` | No limit | Maximum simultaneous open WebSocket connections for the application. With [scaling](#shared-state) on, the limit covers the application's connections on all servers. |
 | `REVERB_APP_MAX_CHANNELS_PER_CONNECTION` | `1000` | Maximum channels a single browser connection may subscribe to at once. |
 
 <a name="client-events"></a>
@@ -215,27 +215,72 @@ Reverb publishes and subscribes on one Redis channel, using one of your applicat
 | `REVERB_SCALING_CHANNEL` | `reverb` | The Redis channel the servers share. |
 | `REVERB_SCALING_TIMEOUT` | `2` | How many seconds a server waits for the others to answer what the [HTTP API](#cluster-wide-http-api) asks about the cluster. |
 
-Every server of a cluster needs the same Redis server, the same scaling channel, and the same applications, since a server ignores the events of an application it doesn't serve. Give each cluster that shares a Redis server its own `REVERB_SCALING_CHANNEL`. The connection must reach a single Redis or Valkey server, because a Redis Cluster connection can't subscribe. Reverb stores nothing in Redis, so it works with any database and any eviction policy.
+Every server of a cluster needs the same Redis server, the same scaling channel, and the same applications, since a server ignores the events of an application it doesn't serve. Give each cluster that shares a Redis server its own `REVERB_SCALING_CHANNEL`. The connection must reach a single Redis or Valkey server, because a Redis Cluster connection can't subscribe. Reverb also keeps the [state the servers share](#shared-state) on that connection, in its database, under keys that start with the scaling channel's name.
 
 With scaling on, the servers share:
 
 - Events your application publishes, through any server's HTTP API, including the `socket_id` that keeps an event from its sender.
 - [Client events](#client-events), such as whispers.
-- The `member_added` and `member_removed` messages of presence channels.
 - Requests to terminate a user's connections, which close that user's connections on every server.
 - What the [HTTP API](#cluster-wide-http-api) reports about channels and connections, which any server answers for the whole cluster.
+- The [members of presence channels](#shared-state), so a new subscriber receives the members on every server, and a user who is connected to several servers joins and leaves once.
+- The [latest event of each cache channel](#cache-channels-across-servers), which a new subscriber receives whichever server it connects to.
+- The `REVERB_APP_MAX_CONNECTIONS` [limit](#the-connection-limit-across-servers), which counts the application's connections on all servers.
 
-Each server still keeps the following to itself, so these describe one server rather than the cluster:
+The events that one server publishes on a channel arrive in the order it published them, on every server. Events on different channels, and events published through different servers, arrive in no particular order. A presence channel's `member_added` and `member_removed` messages arrive on every server in the order the members joined and left, whichever servers they're connected to.
 
-- The member list a presence channel sends a new subscriber, which lists only the members connected to the same server. A user who is connected to two servers joins and leaves once for each of them.
-- The latest event of a cache channel, which a server remembers only while it has subscribers on that channel.
-- The `REVERB_APP_MAX_CONNECTIONS` limit, which each server applies to its own connections.
-
-The events that one server publishes on a channel arrive in the order it published them, on every server. That includes a presence channel's `member_added` and `member_removed` messages, so a user who closes one tab while opening another on the same server is never reported gone. Events on different channels, and events published through different servers, arrive in no particular order.
-
-A server queues what it publishes, and publishes the queue in the background. When the queue is full, or a publish fails, the events concerned go straight to that server's own connections, where they can arrive ahead of events that are still waiting in the queue. A server that stops doesn't publish what's still in its queue, so the other servers miss those events and the `member_removed` messages of the connections it closes.
+A server queues what it publishes, and publishes the queue in the background. When the queue is full, or a publish fails, the events concerned go straight to that server's own connections, where they can arrive ahead of events that are still waiting in the queue. A server that stops doesn't publish what's still in its queue, so the other servers miss those events.
 
 Every server gives its connections socket IDs that start with a random 64-bit number the server picks when it starts, such as `11400714819323198485.42`. Two servers of a cluster therefore don't hand out the same socket ID, and the `socket_id` that keeps an event from its sender skips that one connection whichever server it's on. The servers don't need Redis to agree on these numbers.
+
+<a name="shared-state"></a>
+#### Shared state
+
+With scaling on, Redis holds one member list for each presence channel. When a connection subscribes or leaves, its server runs a Lua script that updates the list and publishes `member_added` or `member_removed` on the scaling channel in the same step. As a result:
+
+- A user's first connection anywhere in the cluster adds them, and their last one removes them. Opening a second tab that lands on another server causes neither message.
+- The member list in `pusher_internal:subscription_succeeded` comes from Redis, and includes the members on every server. A channel with more than 10,000 members lists 10,000 of them and reports the full `count`.
+- Every server hears of the members who join and leave in the order Redis recorded them.
+
+A new subscriber of a presence or cache channel waits for Redis before it receives `subscription_succeeded`, which normally takes a millisecond or two. Its server holds back the channel's messages in the meantime and sends them right after, so the subscriber misses nothing. It may hear of a change that its member list already reflects: a `member_added` for a member who is already in the list, or a `member_removed` for one who isn't. Pusher clients such as `pusher-js` keep the right members and count in both cases, but `pusher-js` fires `pusher:member_added` a second time for the member, so Echo's `joining` callback can run for a member who was also passed to `here`.
+
+Each server writes a deadline to Redis every five seconds, 15 seconds ahead. A server whose deadline has passed has crashed or lost its network, and the surviving servers remove its connections from the member lists. The script that removes a connection also publishes the `member_removed` it causes, so each member of the lost server leaves once however many servers clean up, and a member who is still connected to another server doesn't leave at all. Expect those members to leave within about 20 seconds of their server going away. A server you stop with `SIGTERM` is cleaned up the same way, so users who reconnect to another server within that time never leave their presence channels.
+
+If a server's deadline passes while it still runs, for example because it couldn't reach Redis for a while, the others remove its members as well. The server notices with its next heartbeat and adds its members again, which the cluster hears as `member_added`.
+
+Reverb stores the following keys, where `reverb` is your `REVERB_SCALING_CHANNEL`, `{app}` is the application's ID preceded by its length, as in `6:my-app`, and `{server}` is the number that starts the server's socket IDs:
+
+| Key | Type | Holds | Expires |
+| --- | --- | --- | --- |
+| `reverb:presence:roster:{app}:{channel}` | Hash | Each member's `channel_data`, by user ID. | With its last member, or after an hour without a server. |
+| `reverb:presence:users:{app}:{channel}` | Hash | Each member's connection count and user ID. | As above. |
+| `reverb:presence:node:{server}:{app}:{channel}` | Hash | The user ID of each of one server's connections to the channel, by socket ID. | With the server's last member, when the server is cleaned up, or after an hour. |
+| `reverb:node:{server}:presence` | Set | The presence channels a server has members on. | As above. |
+| `reverb:nodes` | Sorted set | Each server's deadline. | An hour after the last heartbeat. |
+| `reverb:connections:{app}` | Hash | Each server's open connections to the application. | An hour after the last heartbeat. |
+| `reverb:cache:{app}:{channel}` | String | A cache channel's latest event. | 30 minutes after the event. |
+
+Every ten minutes, and whenever it may have missed a change, each server sends Redis the members of its presence channels again. That keeps the keys of the channels in use from expiring, and repairs a list that lost a change. Nothing is left behind for good: a cluster that's shut down leaves keys that expire within the hour.
+
+Size your Redis server for one small hash field per presence connection, each presence member's `channel_data` once per channel, and the latest event of each cache channel. Use a server that doesn't evict keys, such as one with the `noeviction` policy, and turn persistence on if your Redis server may restart. If Redis loses these keys, the servers write their members again within ten minutes, and every subscriber then receives a `member_added` for members it already knows.
+
+<a name="cache-channels-across-servers"></a>
+#### Cache channels across servers
+
+When your application publishes an event to a cache channel (`cache-*`, `private-cache-*`, or `presence-cache-*`), the server that publishes it also stores it in Redis, in the same transaction. A new subscriber receives that event from Redis whichever server it connects to, even when the channel had no subscribers at the time, or `pusher:cache_miss` when Redis has none.
+
+Redis keeps the event for 30 minutes after it was published, however many subscribers come and go. That differs from a server that doesn't scale, which forgets a cache channel's event as soon as the channel's last subscriber leaves, because the servers don't track when a channel empties across the whole cluster.
+
+Only events your application publishes are stored. A [client event](#client-events) sent on a cache channel is delivered as usual and isn't replayed to later subscribers, since any subscriber could otherwise store data in Redis under channel names of its choosing.
+
+If an event is published while a subscription is in progress, the new subscriber can receive it twice: once as the replayed event, and once as it's delivered.
+
+<a name="the-connection-limit-across-servers"></a>
+#### The connection limit across servers
+
+Every five seconds each server reports how many connections it has open for each application, and reads the total of the other servers. A server refuses a new connection with error `4004` when its own connections plus that total reach `REVERB_APP_MAX_CONNECTIONS`.
+
+The limit is approximate. A server works with a total that's up to five seconds old, so during a burst of new connections the cluster can go over the limit by as many connections as the other servers accepted in that time. The connections of a server that crashed stop counting once its deadline has passed.
 
 <a name="when-a-server-falls-behind"></a>
 #### When a server falls behind
@@ -251,13 +296,13 @@ With scaling on, the HTTP API's read endpoints describe the whole cluster, which
 | --- | --- |
 | `GET /apps/{id}/connections` | The connections subscribed to at least one channel, on all servers. |
 | `GET /apps/{id}/channels` | Every channel with a subscriber on any server, filtered by `filter_by_prefix`, with the `info` attributes merged as below. |
-| `GET /apps/{id}/channels/{channel}` | `occupied` when any server has a subscriber, `subscription_count` added up across servers, `user_count` as the number of distinct users, and `cache` from a server that remembers the channel's latest event. |
+| `GET /apps/{id}/channels/{channel}` | `occupied` when any server has a subscriber, `subscription_count` added up across servers, `user_count` as the number of distinct users, and `cache` as the channel's latest event in Redis. |
 | `GET /apps/{id}/channels/{channel}/users` | Each presence member once, even when they're connected to several servers. |
 | `POST /apps/{id}/events` and `batch_events` | The same merged attributes for the channels an event's `info` asks about. |
 
 The server that receives the request publishes a question on the scaling channel, and every server publishes its answer there. Redis tells the asking server how many subscribers received the question, and the request is answered as soon as that many answers have arrived, which normally takes a few milliseconds.
 
-A cache channel's `cache` comes from whichever server answers first with one. The servers that have subscribers on the channel normally remember the same event. They can differ while a server that just got its first subscriber hasn't received an event yet, or after a server missed one, and the API then reports either.
+A cache channel's `cache` is the event Redis holds for it, so every server reports the same one. As on a single server, the API reports `cache` only for a channel that has a subscriber. While the server that receives the request [can't read the shared state](#when-redis-is-unavailable), it reports the event of whichever server answers first with one.
 
 If a subscriber doesn't answer within `REVERB_SCALING_TIMEOUT`, the request is answered with what the other servers reported instead of failing. That happens when a server is stopping or overloaded, when something other than a Reverb server subscribes to the scaling channel, or during a rolling deploy from a release that doesn't know the question. Reverb counts these in `reverb_scaling_partial_answers_total` and logs `Scaling question answered in part` at the `debug` level. While a server isn't subscribed to the scaling channel it can't hear the others, so it answers at once with its own channels and connections, and counts that as a partial answer too.
 
@@ -265,13 +310,26 @@ If a subscriber doesn't answer within `REVERB_SCALING_TIMEOUT`, the request is a
 
 A server ignores a message on the scaling channel whose `type` it doesn't know. It counts the message under `reverb_scaling_dropped_total{reason="unsupported"}`, separately from the `invalid` messages it can't read, and carries on. A later release can therefore add messages of its own while servers of this release are still running, so you may deploy the servers of a cluster one at a time.
 
+<a name="when-redis-is-unavailable"></a>
 #### When Redis is unavailable
 
 Reverb keeps serving its connections when it can't reach Redis. `reverb:start` starts without Redis and keeps trying to subscribe, waiting up to five seconds between attempts. Each outage logs once why Reverb couldn't subscribe, so a rejected password, for example, shows up in your log. A network can also drop a connection without closing it, which would leave a server waiting on a subscription that never delivers anything. So every five seconds each server pings Redis on its subscription's connection, and when Redis takes more than five seconds to answer, the server logs a warning, counts it in `reverb_scaling_subscription_timeouts_total`, and subscribes again on a new connection. While a server isn't subscribed, or a publish fails, it delivers its events to its own connections only, and it misses the events the other servers publish, since Redis doesn't keep them. A publish can fail after Redis received it, in which case those events also come back from Redis. Each server marks the events it publishes with its own number, recognises them when they come back, and delivers each one to its own connections once. The server logs a warning when its subscription is lost and when it starts delivering only to its own connections, and counts both in its [metrics](#metrics).
 
+A server also stops using the [shared state](#shared-state) while it isn't subscribed, when its heartbeat fails, or when a change it makes in Redis fails or takes more than five seconds. Until its next successful heartbeat, it behaves as a server that doesn't scale:
+
+- A presence channel's new subscribers receive the members connected to that server, and members join and leave as that server sees them. Its subscribers aren't told about the members of other servers, and may see a user leave who is still connected elsewhere.
+- A cache channel replays the last event the server itself delivered, and only while the channel has subscribers on that server.
+- `REVERB_APP_MAX_CONNECTIONS` limits the server's own connections.
+
+A subscription that was waiting for Redis when it failed is answered the same way, after at most five seconds.
+
+When Redis is back, the server sends it the members of its presence channels again. Members the cluster already knew aren't announced again. A member who joined during the outage is announced to the cluster with `member_added`, which that server's own subscribers receive a second time, and a member who left is removed. Subscribers that were connected during the outage keep the member list they built up until they subscribe again.
+
+After an outage that lasts longer than 15 seconds, every server's deadline has passed. A server therefore doesn't clean up after others until it has shared state for 15 seconds without a break, which gives each of them time to write a new deadline. Reverb logs a warning each time a server stops sharing and a message when it shares again, and counts the former in `reverb_scaling_state_fallbacks_total`.
+
 #### Securing the scaling channel
 
-Reverb verifies your application's signature before it publishes an event, and the other servers trust what they receive on the scaling channel. Anyone who can publish to that channel on your Redis server can therefore send events to your users and close their connections. Restrict access to your Redis server as you would to `REVERB_APP_SECRET`, with a password or ACL and a private network. The messages Reverb publishes carry the application's ID, each event's data, and the channel names and presence user IDs that answer the HTTP API, and never the application's secret.
+Reverb verifies your application's signature before it publishes an event, and the other servers trust what they receive on the scaling channel. Anyone who can publish to that channel on your Redis server can therefore send events to your users and close their connections. Restrict access to your Redis server as you would to `REVERB_APP_SECRET`, with a password or ACL and a private network. The same goes for the keys of the [shared state](#shared-state): whoever can write them can change who appears in a presence channel and what a cache channel replays. The messages Reverb publishes carry the application's ID, each event's data, and the channel names and presence user IDs that answer the HTTP API. The keys hold presence members' `channel_data` and the latest event of each cache channel. Neither ever holds the application's secret.
 
 <a name="serving-multiple-applications"></a>
 ### Serving multiple applications
@@ -386,6 +444,10 @@ With [scaling](#scaling) on, Reverb also logs the state of its Redis subscriptio
 | `Reverb is keeping up with the scaling channel again` | `info` | |
 | `Scaling message dropped` | `debug` | `reason` |
 | `Scaling question answered in part` | `debug` | `answered`, `expected` |
+| `Reverb is sharing its presence members, cache channels, and connection count with the cluster` | `info` | |
+| `Reverb can't share its presence members, cache channels, and connection count, so it keeps its own` | `warn` | |
+| `Reverb couldn't reach Redis to share its state, so it keeps trying` | `warn` | `error` |
+| `Reverb removed the presence members of a server that stopped` | `info` | |
 
 A dropped message's `reason` is `invalid` when Reverb can't read the message, `unknown_app` when the message names an application the server doesn't serve, `unsupported` when the message has a `type` the server doesn't know, as a later release's may, or `duplicate` when the server had already delivered its own event because the publish seemed to fail. A question answered in part reports how many subscribers `answered` out of the `expected` ones that received it. `expected` is missing when the question couldn't be published. Messages dropped because the server [fell behind](#when-a-server-falls-behind) are counted in the metrics, and aren't logged one by one.
 
@@ -439,12 +501,16 @@ With [scaling](#scaling) on, each server also reports how it shares events with 
 | `reverb_scaling_subscription_timeouts_total` | Counter | Times Redis stopped answering on the subscription's connection, so the server replaced it. |
 | `reverb_scaling_questions_total` | Counter | Questions the [HTTP API](#cluster-wide-http-api) asked the cluster about its channels and connections. |
 | `reverb_scaling_partial_answers_total` | Counter | Questions answered without every server of the cluster. |
+| `reverb_scaling_state_shared` | Gauge | `1` while the server uses the [shared state](#shared-state) in Redis, and `0` while it [keeps its own](#when-redis-is-unavailable). |
+| `reverb_scaling_state_fallbacks_total` | Counter | Times the server stopped using the shared state and kept its own. |
+| `reverb_scaling_connections_elsewhere` | Gauge | Connections the other servers had open when they last reported them, which count towards `REVERB_APP_MAX_CONNECTIONS`. |
+| `reverb_scaling_servers_reaped_total` | Counter | Lost servers whose presence members this server removed. |
 
 For example, `reverb_connections_closed_total{reason="slow"}` counts the connections Reverb closed because the browser stopped reading, and `reverb_errors_total{code="4004"}` counts the connections refused because an application was over `REVERB_APP_MAX_CONNECTIONS`.
 
 <a name="production"></a>
 ## Production
 
-The `reverb:start` server is for local development. It keeps all connections and channel state in memory. With [scaling](#scaling) on, several servers share their events over Redis and answer the HTTP API for the whole cluster, but each one still keeps its own presence member lists, cache channels, and connection limits. Its [logs and metrics](#monitoring) show you what the servers you run yourself are doing, but they don't change that.
+The `reverb:start` server is built for local development, and a single server keeps all connections and channel state in memory. With [scaling](#scaling) on, you can run several servers behind a load balancer: they share their events, presence members, cache channels, and connection limit over Redis, and answer the HTTP API for the whole cluster. A server that stops still closes its connections without handing them over, so browsers reconnect to another server, and the events queued on the stopping server are lost. Its [logs and metrics](#monitoring) show you what the servers you run yourself are doing.
 
 In production, use managed Reverb on [Laravel Cloud](https://laravel.com/cloud), which handles TLS and scaling for you. Point your production `REVERB_APP_ID`, `REVERB_APP_KEY`, `REVERB_APP_SECRET`, `REVERB_HOST`, `REVERB_PORT`, and `REVERB_SCHEME` variables at your Laravel Cloud Reverb cluster, and your application will publish to it without running `reverb:start`.

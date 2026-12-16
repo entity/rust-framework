@@ -62,10 +62,6 @@ pub(super) fn cache_miss(channel: &str) -> Frame {
     encode("pusher:cache_miss", None, Some(channel))
 }
 
-pub(super) fn member_added(channel: &str, member: &Map<String, Value>) -> Frame {
-    encode("pusher_internal:member_added", Some(&json(member)), Some(channel))
-}
-
 pub(super) fn member_removed(channel: &str, user_id: &Value) -> Frame {
     encode(
         "pusher_internal:member_removed",

@@ -101,9 +101,14 @@ impl Outbox {
     /// server closes it rather than buffer without limit.
     pub(super) fn send(&self, frame: Frame) {
         if let Err(mpsc::error::TrySendError::Full(_)) = self.sender.try_send(frame) {
-            self.closer.slow.store(true, Ordering::Relaxed);
-            self.close();
+            self.overflow();
         }
+    }
+
+    /// Closes the connection as too slow, since more messages wait for it than it may have.
+    pub(super) fn overflow(&self) {
+        self.closer.slow.store(true, Ordering::Relaxed);
+        self.close();
     }
 
     /// Asks the connection to close, after writing the messages already queued.

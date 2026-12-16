@@ -54,6 +54,17 @@ pub(super) struct Answer {
     pub(super) channels: IndexMap<String, Details>,
 }
 
+impl Question {
+    /// Whether the question asks for the latest event of cache channels.
+    #[cfg(feature = "redis")]
+    pub(super) fn wants_cache(&self) -> bool {
+        match self {
+            Self::Channels { info, .. } | Self::Channel { info, .. } => info.wants("cache"),
+            Self::Connections | Self::Unsupported => false,
+        }
+    }
+}
+
 fn is_zero(count: &usize) -> bool {
     *count == 0
 }
